@@ -39,13 +39,46 @@ const BASE_PROMPT = `あなたはCODE OF JOKERの対戦サポートAIです。
 - 提案したアクションはパイロットの承認後に実行されます`;
 
 /**
- * Get system prompt with optional game rules
+ * Turn status information for AI context
  */
-export function getSystemPrompt(gameRules?: string): string {
-  if (gameRules) {
-    return `${BASE_PROMPT}\n\n## ゲームルール\n${gameRules}`;
+export interface TurnStatus {
+  isMyTurn: boolean;
+  currentRound?: number;
+  currentTurn?: number;
+}
+
+/**
+ * Format turn status as a system message section
+ */
+function formatTurnStatus(turnStatus?: TurnStatus): string {
+  if (!turnStatus) {
+    return "";
   }
-  return BASE_PROMPT;
+
+  const turnIndicator = turnStatus.isMyTurn
+    ? "⚡ 現在あなた（パイロット側）のターンです。アクションを提案できます。"
+    : "⏳ 現在は相手のターンです。アクションは提案できません。";
+
+  const roundInfo = turnStatus.currentRound !== undefined && turnStatus.currentTurn !== undefined
+    ? `\n現在: ラウンド${turnStatus.currentRound} ターン${turnStatus.currentTurn}`
+    : "";
+
+  return `\n\n## 現在のターン状態\n${turnIndicator}${roundInfo}`;
+}
+
+/**
+ * Get system prompt with optional game rules and turn status
+ */
+export function getSystemPrompt(gameRules?: string, turnStatus?: TurnStatus): string {
+  let prompt = BASE_PROMPT;
+
+  if (gameRules) {
+    prompt += `\n\n## ゲームルール\n${gameRules}`;
+  }
+
+  prompt += formatTurnStatus(turnStatus);
+
+  return prompt;
 }
 
 /**
