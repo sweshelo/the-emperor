@@ -2,6 +2,7 @@
 # Google Compute Engine の「起動スクリプト」にそのまま貼り付けて使う。
 # 起動のたびに実行され、学習は ml/runs/cloud から自動で再開する。
 # SSH から手動実行する場合: sudo SUPABASE_DB_URL='postgres://...' HOURS=20 bash gce-startup.sh
+# CSV から取り込む場合:     sudo DECKS_FROM=$HOME/decks.csv [RANKING_FROM=$HOME/ranking.csv] HOURS=20 bash gce-startup.sh
 #
 # インスタンスのメタデータ（カスタムメタデータ）:
 #   supabase-db-url   本番 DB の接続文字列（読み取り専用ロール推奨）。未指定なら自動生成デッキで学習
@@ -39,10 +40,19 @@ fi
 
 cd "$REPO"
 export PATH=/usr/local/bin:$PATH
+DECKS_FROM=${DECKS_FROM:-}
+RANKING_FROM=${RANKING_FROM:-}
 if [ ! -f ml/data/pool.json ]; then
-  if [ -n "$DB_URL" ]; then
+  if [ -n "$DECKS_FROM" ]; then
+    bun run ml/src/import-decks.ts --from "$DECKS_FROM" ${RANKING_FROM:+--ranking "$RANKING_FROM"} \
+      --out ml/data/pool.json --synth 300 2>&1 | tee -a "$LOG" > /dev/ttyS0
+  elif [ -n "$DB_URL" ]; then
     SUPABASE_DB_URL="$DB_URL" bun run ml/src/import-decks.ts --out ml/data/pool.json --synth 300 2>&1 | tee -a "$LOG" > /dev/ttyS0
   fi
+fi
+if [ -n "$DECKS_FROM$DB_URL" ] && [ ! -f ml/data/pool.json ]; then
+  say "deck import failed. see $LOG"
+  exit 1
 fi
 [ -f ml/data/pool.json ] && export ML_DECKS="$REPO/ml/data/pool.json"
 

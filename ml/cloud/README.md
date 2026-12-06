@@ -59,7 +59,22 @@ gcloud compute scp --recurse <VM名>:/opt/coj/the-emperor/ml/runs/cloud ./runs-c
 VM が停止済みなら一度起動してから取り出してください（起動スクリプトは学習を再開しますが、
 `hours` を短く書き換えるか、取り出し後すぐ停止すれば問題ありません）。
 
-## DB に直接つながない場合（SQL エディタからエクスポート）
+## DB パスワードを使わない場合（Web UI から CSV で持ち込む）
+
+1. Supabase の **Table Editor → decks → Export → Export table as CSV** でダウンロード
+2. （任意）SQL エディタで `select * from public.get_card_usage_ranking();` を実行し、結果を CSV でダウンロード
+3. VM の「SSH（ブラウザ）」右上の歯車 → **ファイルをアップロード** で CSV を送る（ホームディレクトリに入る）
+4. 実行:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/sweshelo/the-emperor/feat/ml-agent/ml/cloud/gce-startup.sh
+sudo DECKS_FROM=$HOME/decks.csv RANKING_FROM=$HOME/ranking.csv HOURS=20 bash gce-startup.sh
+```
+
+ランキング CSV を省略すると、デッキ内の採用枚数から使用ランキングを代用します。
+取り込み後は CSV を消して構いません（`ml/data/pool.json` に匿名化して保存済み）。
+
+## SQL エディタから JSON でエクスポートする場合
 
 SQL エディタで次を実行し、結果を JSON で保存して `--from` に渡します。
 
