@@ -23,7 +23,7 @@ from coj_ml.selfplay import Worker, play  # noqa: E402
 # ml/src/encode.ts と同じ並び
 CONTEXTS = ["main", "unit", "card", "option", "block", "intercept", "mulligan"]
 ACTION_KINDS = [
-    "drive", "override", "triggerSet", "attack", "boot", "joker", "withdraw",
+    "drive", "evolve", "override", "triggerSet", "attack", "boot", "joker", "withdraw",
     "turnEnd", "pick", "pass", "mulliganRetry", "mulliganKeep",
 ]
 

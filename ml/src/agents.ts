@@ -49,6 +49,7 @@ export class GreedyAgent implements Agent {
 
   private static readonly PRIORITY: Record<string, number> = {
     joker: 6,
+    evolve: 5,
     drive: 5,
     attack: 4,
     boot: 3,

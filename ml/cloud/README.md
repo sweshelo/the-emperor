@@ -1,0 +1,78 @@
+# クラウドで長時間学習する（スマホだけで操作する手順）
+
+Google Compute Engine の VM に起動スクリプトを貼るだけで、
+セットアップ → 本番 DB からデッキ取得 → 学習 → 終了後に自動停止 まで無人で進みます。
+
+## 1. DB の接続文字列を用意する（Supabase ダッシュボード）
+
+1. プロジェクト → **Connect** → 「Session pooler」（IPv4 で繋がる方）の URI をコピー
+2. できれば読み取り専用ロールを作ってから、そのロールの接続文字列を使う（SQL エディタで実行）:
+
+```sql
+create role coj_ml_reader login password '<十分に長いランダム文字列>';
+grant usage on schema public to coj_ml_reader;
+grant select on public.decks to coj_ml_reader;
+grant execute on function public.get_card_usage_ranking() to coj_ml_reader;
+-- decks の RLS を、このロールに限って読み取り許可する
+create policy coj_ml_read on public.decks for select to coj_ml_reader using (true);
+```
+
+接続文字列のユーザー名は Session pooler の場合 `coj_ml_reader.<プロジェクトref>` になります。
+学習が終わったら次で消してください。
+
+```sql
+drop policy coj_ml_read on public.decks;
+revoke all on public.decks from coj_ml_reader;
+revoke execute on function public.get_card_usage_ranking() from coj_ml_reader;
+revoke usage on schema public from coj_ml_reader;
+drop role coj_ml_reader;
+```
+
+> 接続文字列はチャットに貼らず、VM のメタデータにだけ入れてください。
+
+## 2. VM を作る（Cloud Console → Compute Engine → インスタンスを作成）
+
+| 項目 | 設定 |
+| --- | --- |
+| リージョン | asia-northeast1（東京）など |
+| マシンタイプ | `c2d-highcpu-16`（16 vCPU）。予算に余裕があれば 32 vCPU |
+| プロビジョニングモデル | **標準**（Spot は中断時に自動再起動しないため、無人運用では非推奨） |
+| ブートディスク | Debian 12、20GB |
+| 詳細オプション → 管理 → 自動化（起動スクリプト） | `ml/cloud/gce-startup.sh` の中身を貼り付け |
+| 詳細オプション → 管理 → メタデータ | `supabase-db-url` = 手順1の URI、`hours` = `20` |
+
+作成すると数分でセットアップが終わり、学習が始まります。
+`hours` を過ぎると学習を終えて VM が自動停止します（停止後はディスク代のみ）。
+
+## 3. 進捗を見る
+
+- **スマホから**: インスタンス詳細 → 「ログ」→ **シリアルポート 1（コンソール）** に `[iter ...]` 行が流れます
+- **SSH できるとき**: `sudo tail -f /var/log/coj-train.log`
+- 出力は VM の `/opt/coj/the-emperor/ml/runs/cloud/`（`latest.pt`, `metrics.jsonl`）
+
+## 4. 結果を取り出す（PC に戻ってから）
+
+```sh
+gcloud compute scp --recurse <VM名>:/opt/coj/the-emperor/ml/runs/cloud ./runs-cloud --zone <ゾーン>
+```
+
+VM が停止済みなら一度起動してから取り出してください（起動スクリプトは学習を再開しますが、
+`hours` を短く書き換えるか、取り出し後すぐ停止すれば問題ありません）。
+
+## DB に直接つながない場合（SQL エディタからエクスポート）
+
+SQL エディタで次を実行し、結果を JSON で保存して `--from` に渡します。
+
+```sql
+select json_build_object(
+  'decks',   (select json_agg(json_build_object('cards', cards, 'jokers', jokers))
+              from public.decks where cardinality(cards) = 40),
+  'ranking', (select json_agg(r) from public.get_card_usage_ranking() r)
+) as export;
+```
+
+```sh
+bun run ml/src/import-decks.ts --from export.json --out ml/data/pool.json --synth 300
+```
+
+`ml/data/` は `.gitignore` 済みです。ユーザーのデッキデータは公開リポジトリにコミットしないでください。

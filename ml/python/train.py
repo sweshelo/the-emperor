@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -29,7 +30,7 @@ from coj_ml.selfplay import Worker, play, summarize  # noqa: E402
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--iters", type=int, default=20)
-    ap.add_argument("--workers", type=int, default=2)
+    ap.add_argument("--workers", type=int, default=2, help="0 で CPU コア数-1")
     ap.add_argument("--games", type=int, default=32, help="1イテレーション・1ワーカーあたりの試合数")
     ap.add_argument("--concurrency", type=int, default=16, help="1ワーカー内の同時試合数")
     ap.add_argument("--opponent", default="self", choices=["self", "random", "greedy", "mix"])
@@ -37,6 +38,8 @@ def main() -> None:
     ap.add_argument("--eval-games", type=int, default=50, help="評価時の1ワーカーあたり試合数")
     ap.add_argument("--out", default="runs/default")
     ap.add_argument("--resume", default=None)
+    ap.add_argument("--auto-resume", action="store_true", help="--out に latest.pt があれば続きから再開する")
+    ap.add_argument("--hours", type=float, default=0, help="この時間（時間）を超えたら終了する。0 は無制限")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--d", type=int, default=64)
     ap.add_argument("--layers", type=int, default=2)
@@ -48,17 +51,28 @@ def main() -> None:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
-    workers = [Worker(seed=args.seed * 1000 + i + 1) for i in range(args.workers)]
+    if args.workers <= 0:
+        args.workers = max(1, (os.cpu_count() or 2) - 1)
+    if args.auto_resume and not args.resume and (out / "latest.pt").exists():
+        args.resume = str(out / "latest.pt")
+    deadline = time.time() + args.hours * 3600 if args.hours > 0 else float("inf")
+    print(f"workers={args.workers} resume={args.resume}", flush=True)
+
+    # 再開時に同じ乱数列にならないよう、開始時刻をシードに混ぜる
+    run_salt = int(time.time()) % 100000
+    workers = [Worker(seed=args.seed * 1000 + run_salt * 100 + i + 1) for i in range(args.workers)]
     dims = Dims.from_json(workers[0].dims)
     model = PolicyValueNet(dims, d=args.d, layers=args.layers)
     cfg = PPOConfig(lr=args.lr)
     opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
     start = 0
+    total_games = 0
     if args.resume:
         ck = torch.load(args.resume, weights_only=False)
         model.load_state_dict(ck["model"])
         opt.load_state_dict(ck["opt"])
         start = ck["iter"] + 1
+        total_games = ck.get("total_games", 0)
 
     (out / "config.json").write_text(
         json.dumps({"args": vars(args), "dims": workers[0].dims, "decks": workers[0].decks, "ppo": cfg.__dict__}, ensure_ascii=False, indent=2)
@@ -74,13 +88,16 @@ def main() -> None:
         return res
 
     try:
-        if start == 0:
+        if start == 0 and args.eval_games > 0:
             ev = evaluate(-1)
             print(f"[eval  init] vs random {ev['random']['win_rate']:.3f}  vs greedy {ev['greedy']['win_rate']:.3f}", flush=True)
             metrics.write(json.dumps({"iter": -1, "eval": ev}) + "\n")
             metrics.flush()
 
         for it in range(start, start + args.iters):
+            if time.time() > deadline:
+                print("time budget reached", flush=True)
+                break
             t0 = time.time()
             opponent = args.opponent
             if opponent == "mix":
@@ -88,6 +105,7 @@ def main() -> None:
             episodes, results = play(workers, infer, args.games, opponent=opponent, concurrency=args.concurrency)
             t_play = time.time() - t0
             stats = update(model, opt, episodes, cfg)
+            total_games += len(results)
             t_train = time.time() - t0 - t_play
             sp = summarize(results)
             rec = {
@@ -97,21 +115,22 @@ def main() -> None:
                 "train": stats,
                 "time": {"play": round(t_play, 2), "train": round(t_train, 2)},
                 "games_per_sec": round(len(results) / max(t_play, 1e-6), 2),
+                "total_games": total_games,
             }
             line = (
-                f"[iter {it:4d}] {opponent:6s} games={len(results)} "
+                f"[iter {it:4d}] {opponent:6s} games={len(results)} total={total_games} "
                 f"({rec['games_per_sec']}/s) samples={stats.get('samples', 0)} "
                 f"vloss={stats.get('value_loss', 0):.3f} ent={stats.get('entropy', 0):.3f} "
                 f"play={t_play:.1f}s train={t_train:.1f}s"
             )
-            if (it + 1) % args.eval_every == 0:
+            if (it + 1) % args.eval_every == 0 and args.eval_games > 0:
                 ev = evaluate(it)
                 rec["eval"] = ev
                 line += f" | eval vs random {ev['random']['win_rate']:.3f} vs greedy {ev['greedy']['win_rate']:.3f}"
             print(line, flush=True)
             metrics.write(json.dumps(rec, ensure_ascii=False) + "\n")
             metrics.flush()
-            ck = {"model": model.state_dict(), "opt": opt.state_dict(), "iter": it, "dims": workers[0].dims, "args": vars(args)}
+            ck = {"model": model.state_dict(), "opt": opt.state_dict(), "iter": it, "total_games": total_games, "dims": workers[0].dims, "args": vars(args)}
             torch.save(ck, out / "latest.pt")
             if (it + 1) % args.eval_every == 0:
                 torch.save(ck, out / f"ckpt_{it:04d}.pt")

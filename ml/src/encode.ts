@@ -47,6 +47,7 @@ export type DecisionContext = (typeof CONTEXTS)[number];
 
 export const ACTION_KINDS = [
   'drive',
+  'evolve',
   'override',
   'triggerSet',
   'attack',
@@ -76,12 +77,16 @@ export interface Observation {
   cf: number[][];
   /** 候補が参照するエンティティのインデックス（-1 は参照なし） */
   cref: number[];
+  /** 2つ目の参照（進化元・オーバーライドの重ねるカード）。-1 は参照なし */
+  cref2: number[];
 }
 
 export interface CandidateSpec {
   kind: ActionKind;
   /** 参照するカード（エンティティとして登録されていなければ追加される） */
   card?: Card;
+  /** 2つ目に参照するカード（進化元など） */
+  card2?: Card;
   /** option 選択時の選択肢番号 */
   optionIndex?: number;
 }
@@ -195,12 +200,14 @@ export class ObservationBuilder {
   build(ctx: DecisionContext, candidates: CandidateSpec[]): Observation {
     const cf: number[][] = [];
     const cref: number[] = [];
+    const cref2: number[] = [];
     for (const c of candidates) {
       const kind = oneHot(ACTION_KINDS.length, ACTION_KINDS.indexOf(c.kind));
       const opt = oneHot(MAX_OPTION_INDEX, c.optionIndex ?? -1);
       const isOpp = c.card && c.card.owner.id !== this.me.id ? 1 : 0;
       cf.push([...kind, ...opt, isOpp]);
       cref.push(c.card ? this.add(c.card, 'other') : -1);
+      cref2.push(c.card2 ? this.add(c.card2, 'other') : -1);
     }
     return {
       ctx: CONTEXTS.indexOf(ctx),
@@ -209,6 +216,7 @@ export class ObservationBuilder {
       ef: this.ef,
       cf,
       cref,
+      cref2,
     };
   }
 }

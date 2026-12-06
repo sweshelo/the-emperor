@@ -60,15 +60,29 @@ export function enumerateMainActions(core: Core, player: Player): MainAction[] {
   const actions: MainAction[] = [];
   const pid = player.id;
 
-  // 召喚（進化ユニットは進化元の判定が未実装のためプロトタイプでは除外）
+  // 召喚・進化
   for (const card of player.hand) {
-    if (!(card instanceof Unit) || card instanceof Evolve) continue;
+    if (!(card instanceof Unit)) continue;
     if (card.delta.some(d => d.effect.type === 'banned')) continue;
-    if (player.field.length >= rule.player.max.field) continue;
     const mitigate = player.trigger.some(
       c => c.catalog.color === card.catalog.color && (c.catalog.type === 'advanced_unit' || c.catalog.type === 'unit')
     );
     if (card.currentCost - (mitigate ? 1 : 0) > player.cp.current) continue;
+
+    if (card instanceof Evolve) {
+      // 進化: 同色・ウィルス以外・進化禁止なし（the-magician の UnitView と同じ条件）
+      for (const source of player.field) {
+        const isVirus = source.catalog.species?.includes('ウィルス') ?? false;
+        if (source.catalog.color !== card.catalog.color || isVirus || source.hasKeyword('進化禁止')) continue;
+        actions.push({
+          spec: { kind: 'evolve', card, card2: source },
+          message: toMessage({ type: 'EvolveDrive', player: pid, target: card, source }),
+        });
+      }
+      continue;
+    }
+
+    if (player.field.length >= rule.player.max.field) continue;
     actions.push({
       spec: { kind: 'drive', card },
       message: toMessage({ type: 'UnitDrive', player: pid, target: card }),
@@ -85,7 +99,7 @@ export function enumerateMainActions(core: Core, player: Player): MainAction[] {
     if (!target || seen.has(parent.catalog.name)) continue;
     seen.add(parent.catalog.name);
     actions.push({
-      spec: { kind: 'override', card: parent },
+      spec: { kind: 'override', card: parent, card2: target },
       message: toMessage({ type: 'Override', player: pid, parent, target }),
     });
   }

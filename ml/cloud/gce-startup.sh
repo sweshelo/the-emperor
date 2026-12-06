@@ -1,0 +1,56 @@
+#!/bin/bash
+# Google Compute Engine の「起動スクリプト」にそのまま貼り付けて使う。
+# 起動のたびに実行され、学習は ml/runs/cloud から自動で再開する。
+#
+# インスタンスのメタデータ（カスタムメタデータ）:
+#   supabase-db-url   本番 DB の接続文字列（読み取り専用ロール推奨）。未指定なら自動生成デッキで学習
+#   hours             学習時間の上限（既定 20）
+#   branch            the-emperor のブランチ（既定 feat/ml-agent）
+#   shutdown-after    1 なら学習終了後に VM を停止して課金を止める（既定 1）
+set -u
+META=http://metadata.google.internal/computeMetadata/v1/instance/attributes
+meta() { curl -sf -H 'Metadata-Flavor: Google' "$META/$1"; }
+
+DB_URL=$(meta supabase-db-url || true)
+HOURS=$(meta hours || echo 20)
+BRANCH=$(meta branch || echo feat/ml-agent)
+SHUTDOWN=$(meta shutdown-after || echo 1)
+WORK=/opt/coj
+LOG=/var/log/coj-train.log
+REPO=$WORK/the-emperor
+
+# 進捗はシリアルコンソールにも流す（Cloud Console の「シリアルポート1」からスマホで確認できる）
+say() { echo "[coj] $*" | tee -a "$LOG" > /dev/ttyS0; }
+
+if [ ! -x "$WORK/venv/bin/python" ]; then
+  say "setup start"
+  apt-get update -qq && apt-get install -y -qq git curl unzip python3-venv python3-pip >/dev/null
+  curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash >/dev/null
+  mkdir -p "$WORK"
+  git clone --depth 1 -b "$BRANCH" https://github.com/sweshelo/the-emperor "$REPO"
+  (cd "$REPO" && git submodule update --init --depth 1 suit the-fool && cd the-fool && git submodule update --init --depth 1)
+  (cd "$REPO" && bun install --ignore-scripts >/dev/null && cd the-fool && bun install --ignore-scripts >/dev/null)
+  python3 -m venv "$WORK/venv"
+  "$WORK/venv/bin/pip" install -q --index-url https://download.pytorch.org/whl/cpu torch
+  "$WORK/venv/bin/pip" install -q numpy
+  say "setup done"
+fi
+
+cd "$REPO"
+export PATH=/usr/local/bin:$PATH
+if [ ! -f ml/data/pool.json ]; then
+  if [ -n "$DB_URL" ]; then
+    SUPABASE_DB_URL="$DB_URL" bun run ml/src/import-decks.ts --out ml/data/pool.json --synth 300 2>&1 | tee -a "$LOG" > /dev/ttyS0
+  fi
+fi
+[ -f ml/data/pool.json ] && export ML_DECKS="$REPO/ml/data/pool.json"
+
+say "train start (hours=$HOURS)"
+(
+  "$WORK/venv/bin/python" -u ml/python/train.py \
+    --iters 100000 --workers 0 --games 32 --concurrency 16 \
+    --opponent mix --eval-every 20 --eval-games 10 \
+    --out ml/runs/cloud --auto-resume --hours "$HOURS" 2>&1 | tee -a "$LOG" > /dev/ttyS0
+  say "train finished"
+  if [ "$SHUTDOWN" = "1" ]; then shutdown -h now; fi
+) &

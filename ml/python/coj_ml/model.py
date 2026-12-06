@@ -53,7 +53,7 @@ class PolicyValueNet(nn.Module):
         layer = nn.TransformerEncoderLayer(d, heads, 2 * d, dropout=0.0, batch_first=True)
         self.encoder = nn.TransformerEncoder(layer, layers, enable_nested_tensor=False)
         self.cand_proj = nn.Linear(dims.candidate, d)
-        self.score = mlp(3 * d, d, 1)
+        self.score = mlp(4 * d, d, 1)
         self.value = mlp(d, d, 1)
 
     def forward(self, b: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
@@ -65,12 +65,14 @@ class PolicyValueNet(nn.Module):
         state = h[:, 0]  # [B,d]
         toks = h[:, 1:]  # [B,E,d]
 
-        cref = b["cref"]  # [B,C]
-        idx = cref.clamp(min=0).unsqueeze(-1).expand(-1, -1, toks.size(-1))
-        ref = torch.gather(toks, 1, idx) * (cref >= 0).unsqueeze(-1).float()
+        def gather(cref: torch.Tensor) -> torch.Tensor:
+            idx = cref.clamp(min=0).unsqueeze(-1).expand(-1, -1, toks.size(-1))
+            return torch.gather(toks, 1, idx) * (cref >= 0).unsqueeze(-1).float()
+
+        ref, ref2 = gather(b["cref"]), gather(b["cref2"])  # [B,C,d]
         cand = self.cand_proj(b["cf"])
         s = state.unsqueeze(1).expand(-1, cand.size(1), -1)
-        logits = self.score(torch.cat([s, cand, ref], dim=-1)).squeeze(-1)
+        logits = self.score(torch.cat([s, cand, ref, ref2], dim=-1)).squeeze(-1)
         logits = logits.masked_fill(b["cmask"], float("-inf"))
         value = torch.tanh(self.value(state)).squeeze(-1)
         return logits, value
@@ -94,6 +96,7 @@ def collate(obs_list: list[dict[str, Any]], device: str = "cpu") -> dict[str, to
     ctx = torch.zeros(B, dtype=torch.long)
     cf = torch.zeros(B, C, fc)
     cref = torch.full((B, C), -1, dtype=torch.long)
+    cref2 = torch.full((B, C), -1, dtype=torch.long)
     cmask = torch.ones(B, C, dtype=torch.bool)
     for i, o in enumerate(obs_list):
         n = len(o["eid"])
@@ -106,8 +109,9 @@ def collate(obs_list: list[dict[str, Any]], device: str = "cpu") -> dict[str, to
         m = len(o["cf"])
         cf[i, :m] = torch.tensor(o["cf"])
         cref[i, :m] = torch.tensor(o["cref"])
+        cref2[i, :m] = torch.tensor(o.get("cref2", [-1] * m))
         cmask[i, :m] = False
-    out = dict(eid=eid, ef=ef, emask=emask, g=g, ctx=ctx, cf=cf, cref=cref, cmask=cmask)
+    out = dict(eid=eid, ef=ef, emask=emask, g=g, ctx=ctx, cf=cf, cref=cref, cref2=cref2, cmask=cmask)
     return {k: v.to(device) for k, v in out.items()}
 
 
