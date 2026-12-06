@@ -35,3 +35,8 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 
 # Claude Code temp files
 tmpclaude-*-cwd
+
+# ML prototype
+ml/runs/
+__pycache__/
+*.pt

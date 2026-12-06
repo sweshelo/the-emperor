@@ -27,6 +27,25 @@ export default defineConfig(
       '@typescript-eslint/no-non-null-assertion': 'error',
     },
   },
+  // 機械学習プロトタイプ（ml/）。the-fool を @/ で参照するため専用の tsconfig を使う
+  {
+    files: ['ml/src/**/*.ts'],
+    languageOptions: {
+      parser: tseslint.parser,
+      parserOptions: {
+        project: './ml/tsconfig.json',
+      },
+    },
+    plugins: {
+      '@typescript-eslint': tseslint.plugin,
+    },
+    rules: {
+      '@typescript-eslint/consistent-type-assertions': ['error', { assertionStyle: 'never' }],
+      '@typescript-eslint/no-unnecessary-type-assertion': 'error',
+      '@typescript-eslint/no-explicit-any': 'error',
+      '@typescript-eslint/no-non-null-assertion': 'error',
+    },
+  },
   // テストファイルでは一部ルールを警告に緩和（行単位での無効化を許可）
   {
     files: ['tests/**/*.ts'],

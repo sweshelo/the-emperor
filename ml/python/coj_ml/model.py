@@ -1,0 +1,127 @@
+"""方策・価値ネットワーク。
+
+構成（会話で検討した「共有エンコーダ＋文脈トークン＋ポインタ型スコアリング＋価値ヘッド1本」）:
+
+  エンティティ（カード） = カードID埋め込み + 特徴量射影
+  [状態トークン, エンティティ...] → Transformer エンコーダ
+  状態トークン = 盤面特徴量 + 文脈（main / unit / block / intercept / mulligan ...）
+  候補スコア = MLP([状態, 候補特徴, 候補が指すカードのトークン])
+  価値 = tanh(MLP(状態))   … 手番側から見た勝率（-1〜1）
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+@dataclass
+class Dims:
+    vocab: int
+    entity: int
+    global_: int
+    candidate: int
+    contexts: int
+
+    @staticmethod
+    def from_json(d: dict[str, Any]) -> "Dims":
+        return Dims(
+            vocab=d["vocab"],
+            entity=d["entity"],
+            global_=d["global"],
+            candidate=d["candidate"],
+            contexts=d["contexts"],
+        )
+
+
+def mlp(i: int, h: int, o: int) -> nn.Sequential:
+    return nn.Sequential(nn.Linear(i, h), nn.ReLU(), nn.Linear(h, o))
+
+
+class PolicyValueNet(nn.Module):
+    def __init__(self, dims: Dims, d: int = 64, layers: int = 2, heads: int = 4):
+        super().__init__()
+        self.dims = dims
+        self.card_emb = nn.Embedding(dims.vocab, d, padding_idx=0)
+        self.ent_proj = nn.Linear(dims.entity, d)
+        self.glob = mlp(dims.global_, d, d)
+        self.ctx_emb = nn.Embedding(dims.contexts, d)
+        layer = nn.TransformerEncoderLayer(d, heads, 2 * d, dropout=0.0, batch_first=True)
+        self.encoder = nn.TransformerEncoder(layer, layers, enable_nested_tensor=False)
+        self.cand_proj = nn.Linear(dims.candidate, d)
+        self.score = mlp(3 * d, d, 1)
+        self.value = mlp(d, d, 1)
+
+    def forward(self, b: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+        ent = self.card_emb(b["eid"]) + self.ent_proj(b["ef"])  # [B,E,d]
+        state_tok = (self.glob(b["g"]) + self.ctx_emb(b["ctx"])).unsqueeze(1)  # [B,1,d]
+        x = torch.cat([state_tok, ent], dim=1)
+        pad = torch.cat([torch.zeros_like(b["emask"][:, :1]), b["emask"]], dim=1)
+        h = self.encoder(x, src_key_padding_mask=pad)
+        state = h[:, 0]  # [B,d]
+        toks = h[:, 1:]  # [B,E,d]
+
+        cref = b["cref"]  # [B,C]
+        idx = cref.clamp(min=0).unsqueeze(-1).expand(-1, -1, toks.size(-1))
+        ref = torch.gather(toks, 1, idx) * (cref >= 0).unsqueeze(-1).float()
+        cand = self.cand_proj(b["cf"])
+        s = state.unsqueeze(1).expand(-1, cand.size(1), -1)
+        logits = self.score(torch.cat([s, cand, ref], dim=-1)).squeeze(-1)
+        logits = logits.masked_fill(b["cmask"], float("-inf"))
+        value = torch.tanh(self.value(state)).squeeze(-1)
+        return logits, value
+
+
+def collate(obs_list: list[dict[str, Any]], device: str = "cpu") -> dict[str, torch.Tensor]:
+    """可変長の観測をパディングしてバッチ化する。"""
+    B = len(obs_list)
+    E = max(1, max(len(o["eid"]) for o in obs_list))
+    C = max(len(o["cf"]) for o in obs_list)
+    fe = len(obs_list[0]["ef"][0]) if obs_list[0]["ef"] else None
+    fc = len(obs_list[0]["cf"][0])
+    fg = len(obs_list[0]["g"])
+    if fe is None:
+        fe = next((len(o["ef"][0]) for o in obs_list if o["ef"]), 1)
+
+    eid = torch.zeros(B, E, dtype=torch.long)
+    ef = torch.zeros(B, E, fe)
+    emask = torch.ones(B, E, dtype=torch.bool)
+    g = torch.zeros(B, fg)
+    ctx = torch.zeros(B, dtype=torch.long)
+    cf = torch.zeros(B, C, fc)
+    cref = torch.full((B, C), -1, dtype=torch.long)
+    cmask = torch.ones(B, C, dtype=torch.bool)
+    for i, o in enumerate(obs_list):
+        n = len(o["eid"])
+        if n:
+            eid[i, :n] = torch.tensor(o["eid"])
+            ef[i, :n] = torch.tensor(o["ef"])
+            emask[i, :n] = False
+        g[i] = torch.tensor(o["g"])
+        ctx[i] = o["ctx"]
+        m = len(o["cf"])
+        cf[i, :m] = torch.tensor(o["cf"])
+        cref[i, :m] = torch.tensor(o["cref"])
+        cmask[i, :m] = False
+    out = dict(eid=eid, ef=ef, emask=emask, g=g, ctx=ctx, cf=cf, cref=cref, cmask=cmask)
+    return {k: v.to(device) for k, v in out.items()}
+
+
+@torch.no_grad()
+def act(model: PolicyValueNet, obs_list: list[dict[str, Any]], greedy: list[bool]) -> list[dict[str, float]]:
+    """推論: 行動をサンプリングし、log確率と価値を返す。"""
+    model.eval()
+    b = collate(obs_list)
+    logits, value = model(b)
+    logp_all = F.log_softmax(logits, dim=-1)
+    sampled = torch.distributions.Categorical(logits=logits).sample()
+    best = logits.argmax(dim=-1)
+    out = []
+    for i in range(len(obs_list)):
+        a = int(best[i] if greedy[i] else sampled[i])
+        out.append({"a": a, "logp": float(logp_all[i, a]), "v": float(value[i])})
+    return out

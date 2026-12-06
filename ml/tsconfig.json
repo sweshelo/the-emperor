@@ -1,0 +1,13 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "baseUrl": ".",
+    // the-fool 側のソースは override 修飾子を付けていないため無効化する
+    "noImplicitOverride": false,
+    "paths": {
+      "@/*": ["../the-fool/src/*"]
+    }
+  },
+  "include": ["src/**/*", "tests/**/*"],
+  "exclude": []
+}

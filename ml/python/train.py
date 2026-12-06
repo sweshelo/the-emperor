@@ -1,0 +1,125 @@
+"""自己対戦 PPO の学習ループ。
+
+  python ml/python/train.py --iters 50 --workers 4 --games 32 --out ml/runs/exp1
+
+出力（--out 以下）:
+  config.json        学習設定と次元情報
+  metrics.jsonl      イテレーションごとの損失・自己対戦統計・ベースライン評価
+  ckpt_XXXX.pt       チェックポイント（モデル重み＋オプティマイザ）
+  latest.pt          最新チェックポイント
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from coj_ml.model import Dims, PolicyValueNet, act  # noqa: E402
+from coj_ml.ppo import PPOConfig, update  # noqa: E402
+from coj_ml.selfplay import Worker, play, summarize  # noqa: E402
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--iters", type=int, default=20)
+    ap.add_argument("--workers", type=int, default=2)
+    ap.add_argument("--games", type=int, default=32, help="1イテレーション・1ワーカーあたりの試合数")
+    ap.add_argument("--concurrency", type=int, default=16, help="1ワーカー内の同時試合数")
+    ap.add_argument("--opponent", default="self", choices=["self", "random", "greedy", "mix"])
+    ap.add_argument("--eval-every", type=int, default=5)
+    ap.add_argument("--eval-games", type=int, default=50, help="評価時の1ワーカーあたり試合数")
+    ap.add_argument("--out", default="runs/default")
+    ap.add_argument("--resume", default=None)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--d", type=int, default=64)
+    ap.add_argument("--layers", type=int, default=2)
+    ap.add_argument("--lr", type=float, default=3e-4)
+    args = ap.parse_args()
+
+    torch.manual_seed(args.seed)
+    torch.set_num_threads(max(1, torch.get_num_threads()))
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+
+    workers = [Worker(seed=args.seed * 1000 + i + 1) for i in range(args.workers)]
+    dims = Dims.from_json(workers[0].dims)
+    model = PolicyValueNet(dims, d=args.d, layers=args.layers)
+    cfg = PPOConfig(lr=args.lr)
+    opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
+    start = 0
+    if args.resume:
+        ck = torch.load(args.resume, weights_only=False)
+        model.load_state_dict(ck["model"])
+        opt.load_state_dict(ck["opt"])
+        start = ck["iter"] + 1
+
+    (out / "config.json").write_text(
+        json.dumps({"args": vars(args), "dims": workers[0].dims, "decks": workers[0].decks, "ppo": cfg.__dict__}, ensure_ascii=False, indent=2)
+    )
+    metrics = (out / "metrics.jsonl").open("a")
+    infer = lambda obs, greedy: act(model, obs, greedy)  # noqa: E731
+
+    def evaluate(it: int) -> dict:
+        res = {}
+        for opp in ("random", "greedy"):
+            _, results = play(workers, infer, args.eval_games, opponent=opp, greedy=True, concurrency=args.concurrency)
+            res[opp] = summarize(results)
+        return res
+
+    try:
+        if start == 0:
+            ev = evaluate(-1)
+            print(f"[eval  init] vs random {ev['random']['win_rate']:.3f}  vs greedy {ev['greedy']['win_rate']:.3f}", flush=True)
+            metrics.write(json.dumps({"iter": -1, "eval": ev}) + "\n")
+            metrics.flush()
+
+        for it in range(start, start + args.iters):
+            t0 = time.time()
+            opponent = args.opponent
+            if opponent == "mix":
+                opponent = ["self", "self", "greedy", "random"][it % 4]
+            episodes, results = play(workers, infer, args.games, opponent=opponent, concurrency=args.concurrency)
+            t_play = time.time() - t0
+            stats = update(model, opt, episodes, cfg)
+            t_train = time.time() - t0 - t_play
+            sp = summarize(results)
+            rec = {
+                "iter": it,
+                "opponent": opponent,
+                "selfplay": sp,
+                "train": stats,
+                "time": {"play": round(t_play, 2), "train": round(t_train, 2)},
+                "games_per_sec": round(len(results) / max(t_play, 1e-6), 2),
+            }
+            line = (
+                f"[iter {it:4d}] {opponent:6s} games={len(results)} "
+                f"({rec['games_per_sec']}/s) samples={stats.get('samples', 0)} "
+                f"vloss={stats.get('value_loss', 0):.3f} ent={stats.get('entropy', 0):.3f} "
+                f"play={t_play:.1f}s train={t_train:.1f}s"
+            )
+            if (it + 1) % args.eval_every == 0:
+                ev = evaluate(it)
+                rec["eval"] = ev
+                line += f" | eval vs random {ev['random']['win_rate']:.3f} vs greedy {ev['greedy']['win_rate']:.3f}"
+            print(line, flush=True)
+            metrics.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            metrics.flush()
+            ck = {"model": model.state_dict(), "opt": opt.state_dict(), "iter": it, "dims": workers[0].dims, "args": vars(args)}
+            torch.save(ck, out / "latest.pt")
+            if (it + 1) % args.eval_every == 0:
+                torch.save(ck, out / f"ckpt_{it:04d}.pt")
+    finally:
+        for w in workers:
+            w.close()
+        metrics.close()
+
+
+if __name__ == "__main__":
+    main()
