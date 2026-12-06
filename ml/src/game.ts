@@ -5,12 +5,19 @@
  * メインフェイズの行動選択を、すべて Agent.decide() にルーティングする。
  */
 import { Player } from '@/package/core/class/Player';
-import type { Card } from '@/package/core/class/card';
+import { Card } from '@/package/core/class/card';
 import type { Core } from '@/package/core/index';
 import { HeadlessRoom, type GameResult, type PromptRequest } from './room';
 import { enumerateMainActions } from './actions';
-import { ObservationBuilder, type CandidateSpec, type DecisionContext, type Observation } from './encode';
+import {
+  ObservationBuilder,
+  type CandidateSpec,
+  type DecisionContext,
+  type Observation,
+  type PromptContext,
+} from './encode';
 import type { Agent } from './agents';
+import { activeStacks, installStackTracker } from './stack-tracker';
 import type { DeckList } from './decks';
 
 export interface Step {
@@ -53,6 +60,23 @@ function findCard(core: Core, id: string): Card | undefined {
     }
   }
   return undefined;
+}
+
+installStackTracker();
+
+/**
+ * prompt を出した効果の文脈を復元する。
+ * System.prompt の promptId は `${stack.id}_${Date.now()}` なので、末尾を外してスタックを探す。
+ * 見つからない場合（ブロック選択など）は、いま解決中の一番内側のスタックで代用する。
+ */
+function promptContext(core: Core, promptId: string): PromptContext {
+  const stacks = activeStacks(core);
+  const cut = promptId.lastIndexOf('_');
+  const stackId = cut > 0 ? promptId.slice(0, cut) : '';
+  const stack = stacks.find(st => st.id === stackId) ?? stacks[stacks.length - 1];
+  if (!stack) return {};
+  const source = stack.processing ?? (stack.source instanceof Card ? stack.source : undefined);
+  return { source, event: stack.type };
 }
 
 export async function runGame(
@@ -115,14 +139,19 @@ async function runGameUnsafe(
   });
 
   /** 1回の意思決定。候補が1つなら問い合わせずに即決する */
-  const decide = async (playerId: string, ctx: DecisionContext, specs: CandidateSpec[]): Promise<number> => {
+  const decide = async (
+    playerId: string,
+    ctx: DecisionContext,
+    specs: CandidateSpec[],
+    prompt: PromptContext = {}
+  ): Promise<number> => {
     progress++;
     if (specs.length <= 1) return 0;
     const player = core.players.find(p => p.id === playerId);
     if (!player) throw new Error(`unknown player ${playerId}`);
     const seat = seatOf(playerId);
     const agent = agents[seat];
-    const obs = new ObservationBuilder(core, player).build(ctx, specs);
+    const obs = new ObservationBuilder(core, player).build(ctx, specs, prompt);
     pending++;
     try {
       const res = await agent.decide({ gameId, playerId, ctx, obs, n: specs.length, kinds: specs.map(s => s.kind) });
@@ -138,10 +167,13 @@ async function runGameUnsafe(
 
   const answerPrompt = async (req: PromptRequest): Promise<string[]> => {
     const { choices, playerId } = req;
+    // ブロック選択はスタック外で行われるため、いま宣言中のアタッカーを効果元として渡す
+    const prompt: PromptContext =
+      choices.type === 'block' && attacker ? { source: attacker, event: 'attack' } : promptContext(core, req.promptId);
     switch (choices.type) {
       case 'option': {
         const specs: CandidateSpec[] = choices.items.map((_, i) => ({ kind: 'pick', optionIndex: i }));
-        const i = await decide(playerId, 'option', specs);
+        const i = await decide(playerId, 'option', specs, prompt);
         const item = choices.items[i];
         return item ? [item.id] : [];
       }
@@ -152,7 +184,7 @@ async function runGameUnsafe(
         const cancelable = choices.type === 'intercept' || choices.isCancelable === true;
         const specs: CandidateSpec[] = items.map(it => ({ kind: 'pick', card: it.card }));
         if (cancelable || specs.length === 0) specs.push({ kind: 'pass' });
-        const i = await decide(playerId, choices.type, specs);
+        const i = await decide(playerId, choices.type, specs, prompt);
         const item = items[i];
         return item ? [item.id] : [];
       }
@@ -164,7 +196,7 @@ async function runGameUnsafe(
         while (chosen.length < need) {
           const specs: CandidateSpec[] = remaining.map(it => ({ kind: 'pick', card: it.card }));
           if (choices.isCancelable === true && chosen.length === 0) specs.push({ kind: 'pass' });
-          const i = await decide(playerId, 'card', specs);
+          const i = await decide(playerId, 'card', specs, prompt);
           const [item] = remaining.splice(i, 1);
           if (!item) break;
           chosen.push(item.id);
@@ -174,6 +206,8 @@ async function runGameUnsafe(
     }
   };
 
+  /** 宣言中のアタッカー（ブロック選択の文脈に使う） */
+  let attacker: Card | undefined;
   const mulliganCount = new Map<string, number>();
   room.hooks = {
     onPrompt: req => {
@@ -244,6 +278,7 @@ async function runGameUnsafe(
       if (!chosen) throw new Error('no candidate');
       actions++;
       actionsThisTurn++;
+      attacker = chosen.spec.kind === 'attack' ? chosen.spec.card : undefined;
       try {
         await core.handleMessage(chosen.message);
         consecutiveErrors = 0;
@@ -251,6 +286,8 @@ async function runGameUnsafe(
         // エンジン側の検証で弾かれた手。続行するが、連続する場合は打ち切る
         consecutiveErrors++;
         if (consecutiveErrors > 5) throw e;
+      } finally {
+        attacker = undefined;
       }
     }
   };

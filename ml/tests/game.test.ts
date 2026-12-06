@@ -71,3 +71,33 @@ describe('invalid decks', () => {
     expect(loaded.map(d => d.name)).toEqual([b.name]);
   });
 });
+
+describe('observation v2', () => {
+  test('効果の選択・ブロックでは効果元カードが観測に入る', async () => {
+    const counts: Record<number, { n: number; src: number }> = {};
+    const greedy = new GreedyAgent();
+    const spy = {
+      name: 'spy',
+      record: false,
+      decide: async (req: Parameters<GreedyAgent['decide']>[0]) => {
+        const c = (counts[req.obs.ctx] ??= { n: 0, src: 0 });
+        c.n++;
+        if (req.obs.src >= 0) c.src++;
+        return greedy.decide(req);
+      },
+    };
+    for (let i = 0; i < 6; i++) {
+      const a = pool[i % pool.length];
+      const b = pool[(i + 1) % pool.length];
+      if (!a || !b) throw new Error('deck pool is empty');
+      await runGame([a, b], [spy, spy]);
+    }
+    // ctx: 0=main 1=unit 2=card 3=option 4=block 5=intercept 6=mulligan
+    expect(counts[0]?.src ?? 0).toBe(0);
+    // 効果起因のアタックによるブロックなど、まれに文脈が取れないケースがあるため 9 割以上で判定
+    for (const ctx of [1, 4, 5]) {
+      const c = counts[ctx];
+      if (c && c.n > 0) expect(c.src / c.n).toBeGreaterThanOrEqual(0.9);
+    }
+  });
+});

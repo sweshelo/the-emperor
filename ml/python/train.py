@@ -69,6 +69,11 @@ def main() -> None:
     total_games = 0
     if args.resume:
         ck = torch.load(args.resume, weights_only=False)
+        if ck.get("dims") != workers[0].dims:
+            raise SystemExit(
+                f"チェックポイントの入力次元が現在の観測と一致しません（{ck.get('dims')} != {workers[0].dims}）。"
+                " 観測フォーマットが変わっているため、別の --out で学習し直してください。"
+            )
         model.load_state_dict(ck["model"])
         opt.load_state_dict(ck["opt"])
         start = ck["iter"] + 1

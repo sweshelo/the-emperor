@@ -48,12 +48,12 @@ drop role coj_ml_reader;
 
 - **スマホから**: インスタンス詳細 → 「ログ」→ **シリアルポート 1（コンソール）** に `[iter ...]` 行が流れます
 - **SSH できるとき**: `sudo tail -f /var/log/coj-train.log`
-- 出力は VM の `/opt/coj/the-emperor/ml/runs/cloud/`（`latest.pt`, `metrics.jsonl`）
+- 出力は VM の `/opt/coj/the-emperor/ml/runs/cloud-v2/`（`latest.pt`, `metrics.jsonl`）
 
 ## 4. 結果を取り出す（PC に戻ってから）
 
 ```sh
-gcloud compute scp --recurse <VM名>:/opt/coj/the-emperor/ml/runs/cloud ./runs-cloud --zone <ゾーン>
+gcloud compute scp --recurse <VM名>:/opt/coj/the-emperor/ml/runs/cloud-v2 ./runs-cloud --zone <ゾーン>
 ```
 
 VM が停止済みなら一度起動してから取り出してください（起動スクリプトは学習を再開しますが、

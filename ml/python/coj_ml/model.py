@@ -55,6 +55,8 @@ class PolicyValueNet(nn.Module):
         self.cand_proj = nn.Linear(dims.candidate, d)
         self.score = mlp(4 * d, d, 1)
         self.value = mlp(d, d, 1)
+        # v2: 選択を求めている効果元カードのトークンを状態に混ぜる
+        self.src_mix = nn.Linear(d, d)
 
     def forward(self, b: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
         ent = self.card_emb(b["eid"]) + self.ent_proj(b["ef"])  # [B,E,d]
@@ -62,8 +64,10 @@ class PolicyValueNet(nn.Module):
         x = torch.cat([state_tok, ent], dim=1)
         pad = torch.cat([torch.zeros_like(b["emask"][:, :1]), b["emask"]], dim=1)
         h = self.encoder(x, src_key_padding_mask=pad)
-        state = h[:, 0]  # [B,d]
         toks = h[:, 1:]  # [B,E,d]
+        src = b["src"]  # [B]
+        src_tok = toks[torch.arange(toks.size(0)), src.clamp(min=0)] * (src >= 0).unsqueeze(-1).float()
+        state = h[:, 0] + self.src_mix(src_tok)  # [B,d]
 
         def gather(cref: torch.Tensor) -> torch.Tensor:
             idx = cref.clamp(min=0).unsqueeze(-1).expand(-1, -1, toks.size(-1))
@@ -98,7 +102,9 @@ def collate(obs_list: list[dict[str, Any]], device: str = "cpu") -> dict[str, to
     cref = torch.full((B, C), -1, dtype=torch.long)
     cref2 = torch.full((B, C), -1, dtype=torch.long)
     cmask = torch.ones(B, C, dtype=torch.bool)
+    src = torch.full((B,), -1, dtype=torch.long)
     for i, o in enumerate(obs_list):
+        src[i] = o.get("src", -1)
         n = len(o["eid"])
         if n:
             eid[i, :n] = torch.tensor(o["eid"])
@@ -111,7 +117,7 @@ def collate(obs_list: list[dict[str, Any]], device: str = "cpu") -> dict[str, to
         cref[i, :m] = torch.tensor(o["cref"])
         cref2[i, :m] = torch.tensor(o.get("cref2", [-1] * m))
         cmask[i, :m] = False
-    out = dict(eid=eid, ef=ef, emask=emask, g=g, ctx=ctx, cf=cf, cref=cref, cref2=cref2, cmask=cmask)
+    out = dict(eid=eid, ef=ef, emask=emask, g=g, ctx=ctx, cf=cf, cref=cref, cref2=cref2, cmask=cmask, src=src)
     return {k: v.to(device) for k, v in out.items()}
 
 

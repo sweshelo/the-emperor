@@ -8,6 +8,10 @@ import type { Core } from '@/package/core/index';
 import type { Player } from '@/package/core/class/Player';
 import { Card, Intercept, Unit } from '@/package/core/class/card';
 import type { KeywordEffect } from '@/submodule/suit/types';
+import { cardEvents, commonEvents, internalEvents } from '@/game-data/effects/schema/events';
+
+/** 観測フォーマットのバージョン。入力の形を変えたら上げる（古いチェックポイントとの取り違え防止） */
+export const OBS_VERSION = 2;
 
 /** カードIDの語彙。0 はパディング、1 は「不明（伏せカード）」 */
 const vocabIds = [...catalog.keys()].sort();
@@ -15,7 +19,19 @@ const vocab = new Map<string, number>(vocabIds.map((id, i) => [id, i + 2]));
 export const VOCAB_SIZE = vocabIds.length + 2;
 export const UNKNOWN_CARD = 1;
 
-export const ZONES = ['myHand', 'myField', 'myTrigger', 'oppField', 'oppTrigger', 'myJoker', 'other'] as const;
+export const ZONES = [
+  'myHand',
+  'myField',
+  'myTrigger',
+  'oppField',
+  'oppTrigger',
+  'myJoker',
+  'other',
+  // v2: 種類ごとに集約したゾーン（count 特徴量に枚数）
+  'myDeck',
+  'myTrash',
+  'oppTrash',
+] as const;
 export type Zone = (typeof ZONES)[number];
 
 const TYPES = ['unit', 'advanced_unit', 'intercept', 'trigger', 'joker', 'virus'] as const;
@@ -38,9 +54,14 @@ const KEYWORDS: KeywordEffect[] = [
 ];
 
 /** 1エンティティ（カード）あたりの特徴量次元 */
-export const ENTITY_DIM = ZONES.length + TYPES.length + 7 + 6 + KEYWORDS.length;
-export const GLOBAL_DIM = 20;
-export const MAX_ENTITIES = 48;
+/** 効果解決の起点になったイベント種別（選択を求めている効果の文脈） */
+const EVENTS: string[] = [...cardEvents, ...commonEvents, ...internalEvents];
+
+/** 末尾の2つは v2 で追加: 集約枚数 / 選択を求めている効果元カードか */
+export const ENTITY_DIM = ZONES.length + TYPES.length + 7 + 6 + KEYWORDS.length + 2;
+const BASE_GLOBAL_DIM = 20;
+export const GLOBAL_DIM = BASE_GLOBAL_DIM + EVENTS.length + 2;
+export const MAX_ENTITIES = 96;
 
 export const CONTEXTS = ['main', 'unit', 'card', 'option', 'block', 'intercept', 'mulligan'] as const;
 export type DecisionContext = (typeof CONTEXTS)[number];
@@ -79,6 +100,16 @@ export interface Observation {
   cref: number[];
   /** 2つ目の参照（進化元・オーバーライドの重ねるカード）。-1 は参照なし */
   cref2: number[];
+  /** 選択を求めている効果元カードのエンティティ（-1 はなし） */
+  src: number;
+}
+
+/** prompt で選択を求めている効果の文脈 */
+export interface PromptContext {
+  /** 効果元のカード */
+  source?: Card;
+  /** 効果の起点になったイベント（drive, attack, turnStart ...） */
+  event?: string;
 }
 
 export interface CandidateSpec {
@@ -104,7 +135,7 @@ function cardBP(card: Card): number {
   return bp[Math.min(Math.max(card.lv, 1), 3) - 1] ?? 0;
 }
 
-function entityFeatures(card: Card | undefined, zone: Zone): number[] {
+function entityFeatures(card: Card | undefined, zone: Zone, count: number = 1): number[] {
   const z = oneHot(ZONES.length, ZONES.indexOf(zone));
   if (!card) {
     // 伏せカード：ゾーン以外は不明
@@ -124,8 +155,12 @@ function entityFeatures(card: Card | undefined, zone: Zone): number[] {
     unit?.isBooted ? 1 : 0,
     intercept?.revealed ? 1 : 0,
     ...KEYWORDS.map(k => (unit?.hasKeyword(k) ? 1 : 0)),
+    count / 3,
+    0, // isSource（build で設定）
   ];
 }
+
+const SOURCE_FLAG = ENTITY_DIM - 1;
 
 export class ObservationBuilder {
   private eid: number[] = [];
@@ -149,15 +184,26 @@ export class ObservationBuilder {
     });
   }
 
-  private add(card: Card, zone: Zone): number {
+  private add(card: Card, zone: Zone, count: number = 1): number {
     const existing = this.index.get(card.id);
     if (existing !== undefined) return existing;
     if (this.eid.length >= MAX_ENTITIES) return -1;
     const i = this.eid.length;
     this.eid.push(vocab.get(card.catalogId) ?? UNKNOWN_CARD);
-    this.ef.push(entityFeatures(card, zone));
+    this.ef.push(entityFeatures(card, zone, count));
     this.index.set(card.id, i);
     return i;
+  }
+
+  /** 同じカードを1エンティティにまとめて登録する（デッキ残り・捨札） */
+  private addAggregated(cards: Card[], zone: Zone): void {
+    const groups = new Map<string, { card: Card; count: number }>();
+    for (const c of cards) {
+      const g = groups.get(c.catalogId);
+      if (g) g.count++;
+      else groups.set(c.catalogId, { card: c, count: 1 });
+    }
+    for (const { card, count } of groups.values()) this.add(card, zone, count);
   }
 
   private addHidden(id: string, zone: Zone): void {
@@ -197,7 +243,12 @@ export class ObservationBuilder {
     ];
   }
 
-  build(ctx: DecisionContext, candidates: CandidateSpec[]): Observation {
+  build(ctx: DecisionContext, candidates: CandidateSpec[], prompt: PromptContext = {}): Observation {
+    // 効果元カード（盤面にあれば既存エンティティ、無ければ追加）
+    const src = prompt.source ? this.add(prompt.source, 'other') : -1;
+    const srcFeatures = src >= 0 ? this.ef[src] : undefined;
+    if (srcFeatures) srcFeatures[SOURCE_FLAG] = 1;
+
     const cf: number[][] = [];
     const cref: number[] = [];
     const cref2: number[] = [];
@@ -209,9 +260,22 @@ export class ObservationBuilder {
       cref.push(c.card ? this.add(c.card, 'other') : -1);
       cref2.push(c.card2 ? this.add(c.card2, 'other') : -1);
     }
+
+    // 盤面・候補の後に、残り枠でデッキ残り（自分は中身を知っている）と捨札（公開情報）を入れる
+    const opp = this.core.players.find(p => p.id !== this.me.id);
+    this.addAggregated(this.me.deck, 'myDeck');
+    this.addAggregated(this.me.trash, 'myTrash');
+    if (opp) this.addAggregated(opp.trash, 'oppTrash');
+
+    const promptGlobals = [
+      ...oneHot(EVENTS.length, prompt.event ? EVENTS.indexOf(prompt.event) : -1),
+      prompt.source ? 1 : 0,
+      prompt.source && prompt.source.owner.id === this.me.id ? 1 : 0,
+    ];
     return {
       ctx: CONTEXTS.indexOf(ctx),
-      g: this.globals(),
+      g: [...this.globals(), ...promptGlobals],
+      src,
       eid: this.eid,
       ef: this.ef,
       cf,
@@ -222,6 +286,7 @@ export class ObservationBuilder {
 }
 
 export const DIMS = {
+  obsVersion: OBS_VERSION,
   vocab: VOCAB_SIZE,
   entity: ENTITY_DIM,
   global: GLOBAL_DIM,

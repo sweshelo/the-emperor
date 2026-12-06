@@ -1,13 +1,13 @@
 #!/bin/bash
 # Google Compute Engine の「起動スクリプト」にそのまま貼り付けて使う。
-# 起動のたびに実行され、学習は ml/runs/cloud から自動で再開する。
+# 起動のたびに実行され、学習は ml/runs/cloud-v2 から自動で再開する。
 # SSH から手動実行する場合: sudo SUPABASE_DB_URL='postgres://...' HOURS=20 bash gce-startup.sh
 # CSV から取り込む場合:     sudo DECKS_FROM=$HOME/decks.csv [RANKING_FROM=$HOME/ranking.csv] HOURS=20 bash gce-startup.sh
 #
 # インスタンスのメタデータ（カスタムメタデータ）:
 #   supabase-db-url   本番 DB の接続文字列（読み取り専用ロール推奨）。未指定なら自動生成デッキで学習
 #   hours             学習時間の上限（既定 20）
-#   branch            the-emperor のブランチ（既定 feat/ml-agent）
+#   branch            the-emperor のブランチ（既定 feat/ml-obs-v2）
 #   shutdown-after    1 なら学習終了後に VM を停止して課金を止める（既定 1）
 set -u
 META=http://metadata.google.internal/computeMetadata/v1/instance/attributes
@@ -15,8 +15,10 @@ meta() { curl -sf -H 'Metadata-Flavor: Google' "$META/$1"; }
 
 DB_URL=${SUPABASE_DB_URL:-$(meta supabase-db-url || true)}
 HOURS=${HOURS:-$(meta hours || echo 20)}
-BRANCH=$(meta branch || echo feat/ml-agent)
+BRANCH=$(meta branch || echo feat/ml-obs-v2)
 SHUTDOWN=$(meta shutdown-after || echo 1)
+# 観測フォーマットごとに出力先を分ける（v1 のチェックポイントからは再開できない）
+OUT=${OUT:-ml/runs/cloud-v2}
 WORK=/opt/coj
 LOG=/var/log/coj-train.log
 REPO=$WORK/the-emperor
@@ -66,7 +68,7 @@ ${ML_DECKS:+export ML_DECKS="$ML_DECKS"}
 "$WORK/venv/bin/python" -u ml/python/train.py \\
   --iters 100000 --workers 0 --games 32 --concurrency 16 \\
   --opponent mix --eval-every 20 --eval-games 10 \\
-  --out ml/runs/cloud --auto-resume --hours "$HOURS" 2>&1 | tee -a "$LOG" > /dev/ttyS0
+  --out $OUT --auto-resume --hours "$HOURS" 2>&1 | tee -a "$LOG" > /dev/ttyS0
 echo "[coj] train finished" | tee -a "$LOG" > /dev/ttyS0
 if [ "$SHUTDOWN" = "1" ]; then shutdown -h now; fi
 SCRIPT

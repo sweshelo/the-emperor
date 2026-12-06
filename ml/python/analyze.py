@@ -45,11 +45,15 @@ def main() -> None:
 
     ck = torch.load(args.ckpt, weights_only=False)
     dims = Dims.from_json(ck["dims"])
+    # 解析に使うワーカーの観測フォーマットと一致しているかは Worker 起動後に確認する
     a = ck.get("args", {})
     model = PolicyValueNet(dims, d=a.get("d", 64), layers=a.get("layers", 2))
     model.load_state_dict(ck["model"])
 
     w = Worker(seed=12345)
+    if w.dims != ck["dims"]:
+        w.close()
+        raise SystemExit("チェックポイントと現在の観測フォーマットが一致しません。学習時と同じブランチで実行してください。")
     try:
         episodes, results = play([w], lambda o, g: act(model, o, g), args.games, opponent=args.opponent, greedy=True, concurrency=args.games)
     finally:
