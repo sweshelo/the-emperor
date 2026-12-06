@@ -18,7 +18,16 @@ function isImplemented(c: CatalogWithHandler): boolean {
   return hasHandler || c.ability.trim() === '';
 }
 
+/** デッキ本体（40枚）に入れられるカード種別。Player.initDeck が受け付けるもの */
+const DECK_CARD_TYPES = new Set(['unit', 'advanced_unit', 'intercept', 'trigger']);
+
+/** Player.initDeck で例外にならないデッキか */
+export function isPlayableDeck(d: { cards: string[]; jokers: string[] }): boolean {
+  return d.cards.every(id => DECK_CARD_TYPES.has(catalog.get(id)?.type ?? ''));
+}
+
 function isUsable(c: CatalogWithHandler): boolean {
+  if (!DECK_CARD_TYPES.has(c.type)) return false;
   if (c.species?.includes('ウィルス')) return false;
   return isImplemented(c);
 }
@@ -93,12 +102,11 @@ function isDeckList(v: unknown): v is DeckList {
 export async function loadDeckPool(path: string): Promise<DeckList[]> {
   const raw: unknown = await Bun.file(resolveFromCwd(path)).json();
   if (!Array.isArray(raw)) throw new Error('デッキファイルは DeckList の配列である必要があります');
-  const decks = raw.filter(isDeckList);
-  for (const d of decks) {
-    for (const id of [...d.cards, ...d.jokers]) {
-      if (!catalog.has(id)) throw new Error(`カタログに存在しないカード: ${id} (${d.name})`);
-    }
-  }
+  // カタログに無いカードや、デッキに入れられない種別（ジョーカー等）を含むデッキは除外する
+  const decks = raw.filter(isDeckList).filter(d => d.jokers.every(id => catalog.has(id)) && isPlayableDeck(d));
+  const dropped = raw.length - decks.length;
+  if (dropped > 0) process.stderr.write(`[decks] ${dropped} decks dropped (invalid cards)\n`);
+  if (decks.length === 0) throw new Error('有効なデッキがありません');
   return decks;
 }
 
@@ -127,7 +135,7 @@ export function sanitizeRealDecks(src: DeckSource['decks']): DeckList[] {
   const out: DeckList[] = [];
   for (const d of src) {
     if (d.cards.length !== DECK_SIZE) continue;
-    if (!d.cards.every(id => catalog.has(id))) continue;
+    if (!isPlayableDeck(d)) continue;
     const jokers = d.jokers.filter(id => catalog.get(id)?.type === 'joker');
     const key = [...d.cards].sort().join(',') + '|' + [...jokers].sort().join(',');
     if (seen.has(key)) continue;
@@ -162,7 +170,7 @@ function weightedPick<T>(rng: () => number, items: T[], weight: (t: T) => number
 export function synthesizeDecks(source: DeckSource, count: number, seed: number): DeckList[] {
   const rng = mulberry32(seed);
   const usage = new Map(source.ranking.map(r => [r.cardId, r.useCount]));
-  const usable = [...catalog.values()].filter(c => isUsable(c) && c.type !== 'joker');
+  const usable = [...catalog.values()].filter(isUsable);
   const ranked = usable.filter(c => (usage.get(c.id) ?? 0) > 0);
   const pool = ranked.length >= 100 ? ranked : usable;
   const weightOf = (c: CatalogWithHandler): number => (usage.get(c.id) ?? 0) + 1;

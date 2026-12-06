@@ -60,6 +60,29 @@ export async function runGame(
   agents: [Agent, Agent],
   opts: GameOptions = {}
 ): Promise<GameRecord> {
+  try {
+    return await runGameUnsafe(decks, agents, opts);
+  } catch (e) {
+    // 盤面初期化の失敗など、試合の外側で起きた例外も異常終了の試合として返す
+    return {
+      winner: null,
+      reason: 'error',
+      turns: 0,
+      actions: 0,
+      decisions: 0,
+      steps: [[], []],
+      error: `setup: ${String(e)}`,
+      decks: [decks[0].name, decks[1].name],
+      firstPlayer: 0,
+    };
+  }
+}
+
+async function runGameUnsafe(
+  decks: [DeckList, DeckList],
+  agents: [Agent, Agent],
+  opts: GameOptions
+): Promise<GameRecord> {
   const maxActionsPerTurn = opts.maxActionsPerTurn ?? 30;
   const maxTotalActions = opts.maxTotalActions ?? 1500;
   const maxMulligans = opts.maxMulligans ?? 2;

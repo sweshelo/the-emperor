@@ -189,7 +189,13 @@ for await (const line of lines()) {
     bridge.onAct(msg.res);
   } else if (msg.cmd === 'play') {
     const cmd = parsePlay(msg);
-    current = current.then(() => play(cmd)).catch((e: unknown) => log('play failed', String(e)));
+    current = current
+      .then(() => play(cmd))
+      .catch((e: unknown) => {
+        // 失敗しても done は必ず返す（返さないと Python 側が待ち続ける）
+        log('play failed', String(e));
+        send({ t: 'done', games: 0, seconds: 0, error: String(e) });
+      });
   } else if (msg.cmd === 'quit') {
     break;
   }

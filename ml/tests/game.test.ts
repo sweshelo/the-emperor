@@ -2,7 +2,7 @@ import '../src/env';
 import { describe, expect, test } from 'bun:test';
 import { runGame } from '../src/game';
 import { GreedyAgent, RandomAgent } from '../src/agents';
-import { generateDeckPool } from '../src/decks';
+import { generateDeckPool, loadDeckPool } from '../src/decks';
 import { DIMS } from '../src/encode';
 
 const pool = generateDeckPool(1);
@@ -48,5 +48,26 @@ describe('headless game', () => {
       new RandomAgent(),
     ]);
     expect(checked).toBe(true);
+  });
+});
+
+describe('invalid decks', () => {
+  test('デッキに入れられないカードを含む試合はエラーの試合として返る', async () => {
+    const [a, b] = pool;
+    if (!a || !b) throw new Error('deck pool is empty');
+    const joker = a.jokers[0] ?? '';
+    const broken = { ...a, cards: [joker, ...a.cards.slice(1)] };
+    const rec = await runGame([broken, b], [new RandomAgent(), new RandomAgent()]);
+    expect(rec.error).toContain('setup');
+  });
+
+  test('loadDeckPool は不正なデッキを除外する', async () => {
+    const [a, b] = pool;
+    if (!a || !b) throw new Error('deck pool is empty');
+    const broken = { ...a, name: 'broken', cards: [a.jokers[0] ?? '', ...a.cards.slice(1)] };
+    const path = `/tmp/ml-pool-${Date.now()}.json`;
+    await Bun.write(path, JSON.stringify([broken, b]));
+    const loaded = await loadDeckPool(path);
+    expect(loaded.map(d => d.name)).toEqual([b.name]);
   });
 });
