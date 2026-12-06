@@ -11,7 +11,14 @@
  */
 
 const theFoolDir = new URL('../../the-fool', import.meta.url).pathname;
+/** chdir 前のカレントディレクトリ。CLI 引数の相対パスはこれを基準に解決する */
+const originalCwd = process.cwd();
 process.chdir(theFoolDir);
+
+/** 起動時のカレントディレクトリ基準で絶対パスに変換する */
+export function resolveFromCwd(p: string): string {
+  return p.startsWith('/') ? p : `${originalCwd}/${p}`;
+}
 
 const originalSetTimeout = globalThis.setTimeout;
 const zeroDelaySetTimeout = (handler: () => void): ReturnType<typeof originalSetTimeout> =>
@@ -52,4 +59,4 @@ export function log(...args: unknown[]): void {
   process.stderr.write(args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ') + '\n');
 }
 
-export const ENV = { theFoolDir, seed, verbose };
+export const ENV = { theFoolDir, originalCwd, seed, verbose };

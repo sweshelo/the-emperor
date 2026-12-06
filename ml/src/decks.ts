@@ -5,7 +5,7 @@
  */
 import catalog from '@/game-data/catalog';
 import type { CatalogWithHandler } from '@/game-data/factory';
-import { mulberry32 } from './env';
+import { mulberry32, resolveFromCwd } from './env';
 
 export interface DeckList {
   name: string;
@@ -91,7 +91,7 @@ function isDeckList(v: unknown): v is DeckList {
 }
 
 export async function loadDeckPool(path: string): Promise<DeckList[]> {
-  const raw: unknown = await Bun.file(path).json();
+  const raw: unknown = await Bun.file(resolveFromCwd(path)).json();
   if (!Array.isArray(raw)) throw new Error('デッキファイルは DeckList の配列である必要があります');
   const decks = raw.filter(isDeckList);
   for (const d of decks) {

@@ -13,7 +13,7 @@
  *
  * 出力にはユーザーID・デッキ名を含めない。公開リポジトリにはコミットしないこと（ml/data は .gitignore 済み）。
  */
-import { log } from './env';
+import { log, resolveFromCwd } from './env';
 import { sanitizeRealDecks, synthesizeDecks, type DeckSource, type RankingEntry } from './decks';
 import { SQL } from 'bun';
 
@@ -22,11 +22,14 @@ const arg = (name: string): string | undefined => {
   const i = args.indexOf(`--${name}`);
   return i >= 0 ? args[i + 1] : undefined;
 };
-const out = arg('out') ?? new URL('../data/pool.json', import.meta.url).pathname;
+const outArg = arg('out');
+const out = outArg ? resolveFromCwd(outArg) : new URL('../data/pool.json', import.meta.url).pathname;
 const synthCount = Number(arg('synth') ?? 300);
 const seed = Number(arg('seed') ?? 1);
-const from = arg('from');
-const rankingPath = arg('ranking');
+const fromArg = arg('from');
+const from = fromArg ? resolveFromCwd(fromArg) : undefined;
+const rankingArg = arg('ranking');
+const rankingPath = rankingArg ? resolveFromCwd(rankingArg) : undefined;
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
 const toStrings = (v: unknown): string[] => {
