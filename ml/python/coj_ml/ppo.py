@@ -3,8 +3,14 @@
 各選択の評価（信用割当）は GAE で行う:
   δ_t = r_t + γ V(s_{t+1}) − V(s_t)
   A_t = Σ (γλ)^k δ_{t+k}
-報酬は試合終了時の ±1 のみ。V(s) が「その局面からの勝率」を学ぶことで、
+報酬は試合終了時の ±1。V(s) が「その局面からの勝率」を学ぶことで、
 個々の選択に「勝率をどれだけ動かしたか」という優位度が割り当てられる。
+
+有利さの式による差分報酬（ポテンシャル型シェーピング）を足すこともできる:
+  r'_t = r_t + β (φ(s_{t+1}) − φ(s_t))、終局の φ は 0
+φ(s) は有利さの式（ml/src/potential.ts の材料 × 係数）を V と同じ [-1, 1] の尺度にしたもの。
+割引なし（γ=1）では試合全体の和が −β φ(s_0) という定数になるので、最善の戦い方は変わらない。
+効果は「価値ヘッドに β φ を足した予測」で優位度を測るのと同じで、価値ヘッドが未熟なうちの手がかりになる。
 """
 
 from __future__ import annotations
@@ -34,7 +40,24 @@ class PPOConfig:
     max_grad_norm: float = 1.0
 
 
-def compute_gae(ep: Episode, gamma: float, lam: float) -> tuple[list[float], list[float]]:
+@dataclass
+class Potential:
+    """有利さの式の係数（fit_potential.py の coef.json）"""
+
+    w: np.ndarray
+    b: float
+
+    def phi(self, obs: dict[str, Any]) -> float:
+        """局面の φ（[-1, 1]。勝つ確率 p を 2p-1 にしたもの = tanh(対数オッズ/2)）。材料がなければ 0"""
+        pf = obs.get("pf")
+        if not pf:
+            return 0.0
+        return float(np.tanh((float(np.dot(self.w, pf)) + self.b) / 2))
+
+
+def compute_gae(
+    ep: Episode, gamma: float, lam: float, phis: list[float] | None = None, beta: float = 0.0
+) -> tuple[list[float], list[float]]:
     T = len(ep.steps)
     adv = [0.0] * T
     ret = [0.0] * T
@@ -43,6 +66,9 @@ def compute_gae(ep: Episode, gamma: float, lam: float) -> tuple[list[float], lis
         v = ep.steps[t].v
         next_v = ep.steps[t + 1].v if t + 1 < T else 0.0
         r = ep.reward if t == T - 1 else 0.0
+        if phis is not None and beta:
+            next_phi = phis[t + 1] if t + 1 < T else 0.0
+            r += beta * (gamma * next_phi - phis[t])
         delta = r + gamma * next_v - v
         last = delta + gamma * lam * last
         adv[t] = last
@@ -60,6 +86,8 @@ def update(
     opt: torch.optim.Optimizer,
     episodes: list[Episode],
     cfg: PPOConfig,
+    potential: Potential | None = None,
+    beta: float = 0.0,
 ) -> dict[str, Any]:
     """PPO 更新。モデルが置かれたデバイスで学習する。
 
@@ -73,8 +101,12 @@ def update(
     advs_l: list[float] = []
     rets_l: list[float] = []
     auxs: list[list[int]] = []
+    phi_abs: list[float] = []
     for ep in episodes:
-        adv, ret = compute_gae(ep, cfg.gamma, cfg.lam)
+        phis = [potential.phi(s.obs) for s in ep.steps] if potential is not None and beta else None
+        if phis:
+            phi_abs.extend(abs(p) for p in phis)
+        adv, ret = compute_gae(ep, cfg.gamma, cfg.lam, phis, beta)
         for s, a_, r_ in zip(ep.steps, adv, ret):
             obs.append(s.obs)
             acts.append(s.a)
@@ -165,4 +197,7 @@ def update(
     keys = ("policy_loss", "value_loss", "entropy", "clipfrac", "aux_loss", "aux_recall10")
     out: dict[str, Any] = dict(zip(keys, (sums / max(n_mb, 1)).cpu().tolist()))
     out["samples"] = N
+    if phi_abs:
+        out["shaping_beta"] = beta
+        out["phi_abs_mean"] = float(np.mean(phi_abs))
     return out

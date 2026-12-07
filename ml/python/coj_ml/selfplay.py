@@ -76,6 +76,9 @@ class Worker:
         e["ML_SEED"] = str(seed)
         if env:
             e.update(env)
+        # ワーカーは ml/ で起動するので、実行した場所から見える相対パスは絶対パスにしておく
+        if e.get("ML_DECKS") and not Path(e["ML_DECKS"]).is_absolute() and Path(e["ML_DECKS"]).exists():
+            e["ML_DECKS"] = str(Path(e["ML_DECKS"]).resolve())
         self.proc = subprocess.Popen(
             ["bun", "run", "src/worker.ts"],
             cwd=ML_DIR,

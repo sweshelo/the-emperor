@@ -10,8 +10,8 @@
 import { ENV, log } from '../env';
 import { parseArgs } from 'node:util';
 import { config } from '@/config';
-import { DIMS, type Observation } from '../encode';
-import { GreedyAgent, RandomAgent, type Agent, type DecisionRequest, type DecisionResult } from '../agents';
+import { GreedyAgent, RandomAgent, type Agent } from '../agents';
+import { connectStdioModel } from '../stdio-model';
 import { deckProblems, generateDeckPool, loadDeckPool, type DeckList } from '../decks';
 import { LivePlayer, type OutMessage } from './player';
 
@@ -32,68 +32,10 @@ const { values: args } = parseArgs({
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
 
-// ---- 推論（Python 親プロセスと標準入出力で通信） ----
-
-class StdioModel implements Agent {
-  readonly name = 'model';
-  readonly record = false;
-  private waiting: ((v: Record<string, unknown>) => void)[] = [];
-
-  constructor() {
-    void this.readLoop();
-  }
-
-  private async readLoop(): Promise<void> {
-    const decoder = new TextDecoder();
-    let buf = '';
-    for await (const chunk of Bun.stdin.stream()) {
-      buf += decoder.decode(chunk, { stream: true });
-      let nl = buf.indexOf('\n');
-      while (nl >= 0) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        nl = buf.indexOf('\n');
-        if (!line) continue;
-        const msg: unknown = JSON.parse(line);
-        if (isRecord(msg)) this.waiting.shift()?.(msg);
-      }
-    }
-    log('[model] 推論プロセスとの接続が切れました');
-    process.exit(1);
-  }
-
-  request(obj: unknown): Promise<Record<string, unknown>> {
-    return new Promise(resolve => {
-      this.waiting.push(resolve);
-      process.stdout.write(JSON.stringify(obj) + '\n');
-    });
-  }
-
-  async decide(req: DecisionRequest): Promise<DecisionResult> {
-    const obs: Observation = req.obs;
-    const res = await this.request({ t: 'infer', obs });
-    const index = typeof res.a === 'number' ? res.a : 0;
-    const value = typeof res.v === 'number' ? res.v : undefined;
-    if (Array.isArray(res.p)) {
-      // 上位の候補と確率（なぜその手を選んだかの手がかり）
-      const top = res.p
-        .map((p: unknown, i) => ({ p: typeof p === 'number' ? p : 0, i }))
-        .sort((a, b) => b.p - a.p)
-        .slice(0, 3)
-        .map(({ p, i }) => `${req.kinds[i] ?? '?'}#${i} ${(p * 100).toFixed(0)}%`);
-      log(`  候補上位: ${top.join(' / ')}`);
-    }
-    return { index, value };
-  }
-}
-
 async function makeAgent(): Promise<Agent> {
   if (args.policy === 'greedy') return new GreedyAgent();
   if (args.policy === 'random') return new RandomAgent();
-  const model = new StdioModel();
-  const ready = await model.request({ t: 'hello', dims: DIMS });
-  if (ready.t !== 'ready') throw new Error(`推論プロセスが応答しません: ${JSON.stringify(ready)}`);
-  return model;
+  return connectStdioModel();
 }
 
 // ---- デッキ ----

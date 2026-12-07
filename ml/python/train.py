@@ -20,6 +20,7 @@ import sys
 import time
 from pathlib import Path
 
+import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -27,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from coj_ml import checkpoint  # noqa: E402
 from coj_ml.cards import DEFAULT_CARDS, DEFAULT_EMB, load_card_tables  # noqa: E402
 from coj_ml.model import Dims, PolicyValueNet, act  # noqa: E402
-from coj_ml.ppo import PPOConfig, update  # noqa: E402
+from coj_ml.ppo import Potential, PPOConfig, update  # noqa: E402
 from coj_ml.selfplay import JSON_BACKEND, Worker, play, summarize  # noqa: E402
 
 
@@ -78,6 +79,19 @@ def main() -> None:
         help="自己対戦中の推論に使う PyTorch の CPU スレッド数（Bun ワーカーと CPU を取り合わないよう絞る）。0 は既定のまま。"
         " PPO 更新では既定のスレッド数（物理コア数）に戻す",
     )
+    ap.add_argument("--potential", default=None, help="有利さの式の係数（fit_potential.py の coef.json）。--shaping と使う")
+    ap.add_argument(
+        "--shaping",
+        type=float,
+        default=0.0,
+        help="有利さの式による差分報酬の強さ β（0 で無効）。φ は V と同じ [-1, 1] の尺度。1 程度から始める",
+    )
+    ap.add_argument(
+        "--shaping-decay",
+        type=int,
+        default=0,
+        help="β をこのイテレーション数かけて 0 まで直線的に下げる（0 は一定）。開始点はチェックポイントに保存し、再開しても引き継ぐ",
+    )
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -104,6 +118,13 @@ def main() -> None:
     # 再開時はチェックポイントの語彙でワーカーを起動する（カタログ更新で埋め込みがずれないように）
     ck = checkpoint.load(args.resume) if args.resume else None
     env = checkpoint.vocab_env(ck, out)
+    potential: Potential | None = None
+    if args.shaping > 0:
+        if not args.potential:
+            raise SystemExit("--shaping には --potential（coef.json）が必要です")
+        coef = json.loads(Path(args.potential).read_text(encoding="utf-8"))
+        potential = Potential(np.asarray(coef["w"], dtype=np.float64), float(coef["b"]))
+        env["ML_POTENTIAL_FEATURES"] = "1"  # 観測に有利さの式の材料（obs["pf"]）を付けさせる
     # 特徴表の書き出し（export-cards.ts）も同じ語彙で行うよう、子プロセス全体に渡す
     os.environ.update(env)
     workers = [Worker(seed=args.seed * 1000 + run_salt * 100 + i + 1, env=env) for i in range(args.workers)]
@@ -115,6 +136,10 @@ def main() -> None:
             " 観測フォーマットが変わっているため、別の --out で学習し直してください。"
         )
     vocab = workers[0].vocab
+    if potential is not None and coef["features"] != workers[0].pf_names:
+        for w in workers:
+            w.close()
+        raise SystemExit(f"{args.potential} の材料の並びが現在のコードと違います: {coef['features']} != {workers[0].pf_names}")
     (out / "vocab.json").write_text(json.dumps(vocab, ensure_ascii=False), encoding="utf-8")
     dims = Dims.from_json(workers[0].dims)
     struct, text, card_meta = load_card_tables(
@@ -140,6 +165,17 @@ def main() -> None:
         opt.load_state_dict(ck["opt"])
         start = ck["iter"] + 1
         total_games = ck.get("total_games", 0)
+    # 差分報酬の減衰の開始点（再開しても引き継ぐ。β を変えた・初めて使う場合はここから）
+    shaping_start = start
+    if ck and ck.get("shaping") == args.shaping and ck.get("shaping_start") is not None:
+        shaping_start = ck["shaping_start"]
+
+    def shaping_beta(it: int) -> float:
+        if potential is None:
+            return 0.0
+        if args.shaping_decay <= 0:
+            return args.shaping
+        return args.shaping * max(0.0, 1.0 - (it - shaping_start) / args.shaping_decay)
 
     (out / "config.json").write_text(
         json.dumps(
@@ -187,7 +223,8 @@ def main() -> None:
             episodes, results = play(workers, infer, args.games, opponent=opponent, concurrency=args.concurrency)
             t_play = time.time() - t0
             torch.set_num_threads(train_threads)
-            stats = update(model, opt, episodes, cfg)
+            beta = shaping_beta(it)
+            stats = update(model, opt, episodes, cfg, potential, beta)
             sync_infer_model()
             total_games += len(results)
             t_train = time.time() - t0 - t_play
@@ -206,7 +243,8 @@ def main() -> None:
                 f"({rec['games_per_sec']}/s) samples={stats.get('samples', 0)} "
                 f"vloss={stats.get('value_loss', 0):.3f} ent={stats.get('entropy', 0):.3f} "
                 f"aux_r10={stats.get('aux_recall10', 0):.3f} "
-                f"play={t_play:.1f}s train={t_train:.1f}s"
+                + (f"shaping={beta:.2f} " if potential is not None else "")
+                + f"play={t_play:.1f}s train={t_train:.1f}s"
             )
             if (it + 1) % args.eval_every == 0 and args.eval_games > 0:
                 ev = evaluate(it)
@@ -215,7 +253,7 @@ def main() -> None:
             print(line, flush=True)
             metrics.write(json.dumps(rec, ensure_ascii=False) + "\n")
             metrics.flush()
-            ck = {"model": model.state_dict(), "opt": opt.state_dict(), "iter": it, "total_games": total_games, "dims": workers[0].dims, "vocab": vocab, "text_dim": text_dim, "cards": card_meta, "args": vars(args)}
+            ck = {"model": model.state_dict(), "opt": opt.state_dict(), "iter": it, "total_games": total_games, "dims": workers[0].dims, "vocab": vocab, "text_dim": text_dim, "cards": card_meta, "args": vars(args), "shaping": args.shaping, "shaping_start": shaping_start}
             torch.save(ck, out / "latest.pt")
             if (it + 1) % args.eval_every == 0:
                 torch.save(ck, out / f"ckpt_{it:04d}.pt")

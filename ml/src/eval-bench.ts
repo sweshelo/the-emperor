@@ -1,70 +1,115 @@
 /**
- * 選択の評価器の効果を測る：「元のエージェント＋評価器」と「元のエージェント」を対戦させる。
+ * 評価器の効果を測る対戦：A 側と B 側のそれぞれに、元のエージェント（model / greedy / random）と
+ * 評価器の有無を選んで対戦させ、A 側の勝率を出す。
  *
- *   bun run ml/src/eval-bench.ts --games 50 --potential ml/runs/potential/coef.json --decks ml/data/pool.json
+ *   # greedy＋評価器 対 greedy（モデルなしなら直接実行してよい）
+ *   bun run ml/src/eval-bench.ts --a greedy --a-eval --b greedy --games 50 --decks ml/data/pool.json
+ *   # モデルを使う組み合わせは python/eval_bench.py から起動する（推論を Python が返す）
+ *   python ml/python/eval_bench.py --ckpt ml/runs/real-decks/latest.pt --a model --a-eval --b greedy
  *
- * 同じデッキの組み合わせで、評価器を使う側を入れ替えて 2 試合ずつ行う（デッキの強さの差を打ち消す）。
+ * 同じデッキの組み合わせで、A と B の席を入れ替えて 2 試合ずつ行う（デッキの強さの差を打ち消す）。
  * 1 プロセスで 1 試合ずつ進める（評価器は試している間 Math.random を差し替えるため、試合を並行させない）。
  * 試合数を増やすときは、ML_SEED を変えて複数プロセスで並べる。
+ * stdout は推論のやり取りに使うことがあるので、試合ごとの結果は --out のファイルに、ログは stderr に出す。
  */
 import { ENV, log, resolveFromCwd } from './env';
 import { parseArgs } from 'node:util';
+import { appendFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { runGame } from './game';
 import { HeadlessRoom } from './room';
 import { GreedyAgent, RandomAgent, type Agent } from './agents';
 import { generateDeckPool, loadDeckPool } from './decks';
 import { WindowRecorder } from './sandbox';
-import { EvaluatorAgent } from './evaluator';
+import { EvaluatorAgent, type EvaluatorOptions, type EvaluatorStats } from './evaluator';
 import { loadPotential } from './potential';
+import { connectStdioModel, type StdioModel } from './stdio-model';
 
 const { values: args } = parseArgs({
   options: {
     games: { type: 'string', default: '20' },
-    potential: { type: 'string', default: 'ml/runs/potential/coef.json' },
+    a: { type: 'string', default: 'greedy' },
+    b: { type: 'string', default: 'greedy' },
+    'a-eval': { type: 'boolean', default: false },
+    'b-eval': { type: 'boolean', default: false },
+    potential: { type: 'string' },
     decks: { type: 'string', default: process.env.ML_DECKS },
     samples: { type: 'string', default: '4' },
-    base: { type: 'string', default: 'greedy' },
+    out: { type: 'string' },
   },
 });
 
-const makeBase = (): Agent => (args.base === 'random' ? new RandomAgent() : new GreedyAgent());
+const POLICIES = ['model', 'greedy', 'random'];
+for (const side of [args.a, args.b]) {
+  if (!POLICIES.includes(side)) throw new Error(`--a / --b は ${POLICIES.join(' / ')} のどれか: ${side}`);
+}
+
+/** 判断のたびに作り直さないよう、モデルは 1 つを両側で共有する（同じ推論を返すだけなので問題ない） */
+let model: StdioModel | undefined;
+
+function baseAgent(kind: string): Agent {
+  if (kind === 'model') {
+    if (!model) throw new Error('model not connected');
+    return model;
+  }
+  return kind === 'random' ? new RandomAgent() : new GreedyAgent();
+}
+
+const label = (kind: string, useEval: boolean): string => `${kind}${useEval ? '＋評価器' : ''}`;
 
 async function main(): Promise<void> {
-  const pot = loadPotential(resolveFromCwd(args.potential));
+  if (args.a === 'model' || args.b === 'model') model = await connectStdioModel(false);
+  // 既定の係数は ml/runs/potential/coef.json（起動した場所に依らない）
+  const potentialPath = args.potential ? resolveFromCwd(args.potential) : join(import.meta.dir, '..', 'runs', 'potential', 'coef.json');
+  const opts: EvaluatorOptions = { potential: loadPotential(potentialPath), samples: Number(args.samples) };
   const pool = args.decks ? await loadDeckPool(resolveFromCwd(args.decks)) : generateDeckPool(ENV.seed % 100000);
+  const out = args.out ? resolveFromCwd(args.out) : undefined;
   const pairs = Math.ceil(Number(args.games) / 2);
-  const opts = { potential: pot, samples: Number(args.samples) };
-  let evalWins = 0;
+  const nameA = label(args.a, args['a-eval']);
+  const nameB = label(args.b, args['b-eval']);
+  log(`[bench] A: ${nameA} 対 B: ${nameB}（${pairs * 2} 試合）`);
+
+  let winsA = 0;
   let games = 0;
   let errors = 0;
-  const total = { evaluated: 0, overridden: 0, ties: 0, failed: 0, ms: 0 };
+  const total: EvaluatorStats = { evaluated: 0, overridden: 0, ties: 0, failed: 0, ms: 0 };
+  const addStats = (s: EvaluatorStats): void => {
+    total.evaluated += s.evaluated;
+    total.overridden += s.overridden;
+    total.ties += s.ties;
+    total.failed += s.failed;
+    total.ms += s.ms;
+  };
 
   for (let i = 0; i < pairs; i++) {
-    const a = pool[Math.floor(Math.random() * pool.length)];
-    const b = pool[Math.floor(Math.random() * pool.length)];
-    if (!a || !b) throw new Error('deck pool is empty');
-    for (const evalSeat of [0, 1]) {
+    const deck0 = pool[Math.floor(Math.random() * pool.length)];
+    const deck1 = pool[Math.floor(Math.random() * pool.length)];
+    if (!deck0 || !deck1) throw new Error('deck pool is empty');
+    for (const seatA of [0, 1]) {
       const room = new HeadlessRoom('bench');
       const recorder = new WindowRecorder(room);
-      const evaluator = new EvaluatorAgent(makeBase(), () => recorder, opts);
-      const agents: [Agent, Agent] = evalSeat === 0 ? [evaluator, makeBase()] : [makeBase(), evaluator];
-      const rec = await runGame([a, b], agents, { room, stallTimeoutMs: 120_000 });
-      for (const k of Object.keys(total) as (keyof typeof total)[]) total[k] += evaluator.stats[k];
+      const make = (kind: string, useEval: boolean): Agent =>
+        useEval ? new EvaluatorAgent(baseAgent(kind), () => recorder, opts) : baseAgent(kind);
+      const agentA = make(args.a, args['a-eval']);
+      const agentB = make(args.b, args['b-eval']);
+      const agents: [Agent, Agent] = seatA === 0 ? [agentA, agentB] : [agentB, agentA];
+      const rec = await runGame([deck0, deck1], agents, { room, stallTimeoutMs: 300_000 });
+      for (const ag of [agentA, agentB]) if (ag instanceof EvaluatorAgent) addStats(ag.stats);
       if (rec.error || rec.winner === null) {
         errors++;
         continue;
       }
       games++;
-      const won = rec.winner === evalSeat;
-      if (won) evalWins++;
-      process.stdout.write(
-        JSON.stringify({ decks: rec.decks, evalSeat, won, reason: rec.reason, turns: rec.turns, stats: evaluator.stats }) + '\n'
-      );
+      const won = rec.winner === seatA;
+      if (won) winsA++;
+      if (out) {
+        appendFileSync(out, JSON.stringify({ a: nameA, b: nameB, decks: rec.decks, seatA, won, reason: rec.reason, turns: rec.turns }) + '\n');
+      }
     }
-    log(`[bench] ${games} 試合: 評価器つきの勝率 ${((evalWins / Math.max(games, 1)) * 100).toFixed(1)}%`);
+    log(`[bench] ${games} 試合: A（${nameA}）の勝率 ${((winsA / Math.max(games, 1)) * 100).toFixed(1)}%`);
   }
   log(
-    `[bench] 結果: ${games} 試合で ${evalWins} 勝（${((evalWins / Math.max(games, 1)) * 100).toFixed(1)}%）、異常終了 ${errors}` +
+    `[bench] 結果: A（${nameA}）対 B（${nameB}）: ${games} 試合で A が ${winsA} 勝（${((winsA / Math.max(games, 1)) * 100).toFixed(1)}%）、異常終了 ${errors}` +
       `\n  評価した判断 ${total.evaluated}、元の選択を変えた ${total.overridden}、差なし ${total.ties}、再生失敗 ${total.failed}` +
       `、1 判断あたり ${(total.ms / Math.max(total.evaluated, 1)).toFixed(0)} ms`
   );

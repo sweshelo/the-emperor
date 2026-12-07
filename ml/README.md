@@ -83,7 +83,22 @@ python3 ml/python/analyze.py --ckpt ml/runs/exp1/latest.pt --games 4 --opponent 
 | `src/live/player.ts` / `main.ts` | 対戦サーバに 1 プレイヤーとして接続し、メッセージに応じて判断・行動を送る |
 | `python/play_live.py` | チェックポイントを読み込み、`main.ts` を起動して推論を返す（対戦の入口） |
 | `src/sandbox.ts` | 盤面のスナップショットと、別の Core での再生（選択肢を全部試して比べるための土台）。`tests/replay.test.ts` で再現性を確認 |
-| `python/fit_potential.py` | 自己対戦の局面と勝敗から「有利さの式」の係数をロジスティック回帰で当てはめる |
+| `python/fit_potential.py` | 自己対戦の局面と勝敗から「有利さの式」（`src/potential.ts`）の係数をロジスティック回帰で当てはめる |
+| `src/evaluator.ts` | 選択肢が出たら各選択肢を再生して有利さの式で採点し、一番良いものを選ぶ評価器 |
+| `src/eval-bench.ts` / `python/eval_bench.py` | 両側に model / greedy / random と評価器の有無を選んで対戦させ、勝率を測る |
+| `src/stdio-model.ts` / `python/coj_ml/stdio_server.py` | Bun のスクリプトに、Python のモデルが標準入出力で推論を返す仕組み（対戦・評価で共通） |
+
+### 有利さの式による差分報酬
+
+`train.py --shaping β --potential ml/runs/potential/coef.json` で、判断ごとに β(φ(次の局面) − φ(今の局面)) を報酬に足します。
+φ は有利さの式を価値ヘッドと同じ [-1, 1] の尺度にしたもので、終局は 0 とします。割引なしなので試合全体の和は定数になり、
+最善の戦い方は変わりません（価値ヘッドが未熟なうちの手がかりになります）。`--shaping-decay N` で N イテレーションかけて
+β を 0 まで下げます（開始点はチェックポイントに保存し、再開しても引き継ぎます）。
+価値ヘッドは「勝率 − βφ」を学ぶので、β を入れている間は `play_live.py` などに出る評価値の意味が少し変わります。
+
+```sh
+python ml/python/eval_bench.py --ckpt ml/runs/real-decks/latest.pt --a model --a-eval --b greedy --games 40 --out bench.jsonl
+```
 
 ## 何が出力（学習）されるか
 
