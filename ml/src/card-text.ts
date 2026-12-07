@@ -9,7 +9,6 @@
  */
 
 export const TIMINGS = [
-  'static', // 能力見出しより前のキーワード記述・常在効果
   'continuous', // タイミング句のない常在効果（「あなたのユニットのBPを+1000する」等）
   'drive',
   'attack',
@@ -262,7 +261,10 @@ function parseBlock(title: string, body: string, isStatic: boolean, inheritedCon
   const head = first.replace(/^［[▲▼]\d+］/, '');
   const split = splitTimingClause(head);
   let base: { timings: Timing[]; subject: Subject; turn: AbilityFeatures['turn'] };
-  if (isStatic) base = { timings: ['static'], subject: 'none', turn: 'none' };
+  // キーワード能力だけが書かれている場合（■見出しより前の【加護】等）は、召喚時に自身へ付与される。
+  // 「（この能力はこのユニットがフィールドに出た時に付与される）」と注記された能力も同じ扱い
+  const grantedOnDrive = isStatic || /フィールドに出た時に付与される/.test(text);
+  if (grantedOnDrive) base = { timings: ['drive'], subject: 'self', turn: 'none' };
   else if (title.startsWith('起動')) base = { timings: ['boot'], subject: 'self', turn: 'none' };
   else if (split) base = timingOf(split.clause);
   else base = { timings: ['continuous'], subject: 'none', turn: 'none' };
@@ -273,6 +275,8 @@ function parseBlock(title: string, body: string, isStatic: boolean, inheritedCon
   // トリガー破壊は一般の破壊と区別する
   const effectSet = new Set(effects);
   if (effectSet.has('triggerDestroy') && !/ユニット[^。]*破壊/.test(effectText)) effectSet.delete('destroy');
+
+  if (grantedOnDrive) effectSet.add('keywordGrant');
 
   const counts = [...effectText.matchAll(/(\d+)\s*(体|枚|つ)/g)].map(m => Number(m[1]));
   const amounts = [
@@ -289,8 +293,8 @@ function parseBlock(title: string, body: string, isStatic: boolean, inheritedCon
     turn: base.turn,
     subjectFiltered: split ? /【[^】]+】ユニット|レベル\d|コスト\d/.test(split.clause) : false,
     effects: [...effectSet],
-    side: sideOf(effectText),
-    selection: selectionOf(effectText),
+    side: grantedOnDrive ? 'self' : sideOf(effectText),
+    selection: grantedOnDrive ? 'self' : selectionOf(effectText),
     count: counts.length ? Math.max(...counts) : 0,
     upTo: /(体|枚)まで/.test(effectText),
     amount: amounts.length ? Math.max(...amounts) : 0,

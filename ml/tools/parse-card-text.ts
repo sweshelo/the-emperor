@@ -47,8 +47,7 @@ function parseCode(raw: unknown): CodeCard[] {
 
 /** コードのハンドラ名 → テキスト側のタイミング */
 const HANDLER_TIMING: Record<string, Timing[]> = {
-  // 能力見出し前のキーワード（【加護】等）は onDriveSelf で付与される実装が多い
-  onDriveSelf: ['drive', 'static'],
+  onDriveSelf: ['drive'],
   onDrive: ['drive'],
   onAttackSelf: ['attack'],
   onAttack: ['attack'],
@@ -71,9 +70,9 @@ const HANDLER_TIMING: Record<string, Timing[]> = {
   onBootSelf: ['boot'],
   onIntercept: ['intercept'],
   onHandes: ['handes'],
-  fieldEffect: ['continuous', 'static'],
-  handEffect: ['continuous', 'static'],
-  calculator: ['continuous', 'static'],
+  fieldEffect: ['continuous'],
+  handEffect: ['continuous'],
+  calculator: ['continuous'],
 };
 
 /**
@@ -159,8 +158,8 @@ for (const c of catalog.values()) {
     }
   }
   for (const t of textTimings) {
-    // テキスト側にあってコード側に無いタイミング（static は効果を持たない記述が多いので除外）
-    if (t === 'static' || t === 'other' || covered.has(t)) continue;
+    // テキスト側にあってコード側に無いタイミング
+    if (t === 'other' || covered.has(t)) continue;
     const anyHandler = codeHandlers.some(h => (HANDLER_TIMING[h.handler] ?? []).includes(t));
     if (!anyHandler) {
       const tally = timingTally.get(t);
@@ -172,8 +171,6 @@ for (const c of catalog.values()) {
 
   // 効果: コード側で呼んでいる効果 API が、テキスト側の効果の種類と対応しているか
   const textEffects = new Set(tf.abilities.flatMap(a => a.effects));
-  // 能力見出しより前に書かれたキーワード（【加護】等）は、実装上は召喚時のキーワード付与になる
-  if (tf.abilities.some(a => a.timing === 'static' && a.keywords.length > 0)) textEffects.add('keywordGrant');
   const codeApis = new Set(cc.handlers.flatMap(h => h.calls.map(k => k.api)).filter(a => KNOWN_APIS.has(a)));
   let effectOk = true;
   for (const [group, { apis, kinds }] of Object.entries(EFFECT_GROUPS)) {
@@ -214,7 +211,7 @@ const otherTiming = allTexted.reduce(
 const noEffect = allTexted.reduce(
   (s, c) =>
     s +
-    (parsed.get(c.id)?.abilities.filter(a => a.timing !== 'static' && a.effects.length === 0 && a.keywords.length === 0)
+    (parsed.get(c.id)?.abilities.filter(a => a.effects.length === 0 && a.keywords.length === 0)
       .length ?? 0),
   0
 );
