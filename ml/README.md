@@ -72,6 +72,8 @@ python3 ml/python/analyze.py --ckpt ml/runs/exp1/latest.pt --games 4 --opponent 
 | `src/game.ts` | 1試合を最後まで進めるドライバ。メイン行動・効果の選択・ブロック・インターセプト・マリガンをすべて `Agent.decide()` へ |
 | `src/encode.ts` | 手番側から見える情報だけを特徴量化（相手の手札・伏せトリガーは枚数のみ） |
 | `src/agents.ts` | `RandomAgent` と `GreedyAgent`（評価用ベースライン） |
+| `src/routine.ts` | `RoutineAgent`：規定のデッキ（赤単ラー）を規定のルーチンで回すルール型の相手。回し方は [docs/red-mono-routine.md](docs/red-mono-routine.md) |
+| `src/routine-bench.ts` | ルーチンと greedy を、デッキを固定したまま席を入れ替えて対戦させ、勝率を測る |
 | `src/worker.ts` | Python と JSONL で通信する自己対戦ワーカー。複数試合の推論要求をまとめてバッチ送信 |
 | `python/coj_ml/model.py` | 共有 Transformer エンコーダ＋文脈トークン＋ポインタ型候補スコア＋価値ヘッド |
 | `python/coj_ml/ppo.py` | GAE による信用割当と PPO 更新 |
