@@ -16,6 +16,7 @@
 import { log, resolveFromCwd } from './env';
 import { sanitizeRealDecks, synthesizeDecks, type DeckSource, type RankingEntry } from './decks';
 import { SQL } from 'bun';
+import { join } from 'node:path';
 
 const args = process.argv.slice(2);
 const arg = (name: string): string | undefined => {
@@ -23,7 +24,7 @@ const arg = (name: string): string | undefined => {
   return i >= 0 ? args[i + 1] : undefined;
 };
 const outArg = arg('out');
-const out = outArg ? resolveFromCwd(outArg) : new URL('../data/pool.json', import.meta.url).pathname;
+const out = outArg ? resolveFromCwd(outArg) : join(import.meta.dir, '..', 'data', 'pool.json');
 const synthCount = Number(arg('synth') ?? 300);
 const seed = Number(arg('seed') ?? 1);
 const fromArg = arg('from');

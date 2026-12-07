@@ -10,14 +10,17 @@
  * エントリポイントでは必ず最初に import すること。
  */
 
-const theFoolDir = new URL('../../the-fool', import.meta.url).pathname;
+import { join, resolve } from 'node:path';
+
+// URL#pathname は Windows で `/C:/...` になるため、import.meta.dir（OS ネイティブのパス）を使う
+const theFoolDir = join(import.meta.dir, '..', '..', 'the-fool');
 /** chdir 前のカレントディレクトリ。CLI 引数の相対パスはこれを基準に解決する */
 const originalCwd = process.cwd();
 process.chdir(theFoolDir);
 
-/** 起動時のカレントディレクトリ基準で絶対パスに変換する */
+/** 起動時のカレントディレクトリ基準で絶対パスに変換する（絶対パスはそのまま。Windows の `C:\...` も含む） */
 export function resolveFromCwd(p: string): string {
-  return p.startsWith('/') ? p : `${originalCwd}/${p}`;
+  return resolve(originalCwd, p);
 }
 
 const originalSetTimeout = globalThis.setTimeout;

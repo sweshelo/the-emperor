@@ -65,7 +65,7 @@ def main() -> None:
     ap.add_argument("--batch", type=int, default=64)
     args = ap.parse_args()
 
-    table = json.loads(Path(args.cards).read_text())
+    table = json.loads(Path(args.cards).read_text(encoding="utf-8"))
     rows = table["rows"]
     vocab = len(table["struct"])
     has = [r for r in rows if r["text"].strip()]
@@ -77,7 +77,7 @@ def main() -> None:
         emb[r["index"]] = v
     np.save(args.out, emb)
     meta = {"vocabHash": table["vocabHash"], "backend": args.backend, "model": args.model if args.backend == "st" else None, "dim": int(emb.shape[1])}
-    Path(args.out).with_suffix(".json").write_text(json.dumps(meta))
+    Path(args.out).with_suffix(".json").write_text(json.dumps(meta), encoding="utf-8")
     print(f"{len(has)} 枚のテキストを埋め込み → {args.out} {emb.shape}（{args.backend}）")
 
 

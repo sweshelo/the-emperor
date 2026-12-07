@@ -13,11 +13,12 @@
 import '../src/env';
 import ts from 'typescript';
 import { readdirSync } from 'fs';
+import { join } from 'node:path';
 import catalog from '@/game-data/catalog';
 import { ENV, log, resolveFromCwd } from '../src/env';
 
-const CARDS_DIR = `${ENV.theFoolDir}/src/game-data/effects/cards`;
-const OUT_DIR = `${ENV.originalCwd}/ml/cards`;
+const CARDS_DIR = join(ENV.theFoolDir, 'src', 'game-data', 'effects', 'cards');
+const OUT_DIR = join(ENV.originalCwd, 'ml', 'cards');
 
 /** effects オブジェクトのうち、ハンドラとして扱うプロパティ */
 const isHandlerName = (name: string): boolean =>
