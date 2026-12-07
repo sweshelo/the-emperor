@@ -21,7 +21,7 @@ import { HeadlessRoom } from './room';
 import { GreedyAgent, RandomAgent, type Agent } from './agents';
 import { generateDeckPool, loadDeckPool } from './decks';
 import { WindowRecorder } from './sandbox';
-import { EvaluatorAgent, type EvaluatorOptions, type EvaluatorStats } from './evaluator';
+import { EvaluatorAgent, emptyStats, type EvaluatorOptions, type EvaluatorStats } from './evaluator';
 import { loadPotential } from './potential';
 import { connectStdioModel, type StdioModel } from './stdio-model';
 
@@ -36,6 +36,10 @@ const { values: args } = parseArgs({
     decks: { type: 'string', default: process.env.ML_DECKS },
     samples: { type: 'string', default: '4' },
     out: { type: 'string' },
+    // 評価器を選択肢の場面だけに使う（メインの操作は元のエージェントのまま）
+    'prompt-only': { type: 'boolean', default: false },
+    // 再生中に出た追加の選択肢（相手のブロックなど）を読まない
+    shallow: { type: 'boolean', default: false },
   },
 });
 
@@ -61,24 +65,34 @@ async function main(): Promise<void> {
   if (args.a === 'model' || args.b === 'model') model = await connectStdioModel(false);
   // 既定の係数は ml/runs/potential/coef.json（起動した場所に依らない）
   const potentialPath = args.potential ? resolveFromCwd(args.potential) : join(import.meta.dir, '..', 'runs', 'potential', 'coef.json');
-  const opts: EvaluatorOptions = { potential: loadPotential(potentialPath), samples: Number(args.samples) };
+  const opts: EvaluatorOptions = {
+    potential: loadPotential(potentialPath),
+    samples: Number(args.samples),
+    main: !args['prompt-only'],
+    lookahead: !args.shallow,
+  };
   const pool = args.decks ? await loadDeckPool(resolveFromCwd(args.decks)) : generateDeckPool(ENV.seed % 100000);
   const out = args.out ? resolveFromCwd(args.out) : undefined;
   const pairs = Math.ceil(Number(args.games) / 2);
   const nameA = label(args.a, args['a-eval']);
   const nameB = label(args.b, args['b-eval']);
-  log(`[bench] A: ${nameA} 対 B: ${nameB}（${pairs * 2} 試合）`);
+  log(
+    `[bench] A: ${nameA} 対 B: ${nameB}（${pairs * 2} 試合。評価器: ${opts.main ? '選択肢＋メインの操作' : '選択肢のみ'}` +
+      `${opts.lookahead ? '、相手の応答を読む' : ''}）`
+  );
 
   let winsA = 0;
   let games = 0;
   let errors = 0;
-  const total: EvaluatorStats = { evaluated: 0, overridden: 0, ties: 0, failed: 0, ms: 0 };
+  const total: EvaluatorStats = emptyStats();
   const addStats = (s: EvaluatorStats): void => {
     total.evaluated += s.evaluated;
     total.overridden += s.overridden;
     total.ties += s.ties;
     total.failed += s.failed;
     total.ms += s.ms;
+    total.mainEvaluated += s.mainEvaluated;
+    total.mainOverridden += s.mainOverridden;
   };
 
   for (let i = 0; i < pairs; i++) {
@@ -103,14 +117,18 @@ async function main(): Promise<void> {
       const won = rec.winner === seatA;
       if (won) winsA++;
       if (out) {
-        appendFileSync(out, JSON.stringify({ a: nameA, b: nameB, decks: rec.decks, seatA, won, reason: rec.reason, turns: rec.turns }) + '\n');
+        appendFileSync(
+          out,
+          JSON.stringify({ a: nameA, b: nameB, main: opts.main, lookahead: opts.lookahead, decks: rec.decks, seatA, won, reason: rec.reason, turns: rec.turns }) + '\n'
+        );
       }
     }
     log(`[bench] ${games} 試合: A（${nameA}）の勝率 ${((winsA / Math.max(games, 1)) * 100).toFixed(1)}%`);
   }
   log(
     `[bench] 結果: A（${nameA}）対 B（${nameB}）: ${games} 試合で A が ${winsA} 勝（${((winsA / Math.max(games, 1)) * 100).toFixed(1)}%）、異常終了 ${errors}` +
-      `\n  評価した判断 ${total.evaluated}、元の選択を変えた ${total.overridden}、差なし ${total.ties}、再生失敗 ${total.failed}` +
+      `\n  評価した判断 ${total.evaluated}（うちメインの操作 ${total.mainEvaluated}）、元の選択を変えた ${total.overridden}` +
+      `（うちメインの操作 ${total.mainOverridden}）、差なし ${total.ties}、再生失敗 ${total.failed}` +
       `、1 判断あたり ${(total.ms / Math.max(total.evaluated, 1)).toFixed(0)} ms`
   );
 }

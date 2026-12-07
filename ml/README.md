@@ -84,7 +84,7 @@ python3 ml/python/analyze.py --ckpt ml/runs/exp1/latest.pt --games 4 --opponent 
 | `python/play_live.py` | チェックポイントを読み込み、`main.ts` を起動して推論を返す（対戦の入口） |
 | `src/sandbox.ts` | 盤面のスナップショットと、別の Core での再生（選択肢を全部試して比べるための土台）。`tests/replay.test.ts` で再現性を確認 |
 | `python/fit_potential.py` | 自己対戦の局面と勝敗から「有利さの式」（`src/potential.ts`）の係数をロジスティック回帰で当てはめる |
-| `src/evaluator.ts` | 選択肢が出たら各選択肢を再生して有利さの式で採点し、一番良いものを選ぶ評価器 |
+| `src/evaluator.ts` | 判断の候補（選択肢、メインの操作のどのカードで行うか）を再生して有利さの式で採点し、一番良いものを選ぶ評価器。相手のブロック・インターセプトは 1 段読む（`eval-bench.ts --prompt-only` / `--shallow` で狭められる） |
 | `src/eval-bench.ts` / `python/eval_bench.py` | 両側に model / greedy / random と評価器の有無を選んで対戦させ、勝率を測る |
 | `src/stdio-model.ts` / `python/coj_ml/stdio_server.py` | Bun のスクリプトに、Python のモデルが標準入出力で推論を返す仕組み（対戦・評価で共通） |
 

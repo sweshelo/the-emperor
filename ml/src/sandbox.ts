@@ -262,6 +262,16 @@ export interface ReplayResult {
   /** 再生中にゲームが終わった場合の勝者 */
   winnerId?: string;
   ended: boolean;
+  /** 再生中に届いた選択肢と、使った答え（届いた順。用意した答えを使い切ったあとのものも含む） */
+  prompts: PlayedPrompt[];
+}
+
+export interface PlayedPrompt {
+  playerId: string;
+  choices: Choices;
+  answer: Answer;
+  /** 用意した答えを使い切ったあとに来たものか */
+  extra: boolean;
 }
 
 export interface ReplayOptions {
@@ -286,14 +296,17 @@ export async function replay(
   let extraPrompts = 0;
   let winnerId: string | undefined;
   let ended = false;
+  const prompts: PlayedPrompt[] = [];
   room.hooks = {
     onPrompt: req => {
       let answer = answers[next];
+      const extra = !answer;
       if (answer) next++;
       else {
         extraPrompts++;
         answer = opts.onExtraPrompt?.(req, room) ?? (req.choices.type === 'intercept' ? indexAnswer() : indexAnswer(0));
       }
+      prompts.push({ playerId: req.playerId, choices: req.choices, answer, extra });
       const ids = fromAnswer(req.choices, answer);
       queueMicrotask(() => core.handleEffectResponse(req.promptId, ids));
     },
@@ -321,10 +334,10 @@ export async function replay(
         ),
         timeout,
       ]);
-      if (outcome === 'timeout') return { ok: false, error: 'timeout', rejected, extraPrompts, winnerId, ended };
+      if (outcome === 'timeout') return { ok: false, error: 'timeout', rejected, extraPrompts, winnerId, ended, prompts };
       if (outcome === 'rejected') rejected++;
     }
-    return { ok: true, rejected, extraPrompts, winnerId, ended };
+    return { ok: true, rejected, extraPrompts, winnerId, ended, prompts };
   } finally {
     clearTimeout(timer);
     room.hooks = undefined;
