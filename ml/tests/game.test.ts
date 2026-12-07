@@ -3,7 +3,9 @@ import { describe, expect, test } from 'bun:test';
 import { runGame } from '../src/game';
 import { GreedyAgent, RandomAgent } from '../src/agents';
 import { generateDeckPool, loadDeckPool } from '../src/decks';
-import { DIMS } from '../src/encode';
+import { getDims } from '../src/encode';
+
+const DIMS = getDims();
 
 const pool = generateDeckPool(1);
 

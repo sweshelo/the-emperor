@@ -5,13 +5,12 @@
  * メインフェイズの行動選択を、すべて Agent.decide() にルーティングする。
  */
 import { Player } from '@/package/core/class/Player';
-import type { Card } from '@/package/core/class/card';
-import type { Core } from '@/package/core/index';
 import { HeadlessRoom, type GameResult, type PromptRequest } from './room';
 import { enumerateMainActions } from './actions';
 import { ObservationBuilder, type CandidateSpec, type DecisionContext, type Observation } from './encode';
 import type { Agent } from './agents';
 import type { DeckList } from './decks';
+import { findCard } from './cards';
 
 export interface Step {
   obs: Observation;
@@ -42,17 +41,8 @@ export interface GameOptions {
   maxMulligans?: number;
   /** 進行が無い状態がこの時間続いたら打ち切る（ミリ秒、実時間） */
   stallTimeoutMs?: number;
-}
-
-function findCard(core: Core, id: string): Card | undefined {
-  for (const p of core.players) {
-    const zones: Card[][] = [p.hand, p.field, p.trigger, p.deck, p.trash, p.delete, p.called, p.joker.card];
-    for (const z of zones) {
-      const hit = z.find(c => c.id === id);
-      if (hit) return hit;
-    }
-  }
-  return undefined;
+  /** 試合に使う Room（テストで Sync を捕捉する場合など）。未指定なら新しい HeadlessRoom */
+  room?: HeadlessRoom;
 }
 
 export async function runGame(
@@ -89,7 +79,7 @@ async function runGameUnsafe(
   const stallTimeoutMs = opts.stallTimeoutMs ?? 20000;
   const gameId = opts.gameId ?? crypto.randomUUID();
 
-  const room = new HeadlessRoom('ml');
+  const room = opts.room ?? new HeadlessRoom('ml');
   const core = room.core;
   const players = [
     new Player({ id: 'p0', name: decks[0].name, deck: { cards: decks[0].cards, jokers: decks[0].jokers } }, core),
@@ -125,7 +115,16 @@ async function runGameUnsafe(
     const obs = new ObservationBuilder(core, player).build(ctx, specs);
     pending++;
     try {
-      const res = await agent.decide({ gameId, playerId, ctx, obs, n: specs.length, kinds: specs.map(s => s.kind) });
+      const res = await agent.decide({
+        gameId,
+        playerId,
+        ctx,
+        obs,
+        n: specs.length,
+        kinds: specs.map(s => s.kind),
+        specs,
+        core,
+      });
       decisions++;
       const index = Math.min(Math.max(res.index, 0), specs.length - 1);
       if (agent.record) steps[seat].push({ obs, a: index, logp: res.logp ?? 0, v: res.value ?? 0 });

@@ -13,10 +13,10 @@ import json
 import sys
 from pathlib import Path
 
-import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from coj_ml import checkpoint  # noqa: E402
 from coj_ml.model import Dims, PolicyValueNet, act  # noqa: E402
 from coj_ml.selfplay import Worker, play  # noqa: E402
 
@@ -43,13 +43,14 @@ def main() -> None:
     ap.add_argument("--out", default=None, help="勝率推移を JSON で保存するパス")
     args = ap.parse_args()
 
-    ck = torch.load(args.ckpt, weights_only=False)
+    ck = checkpoint.load(args.ckpt)
     dims = Dims.from_json(ck["dims"])
     a = ck.get("args", {})
     model = PolicyValueNet(dims, d=a.get("d", 64), layers=a.get("layers", 2))
     model.load_state_dict(ck["model"])
 
-    w = Worker(seed=12345)
+    w = Worker(seed=12345, env=checkpoint.vocab_env(ck, Path(args.ckpt).parent))
+    checkpoint.check_dims(ck, w.dims)
     try:
         episodes, results = play([w], lambda o, g: act(model, o, g), args.games, opponent=args.opponent, greedy=True, concurrency=args.games)
     finally:

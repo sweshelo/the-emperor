@@ -19,11 +19,13 @@ LLM で手を決める従来の the-emperor とは別に、**the-fool のエン�
 ```sh
 git submodule update --init --recursive
 bun install
-bun run ml:setup          # the-fool の依存と PyTorch を入れる
-bun run ml:test           # ヘッドレス試合が最後まで進むか確認
+bun run ml:setup          # the-fool の依存と、仮想環境 ml/.venv に CPU 版 PyTorch を入れる
+bun run ml:test           # ヘッドレス試合と、影 Core の一致テストが通るか確認
 ```
 
 GPU は不要です（モデルが小さいので CPU で回ります）。PyTorch は CPU 版で十分です。
+Python は仮想環境 `ml/.venv` を使います（Ubuntu 23.04 以降はシステムの pip に直接入れられないため）。
+以下の `python3` は `ml/.venv/bin/python` に読み替えてください（`bun run ml:train` / `ml:analyze` は自動で使います）。
 
 ## 使い方
 
@@ -62,6 +64,8 @@ python3 ml/python/analyze.py --ckpt ml/runs/exp1/latest.pt --games 4 --opponent 
 | `python/coj_ml/ppo.py` | GAE による信用割当と PPO 更新 |
 | `python/train.py` | 学習ループ・定期評価・チェックポイント保存 |
 | `python/analyze.py` | V(s) の推移から悪手候補を抽出 |
+| `python/coj_ml/checkpoint.py` | チェックポイントの読み込みと語彙の固定 |
+| `src/live/shadow.ts` | 対戦サーバの Sync から Core を復元する影 Core（対戦用。学習と同じ観測・合法手を使う） |
 
 ## 何が出力（学習）されるか
 
@@ -74,7 +78,8 @@ python3 ml/python/analyze.py --ckpt ml/runs/exp1/latest.pt --games 4 --opponent 
 | └ 価値 V(s) | 手番側から見たその局面の勝率（-1〜+1）。悪手検出や勝率推移グラフに使える |
 | └ カード埋め込み | `card_emb`。学習が進むと、似た役割のカードが近いベクトルになる |
 | `metrics.jsonl` | イテレーションごとの損失・エントロピー・自己対戦統計と、ランダム/グリーディ相手の勝率 |
-| `config.json` | 学習設定・入力次元・使用デッキ |
+| `config.json` | 学習設定・入力次元・語彙・使用デッキ |
+| `vocab.json` | 語彙（カードIDの並び。`card_emb` の行と対応）。チェックポイントにも同じものが入る |
 
 ## 実デッキからのデッキプール作成
 
@@ -89,6 +94,34 @@ ML_DECKS=ml/data/pool.json python3 ml/python/train.py ...
 ```
 
 クラウドで長時間回す手順は [cloud/README.md](cloud/README.md) を参照してください。
+
+## 語彙（カードID ↔ 埋め込み）の固定
+
+`card_emb` の行はカードIDの並び（語彙）と対応します。語彙はカタログから作るため、
+カタログにカードが追加・削除されると並びが変わり、学習済みモデルが別のカードを見てしまいます。
+そのため語彙をチェックポイントに保存し、学習の再開・解析・対戦では保存した語彙を使います
+（ワーカーには環境変数 `ML_VOCAB` で渡します）。語彙にない新しいカードは「不明なカード」として扱われます
+（コスト・BP・色などの特徴量は使われます）。語彙が保存されていない古いチェックポイントでは、現在のカタログから作った語彙を使い、
+入力次元が合わない場合は起動を止めます。
+
+## 影 Core（対戦サーバとの接続用）
+
+対戦サーバから届く Sync（盤面の JSON）を、the-fool の `StateLoader` で Core に復元し、
+学習と同じ `ObservationBuilder` / `enumerateMainActions` で観測と合法手を作ります（`src/live/shadow.ts`）。
+JSON 専用のエンコーダを別に書かないことで、学習時と対戦時の観測のずれを防ぎます。
+
+- `tests/shadow.test.ts` が、学習用の試合の各意思決定点で「エンジンの Core から作った観測」と
+  「サーバと同じ形式の Sync から復元した Core で作った観測・合法手」が一致することを確かめます
+  （`PARITY_GAMES=40 bun test ml/tests/shadow.test.ts` で試合数を増やせます）
+- デバッグ用の公開設定（`rule.debug.reveal`）で相手の手札などが見えていても、学習時と同じく伏せます
+- Sync に含まれない履歴（このゲームで起動・ジョーカーを使ったか）は呼び出し側から渡します
+
+### フィールド外のカードの特徴量
+
+ルール上、BP の増減・行動権・キーワードが意味を持つのはフィールドのユニットだけです。
+エンジンの内部では、フィールドを離れたユニットの BP が 0 になっていたり（`Unit.reset()`）、
+トラッシュに送られたカードに Delta が残っていたりするため、観測ではフィールド外のカードにカタログの値だけを使います
+（コストは手札でのみ増減を反映します）。この変更より前に学習したチェックポイントとは特徴量が少し異なるため、学習し直しを推奨します。
 
 ## 意思決定点の扱い
 

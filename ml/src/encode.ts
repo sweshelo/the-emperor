@@ -9,11 +9,37 @@ import type { Player } from '@/package/core/class/Player';
 import { Card, Intercept, Unit } from '@/package/core/class/card';
 import type { KeywordEffect } from '@/submodule/suit/types';
 
-/** カードIDの語彙。0 はパディング、1 は「不明（伏せカード）」 */
-const vocabIds = [...catalog.keys()].sort();
-const vocab = new Map<string, number>(vocabIds.map((id, i) => [id, i + 2]));
-export const VOCAB_SIZE = vocabIds.length + 2;
+/**
+ * カードIDの語彙。0 はパディング、1 は「不明（伏せカード・語彙にないカード）」。
+ *
+ * 語彙は学習済みモデルの埋め込み表と1対1に対応するため、チェックポイントに保存し、
+ * 推論・学習再開時には setVocab() で同じ並びに固定する。カタログにカードが追加されても
+ * 既存モデルのインデックスはずれない（追加カードは UNKNOWN_CARD として扱われる）。
+ */
 export const UNKNOWN_CARD = 1;
+let vocabIds: string[] = [...catalog.keys()].sort();
+let vocab = new Map<string, number>(vocabIds.map((id, i) => [id, i + 2]));
+
+/** 現在の語彙（埋め込みの並び順） */
+export function getVocab(): readonly string[] {
+  return vocabIds;
+}
+
+/** 語彙を固定する。観測を作る前に呼ぶこと */
+export function setVocab(ids: readonly string[]): void {
+  vocabIds = [...ids];
+  vocab = new Map<string, number>(vocabIds.map((id, i) => [id, i + 2]));
+}
+
+/** 現在の語彙のうち、カタログに存在しないカードID（カードが削除・改名された場合） */
+export function missingFromCatalog(): string[] {
+  return vocabIds.filter(id => !catalog.has(id));
+}
+
+/** 現在のカタログのうち、語彙に含まれないカードID（モデルが知らないカード） */
+export function unknownToVocab(): string[] {
+  return [...catalog.keys()].filter(id => !vocab.has(id));
+}
 
 export const ZONES = ['myHand', 'myField', 'myTrigger', 'oppField', 'oppTrigger', 'myJoker', 'other'] as const;
 export type Zone = (typeof ZONES)[number];
@@ -97,11 +123,28 @@ const oneHot = (n: number, i: number): number[] => {
   return v;
 };
 
-function cardBP(card: Card): number {
-  if (card instanceof Unit) return card.currentBP;
+/** カタログ上の値（Lv に応じた BP） */
+function catalogBP(card: Card): number {
   const bp = card.catalog.bp;
   if (!bp) return 0;
   return bp[Math.min(Math.max(card.lv, 1), 3) - 1] ?? 0;
+}
+
+/**
+ * ゲームのルール上、カードの状態（BP の増減・行動権・キーワードなど）が意味を持つのはフィールドのユニットだけで、
+ * 手札・トラッシュなどのユニットはただのカードとして扱われる。
+ * エンジンの内部では、フィールドを離れたユニットの BP が 0 に戻っていたり、Delta が残っていたりするため、
+ * フィールド外のカードはカタログの値だけを使う（コストは手札でのみ増減を反映する）。
+ */
+function cardState(card: Card): { cost: number; bp: number; unit: Unit | undefined } {
+  const owner = card.owner;
+  const fieldUnit = card instanceof Unit && owner.field.some(u => u.id === card.id) ? card : undefined;
+  const inHand = owner.hand.some(c => c.id === card.id);
+  return {
+    cost: inHand || fieldUnit ? card.currentCost : card.catalog.cost,
+    bp: fieldUnit ? fieldUnit.currentBP : catalogBP(card),
+    unit: fieldUnit,
+  };
 }
 
 function entityFeatures(card: Card | undefined, zone: Zone): number[] {
@@ -111,14 +154,14 @@ function entityFeatures(card: Card | undefined, zone: Zone): number[] {
     return [...z, ...Array.from({ length: ENTITY_DIM - ZONES.length }, () => 0)];
   }
   const cat = card.catalog;
-  const unit = card instanceof Unit ? card : undefined;
+  const { cost, bp, unit } = cardState(card);
   const intercept = card instanceof Intercept ? card : undefined;
   return [
     ...z,
     ...oneHot(TYPES.length, TYPES.findIndex(t => t === cat.type)),
     ...oneHot(7, cat.color),
-    card.currentCost / 10,
-    cardBP(card) / 10000,
+    cost / 10,
+    bp / 10000,
     card.lv / 3,
     unit?.active ? 1 : 0,
     unit?.isBooted ? 1 : 0,
@@ -221,10 +264,21 @@ export class ObservationBuilder {
   }
 }
 
-export const DIMS = {
-  vocab: VOCAB_SIZE,
-  entity: ENTITY_DIM,
-  global: GLOBAL_DIM,
-  candidate: CANDIDATE_DIM,
-  contexts: CONTEXTS.length,
-};
+export interface Dims {
+  vocab: number;
+  entity: number;
+  global: number;
+  candidate: number;
+  contexts: number;
+}
+
+/** 現在の語彙に対応する入力次元 */
+export function getDims(): Dims {
+  return {
+    vocab: vocabIds.length + 2,
+    entity: ENTITY_DIM,
+    global: GLOBAL_DIM,
+    candidate: CANDIDATE_DIM,
+    contexts: CONTEXTS.length,
+  };
+}
