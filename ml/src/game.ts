@@ -1,0 +1,332 @@
+/**
+ * 1試合をヘッドレスで最後まで進めるゲームドライバ。
+ *
+ * エンジンからの入力要求（prompt / ブロック / インターセプト / マリガン）と、
+ * メインフェイズの行動選択を、すべて Agent.decide() にルーティングする。
+ */
+import { Player } from '@/package/core/class/Player';
+import { Card } from '@/package/core/class/card';
+import type { Core } from '@/package/core/index';
+import { HeadlessRoom, type GameResult, type PromptRequest } from './room';
+import { enumerateMainActions } from './actions';
+import {
+  ObservationBuilder,
+  type CandidateSpec,
+  type DecisionContext,
+  type Observation,
+  type PromptContext,
+} from './encode';
+import type { Agent } from './agents';
+import { activeStacks, installStackTracker } from './stack-tracker';
+import { Knowledge } from './knowledge';
+import { deckProblems, type DeckList } from './decks';
+
+export interface Step {
+  obs: Observation;
+  a: number;
+  logp: number;
+  v: number;
+}
+
+export interface GameRecord {
+  /** 勝者の席番号（0/1）。引き分け・異常終了は null */
+  winner: number | null;
+  reason: string;
+  turns: number;
+  actions: number;
+  decisions: number;
+  /** 席ごとの学習用軌跡（record=true のエージェントのみ） */
+  steps: [Step[], Step[]];
+  error?: string;
+  decks: [string, string];
+  firstPlayer: number;
+}
+
+export interface GameOptions {
+  /** 意思決定要求に付与される試合ID */
+  gameId?: string;
+  maxActionsPerTurn?: number;
+  maxTotalActions?: number;
+  maxMulligans?: number;
+  /** 進行が無い状態がこの時間続いたら打ち切る（ミリ秒、実時間） */
+  stallTimeoutMs?: number;
+}
+
+function findCard(core: Core, id: string): Card | undefined {
+  for (const p of core.players) {
+    const zones: Card[][] = [p.hand, p.field, p.trigger, p.deck, p.trash, p.delete, p.called, p.joker.card];
+    for (const z of zones) {
+      const hit = z.find(c => c.id === id);
+      if (hit) return hit;
+    }
+  }
+  return undefined;
+}
+
+installStackTracker();
+
+/**
+ * prompt を出した効果の文脈を復元する。
+ * System.prompt の promptId は `${stack.id}_${Date.now()}` なので、末尾を外してスタックを探す。
+ * 見つからない場合（ブロック選択など）は、いま解決中の一番内側のスタックで代用する。
+ */
+function promptContext(core: Core, promptId: string): PromptContext {
+  const stacks = activeStacks(core);
+  const cut = promptId.lastIndexOf('_');
+  const stackId = cut > 0 ? promptId.slice(0, cut) : '';
+  const stack = stacks.find(st => st.id === stackId) ?? stacks[stacks.length - 1];
+  if (!stack) return {};
+  const source = stack.processing ?? (stack.source instanceof Card ? stack.source : undefined);
+  return { source, event: stack.type };
+}
+
+export async function runGame(
+  decks: [DeckList, DeckList],
+  agents: [Agent, Agent],
+  opts: GameOptions = {}
+): Promise<GameRecord> {
+  try {
+    // 学習を歪めるデッキ（未実装カード・枚数不足）では試合を始めない
+    for (const d of decks) {
+      const problems = deckProblems(d);
+      if (problems.length) throw new Error(`invalid deck ${d.name}: ${problems.slice(0, 3).join(' / ')}`);
+    }
+    return await runGameUnsafe(decks, agents, opts);
+  } catch (e) {
+    // 盤面初期化の失敗など、試合の外側で起きた例外も異常終了の試合として返す
+    return {
+      winner: null,
+      reason: 'error',
+      turns: 0,
+      actions: 0,
+      decisions: 0,
+      steps: [[], []],
+      error: `setup: ${String(e)}`,
+      decks: [decks[0].name, decks[1].name],
+      firstPlayer: 0,
+    };
+  }
+}
+
+async function runGameUnsafe(
+  decks: [DeckList, DeckList],
+  agents: [Agent, Agent],
+  opts: GameOptions
+): Promise<GameRecord> {
+  const maxActionsPerTurn = opts.maxActionsPerTurn ?? 30;
+  const maxTotalActions = opts.maxTotalActions ?? 1500;
+  const maxMulligans = opts.maxMulligans ?? 2;
+  const stallTimeoutMs = opts.stallTimeoutMs ?? 20000;
+  const gameId = opts.gameId ?? crypto.randomUUID();
+
+  const room = new HeadlessRoom('ml');
+  const core = room.core;
+  const players = [
+    new Player({ id: 'p0', name: decks[0].name, deck: { cards: decks[0].cards, jokers: decks[0].jokers } }, core),
+    new Player({ id: 'p1', name: decks[1].name, deck: { cards: decks[1].cards, jokers: decks[1].jokers } }, core),
+  ];
+  core.players.push(...players);
+  core.firstPlayerIndex = Math.random() < 0.5 ? 0 : 1;
+
+  const steps: [Step[], Step[]] = [[], []];
+  const knowledge = new Knowledge();
+  const seatOf = (playerId: string): 0 | 1 => (playerId === 'p0' ? 0 : 1);
+  let result: GameResult | undefined;
+  let failure: string | undefined;
+  let decisions = 0;
+  let pending = 0;
+  let progress = 0;
+
+  let failGame: (reason: string) => void = () => {};
+  const failed = new Promise<void>(resolve => {
+    failGame = (reason: string) => {
+      failure ??= reason;
+      resolve();
+    };
+  });
+
+  /** 1回の意思決定。候補が1つなら問い合わせずに即決する */
+  const decide = async (
+    playerId: string,
+    ctx: DecisionContext,
+    specs: CandidateSpec[],
+    prompt: PromptContext = {}
+  ): Promise<number> => {
+    progress++;
+    if (specs.length <= 1) return 0;
+    const player = core.players.find(p => p.id === playerId);
+    if (!player) throw new Error(`unknown player ${playerId}`);
+    const seat = seatOf(playerId);
+    const agent = agents[seat];
+    knowledge.observePublic(core);
+    const builder = new ObservationBuilder(core, player, knowledge);
+    const obs = builder.build(ctx, specs, prompt);
+    // 補助課題の正解ラベル（観測とは別に渡す。判断の入力には使わない）
+    const aux = agent.wantsAux ? builder.hiddenTargets() : undefined;
+    pending++;
+    try {
+      const res = await agent.decide({ gameId, playerId, ctx, obs, aux, n: specs.length, kinds: specs.map(s => s.kind) });
+      decisions++;
+      const index = Math.min(Math.max(res.index, 0), specs.length - 1);
+      if (agent.record) steps[seat].push({ obs, a: index, logp: res.logp ?? 0, v: res.value ?? 0 });
+      return index;
+    } finally {
+      pending--;
+      progress++;
+    }
+  };
+
+  const answerPrompt = async (req: PromptRequest): Promise<string[]> => {
+    const { choices, playerId } = req;
+    // 選択肢として提示されたカードは、提示されたプレイヤーに正体が判明する（手札公開効果など）
+    if (choices.type !== 'option') {
+      const shown = choices.items.flatMap(it => {
+        const c = findCard(core, it.id);
+        return c ? [c] : [];
+      });
+      knowledge.reveal(playerId, shown);
+    }
+    // ブロック選択はスタック外で行われるため、いま宣言中のアタッカーを効果元として渡す
+    const prompt: PromptContext =
+      choices.type === 'block' && attacker ? { source: attacker, event: 'attack' } : promptContext(core, req.promptId);
+    switch (choices.type) {
+      case 'option': {
+        const specs: CandidateSpec[] = choices.items.map((_, i) => ({ kind: 'pick', optionIndex: i }));
+        const i = await decide(playerId, 'option', specs, prompt);
+        const item = choices.items[i];
+        return item ? [item.id] : [];
+      }
+      case 'unit':
+      case 'block':
+      case 'intercept': {
+        const items = choices.items.map(it => ({ id: it.id, card: findCard(core, it.id) }));
+        const cancelable = choices.type === 'intercept' || choices.isCancelable === true;
+        const specs: CandidateSpec[] = items.map(it => ({ kind: 'pick', card: it.card }));
+        if (cancelable || specs.length === 0) specs.push({ kind: 'pass' });
+        const i = await decide(playerId, choices.type, specs, prompt);
+        const item = items[i];
+        return item ? [item.id] : [];
+      }
+      case 'card': {
+        // 複数枚選択は1枚ずつの自己回帰的な選択に分解する
+        const remaining = choices.items.map(it => ({ id: it.id, card: findCard(core, it.id) }));
+        const chosen: string[] = [];
+        const need = Math.min(choices.count, remaining.length);
+        while (chosen.length < need) {
+          const specs: CandidateSpec[] = remaining.map(it => ({ kind: 'pick', card: it.card }));
+          if (choices.isCancelable === true && chosen.length === 0) specs.push({ kind: 'pass' });
+          const i = await decide(playerId, 'card', specs, prompt);
+          const [item] = remaining.splice(i, 1);
+          if (!item) break;
+          chosen.push(item.id);
+        }
+        return chosen;
+      }
+    }
+  };
+
+  /** 宣言中のアタッカー（ブロック選択の文脈に使う） */
+  let attacker: Card | undefined;
+  const mulliganCount = new Map<string, number>();
+  room.hooks = {
+    onPrompt: req => {
+      answerPrompt(req)
+        .then(ids => core.handleEffectResponse(req.promptId, ids))
+        .catch((e: unknown) => failGame(`prompt: ${String(e)}`));
+    },
+    onDisplay: promptId => {
+      queueMicrotask(() => core.handleContinue(promptId));
+    },
+    onMulligan: playerId => {
+      const count = mulliganCount.get(playerId) ?? 0;
+      const specs: CandidateSpec[] = [{ kind: 'mulliganKeep' }];
+      if (count < maxMulligans) specs.push({ kind: 'mulliganRetry' });
+      decide(playerId, 'mulligan', specs)
+        .then(i => {
+          const retry = specs[i]?.kind === 'mulliganRetry';
+          if (retry) mulliganCount.set(playerId, count + 1);
+          const promptId = [...core.effectResponses.keys()].find(id =>
+            id.startsWith(`${core.id}_mulligan_${playerId}_`)
+          );
+          if (!promptId) throw new Error('mulligan prompt not found');
+          core.handleEffectResponse(promptId, [retry ? 'retry' : 'keep']);
+        })
+        .catch((e: unknown) => failGame(`mulligan: ${String(e)}`));
+    },
+    onComplete: r => {
+      result ??= r;
+    },
+  };
+
+  // 進行が止まった試合を打ち切るウォッチドッグ（setInterval は env.ts でパッチしていない）
+  let lastProgress = progress;
+  let lastChange = Date.now();
+  const watchdog = setInterval(() => {
+    if (progress !== lastProgress || pending > 0) {
+      lastProgress = progress;
+      lastChange = Date.now();
+    } else if (Date.now() - lastChange > stallTimeoutMs) {
+      failGame('stalled');
+    }
+  }, 1000);
+
+  let actions = 0;
+  const mainLoop = async (): Promise<void> => {
+    await core.start();
+    let lastTurn = core.turn;
+    let actionsThisTurn = 0;
+    let consecutiveErrors = 0;
+    while (!result && !failure) {
+      if (actions >= maxTotalActions) {
+        failGame('action limit');
+        return;
+      }
+      if (core.turn !== lastTurn) {
+        lastTurn = core.turn;
+        actionsThisTurn = 0;
+      }
+      const player = core.getTurnPlayer();
+      let candidates = enumerateMainActions(core, player);
+      if (actionsThisTurn >= maxActionsPerTurn) candidates = candidates.filter(c => c.spec.kind === 'turnEnd');
+      const i = await decide(
+        player.id,
+        'main',
+        candidates.map(c => c.spec)
+      );
+      const chosen = candidates[i];
+      if (!chosen) throw new Error('no candidate');
+      actions++;
+      actionsThisTurn++;
+      attacker = chosen.spec.kind === 'attack' ? chosen.spec.card : undefined;
+      try {
+        await core.handleMessage(chosen.message);
+        consecutiveErrors = 0;
+      } catch (e) {
+        // エンジン側の検証で弾かれた手。続行するが、連続する場合は打ち切る
+        consecutiveErrors++;
+        if (consecutiveErrors > 5) throw e;
+      } finally {
+        attacker = undefined;
+      }
+    }
+  };
+
+  try {
+    await Promise.race([mainLoop().catch((e: unknown) => failGame(`main: ${String(e)}`)), failed]);
+  } finally {
+    clearInterval(watchdog);
+  }
+
+  const winnerSeat = result?.winnerId ? seatOf(result.winnerId) : null;
+  return {
+    winner: failure ? null : winnerSeat,
+    reason: failure ? 'error' : (result?.reason ?? 'unknown'),
+    turns: core.turn,
+    actions,
+    decisions,
+    steps,
+    error: failure,
+    decks: [decks[0].name, decks[1].name],
+    firstPlayer: core.firstPlayerIndex,
+  };
+}

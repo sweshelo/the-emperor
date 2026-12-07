@@ -20,6 +20,11 @@ the-emperor (MCP Server + WebSocket Client)
 Claude API (AI Decision Making)
 ```
 
+
+## ML Agent (prototype)
+
+LLM を使わず、the-fool のエンジンを直接シミュレータとして自己対戦の強化学習（PPO）を行うプロトタイプを `ml/` に置いています。詳細は [ml/README.md](ml/README.md) を参照してください。
+
 ## Features
 
 ### Core Infrastructure
