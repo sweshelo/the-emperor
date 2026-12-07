@@ -143,8 +143,6 @@ export interface CardTextFeatures {
   abilities: AbilityFeatures[];
 }
 
-const has = (s: string, re: RegExp): boolean => re.test(s);
-
 const TIMING_PATTERNS: [Timing, RegExp][] = [
   ['turnStart', /ターン開始時/],
   ['turnEnd', /ターン終了時/],
@@ -265,7 +263,7 @@ function parseBlock(title: string, body: string, isStatic: boolean, inheritedCon
   const split = splitTimingClause(head);
   let base: { timings: Timing[]; subject: Subject; turn: AbilityFeatures['turn'] };
   if (isStatic) base = { timings: ['static'], subject: 'none', turn: 'none' };
-  else if (/^起動/.test(title)) base = { timings: ['boot'], subject: 'self', turn: 'none' };
+  else if (title.startsWith('起動')) base = { timings: ['boot'], subject: 'self', turn: 'none' };
   else if (split) base = timingOf(split.clause);
   else base = { timings: ['continuous'], subject: 'none', turn: 'none' };
 
