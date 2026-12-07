@@ -16,6 +16,7 @@
 
 ## 例外として扱うもの
 
+- この例外は**ウィルスだけ**。type が "unit" や "advanced_unit" のカードの、■より前のキーワード（【加護】【不滅】【秩序の盾】など）は、必ず上の「召喚時に自身へ付与」（timings: ["drive"]、inherent: false）にする。
 - **ウィルスユニット**（type が "virus"）の「■」より前の【攻撃禁止】【防御禁止】は、召喚時の付与ではない。ウィルスは召喚されず、場にいる限り常にその性質を持つ。
   timings: ["continuous"], subject: "none", effects: [], side: "self", selection: "self", inherent: true, keywords にキーワード名を入れる。
   ウィルスの能力の「あなた」はウィルスがいる側のプレイヤーを指す。ウィルスの効果の多くはその持ち主にとって不利なので、negative に入れる。
