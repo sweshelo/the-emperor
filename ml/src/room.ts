@@ -33,11 +33,14 @@ export class HeadlessRoom extends Room {
   override logger = new GameLogger({ enabled: false });
   hooks: RoomHooks | undefined;
 
-  constructor(name: string) {
+  /**
+   * @param captureSync true の場合、Sync を無効化しない（clients に登録したソケットへ送られる）。
+   *   学習では不要な直列化を省くため、既定では無効化する。
+   */
+  constructor(name: string, opts: { captureSync?: boolean } = {}) {
     super(name);
+    if (!opts.captureSync) this.sync = (): void => {};
   }
-
-  override sync = (): void => {};
 
   override soundEffect(): void {}
 

@@ -41,3 +41,4 @@ ml/runs/
 __pycache__/
 *.pt
 ml/data/
+ml/.venv/

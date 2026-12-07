@@ -9,11 +9,37 @@ import type { Player } from '@/package/core/class/Player';
 import { Card, Intercept, Unit } from '@/package/core/class/card';
 import type { KeywordEffect } from '@/submodule/suit/types';
 
-/** カードIDの語彙。0 はパディング、1 は「不明（伏せカード）」 */
-const vocabIds = [...catalog.keys()].sort();
-const vocab = new Map<string, number>(vocabIds.map((id, i) => [id, i + 2]));
-export const VOCAB_SIZE = vocabIds.length + 2;
+/**
+ * カードIDの語彙。0 はパディング、1 は「不明（伏せカード・語彙にないカード）」。
+ *
+ * 語彙は学習済みモデルの埋め込み表と1対1に対応するため、チェックポイントに保存し、
+ * 推論・学習再開時には setVocab() で同じ並びに固定する。カタログにカードが追加されても
+ * 既存モデルのインデックスはずれない（追加カードは UNKNOWN_CARD として扱われる）。
+ */
 export const UNKNOWN_CARD = 1;
+let vocabIds: string[] = [...catalog.keys()].sort();
+let vocab = new Map<string, number>(vocabIds.map((id, i) => [id, i + 2]));
+
+/** 現在の語彙（埋め込みの並び順） */
+export function getVocab(): readonly string[] {
+  return vocabIds;
+}
+
+/** 語彙を固定する。観測を作る前に呼ぶこと */
+export function setVocab(ids: readonly string[]): void {
+  vocabIds = [...ids];
+  vocab = new Map<string, number>(vocabIds.map((id, i) => [id, i + 2]));
+}
+
+/** 現在の語彙のうち、カタログに存在しないカードID（カードが削除・改名された場合） */
+export function missingFromCatalog(): string[] {
+  return vocabIds.filter(id => !catalog.has(id));
+}
+
+/** 現在のカタログのうち、語彙に含まれないカードID（モデルが知らないカード） */
+export function unknownToVocab(): string[] {
+  return [...catalog.keys()].filter(id => !vocab.has(id));
+}
 
 export const ZONES = ['myHand', 'myField', 'myTrigger', 'oppField', 'oppTrigger', 'myJoker', 'other'] as const;
 export type Zone = (typeof ZONES)[number];
@@ -221,10 +247,21 @@ export class ObservationBuilder {
   }
 }
 
-export const DIMS = {
-  vocab: VOCAB_SIZE,
-  entity: ENTITY_DIM,
-  global: GLOBAL_DIM,
-  candidate: CANDIDATE_DIM,
-  contexts: CONTEXTS.length,
-};
+export interface Dims {
+  vocab: number;
+  entity: number;
+  global: number;
+  candidate: number;
+  contexts: number;
+}
+
+/** 現在の語彙に対応する入力次元 */
+export function getDims(): Dims {
+  return {
+    vocab: vocabIds.length + 2,
+    entity: ENTITY_DIM,
+    global: GLOBAL_DIM,
+    candidate: CANDIDATE_DIM,
+    contexts: CONTEXTS.length,
+  };
+}
