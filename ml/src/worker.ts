@@ -29,6 +29,7 @@ interface PendingRequest {
   gid: string;
   seat: number;
   obs: Observation;
+  aux: number[] | undefined;
   greedy: boolean;
   resolve: (r: DecisionResult) => void;
 }
@@ -63,7 +64,10 @@ class Bridge {
     const batch = this.queue;
     this.queue = [];
     this.inflight.push(batch);
-    send({ t: 'infer', reqs: batch.map(r => ({ gid: r.gid, seat: r.seat, obs: r.obs, greedy: r.greedy })) });
+    send({
+      t: 'infer',
+      reqs: batch.map(r => ({ gid: r.gid, seat: r.seat, obs: r.obs, aux: r.aux, greedy: r.greedy })),
+    });
   }
 
   onAct(res: unknown[]): void {
@@ -84,6 +88,7 @@ function parseResult(r: unknown): DecisionResult {
 class ModelAgent implements Agent {
   readonly name = 'model';
   readonly record = false; // 軌跡は Python 側で推論時に保持する
+  readonly wantsAux = true;
 
   constructor(
     private bridge: Bridge,
@@ -92,7 +97,7 @@ class ModelAgent implements Agent {
   ) {}
 
   decide(req: DecisionRequest): Promise<DecisionResult> {
-    return this.bridge.request({ gid: req.gameId, seat: this.seat, obs: req.obs, greedy: this.greedy });
+    return this.bridge.request({ gid: req.gameId, seat: this.seat, obs: req.obs, aux: req.aux, greedy: this.greedy });
   }
 }
 

@@ -9,9 +9,10 @@ import type { Player } from '@/package/core/class/Player';
 import { Card, Intercept, Unit } from '@/package/core/class/card';
 import type { KeywordEffect } from '@/submodule/suit/types';
 import { cardEvents, commonEvents, internalEvents } from '@/game-data/effects/schema/events';
+import type { Knowledge } from './knowledge';
 
 /** 観測フォーマットのバージョン。入力の形を変えたら上げる（古いチェックポイントとの取り違え防止） */
-export const OBS_VERSION = 2;
+export const OBS_VERSION = 3;
 
 /** カードIDの語彙。0 はパディング、1 は「不明（伏せカード）」 */
 const vocabIds = [...catalog.keys()].sort();
@@ -31,6 +32,9 @@ export const ZONES = [
   'myDeck',
   'myTrash',
   'oppTrash',
+  // v3: 記録係（knowledge.ts）による相手カードの判明情報
+  'oppHandKnown',
+  'oppSeen',
 ] as const;
 export type Zone = (typeof ZONES)[number];
 
@@ -60,8 +64,8 @@ const EVENTS: string[] = [...cardEvents, ...commonEvents, ...internalEvents];
 /** 末尾の2つは v2 で追加: 集約枚数 / 選択を求めている効果元カードか */
 export const ENTITY_DIM = ZONES.length + TYPES.length + 7 + 6 + KEYWORDS.length + 2;
 const BASE_GLOBAL_DIM = 20;
-export const GLOBAL_DIM = BASE_GLOBAL_DIM + EVENTS.length + 2;
-export const MAX_ENTITIES = 96;
+export const GLOBAL_DIM = BASE_GLOBAL_DIM + EVENTS.length + 2 + 2;
+export const MAX_ENTITIES = 128;
 
 export const CONTEXTS = ['main', 'unit', 'card', 'option', 'block', 'intercept', 'mulligan'] as const;
 export type DecisionContext = (typeof CONTEXTS)[number];
@@ -167,31 +171,65 @@ export class ObservationBuilder {
   private ef: number[][] = [];
   private index = new Map<string, number>();
 
+  private opp: Player | undefined;
+  private knownOppHand = 0;
+  private hiddenOppTrigger = 0;
+
   constructor(
     private core: Core,
-    private me: Player
+    private me: Player,
+    private knowledge?: Knowledge
   ) {
     const opp = core.players.find(p => p.id !== me.id);
+    this.opp = opp;
     me.hand.forEach(c => this.add(c, 'myHand'));
     me.field.forEach(c => this.add(c, 'myField'));
     me.trigger.forEach(c => this.add(c, 'myTrigger'));
     me.joker.card.forEach(c => this.add(c, 'myJoker'));
     opp?.field.forEach(c => this.add(c, 'oppField'));
     opp?.trigger.forEach(c => {
-      // 公開済みインターセプト以外は伏せ情報として扱う
-      if (c instanceof Intercept && c.revealed) this.add(c, 'oppTrigger');
-      else this.addHidden(c.id, 'oppTrigger');
+      // 公開済み・判明済み以外は伏せ情報として扱う
+      if ((c instanceof Intercept && c.revealed) || this.isKnown(c)) this.add(c, 'oppTrigger');
+      else {
+        this.hiddenOppTrigger++;
+        this.addHidden(c.id, 'oppTrigger');
+      }
+    });
+    // 相手の手札のうち、正体が判明しているカード（公開効果・バウンス等）
+    opp?.hand.forEach(c => {
+      if (!this.isKnown(c)) return;
+      this.knownOppHand++;
+      this.add(c, 'oppHandKnown');
     });
   }
 
-  private add(card: Card, zone: Zone, count: number = 1): number {
-    const existing = this.index.get(card.id);
+  private isKnown(card: Card): boolean {
+    return this.knowledge?.isKnown(this.me.id, card) ?? false;
+  }
+
+  /**
+   * 補助課題の正解ラベル: 相手の非公開カード（未判明の手札・伏せトリガー）の語彙インデックス。
+   * 観測（判断の入力）には絶対に含めないこと。
+   */
+  hiddenTargets(): number[] {
+    const opp = this.opp;
+    if (!opp) return [];
+    const ids = new Set<number>();
+    for (const c of [...opp.hand, ...opp.trigger]) {
+      if (this.isKnown(c) || (c instanceof Intercept && c.revealed)) continue;
+      ids.add(vocab.get(c.catalogId) ?? UNKNOWN_CARD);
+    }
+    return [...ids];
+  }
+
+  private add(card: Card, zone: Zone, count: number = 1, key: string = card.id): number {
+    const existing = this.index.get(key);
     if (existing !== undefined) return existing;
     if (this.eid.length >= MAX_ENTITIES) return -1;
     const i = this.eid.length;
     this.eid.push(vocab.get(card.catalogId) ?? UNKNOWN_CARD);
     this.ef.push(entityFeatures(card, zone, count));
-    this.index.set(card.id, i);
+    this.index.set(key, i);
     return i;
   }
 
@@ -203,7 +241,8 @@ export class ObservationBuilder {
       if (g) g.count++;
       else groups.set(c.catalogId, { card: c, count: 1 });
     }
-    for (const { card, count } of groups.values()) this.add(card, zone, count);
+    // 集約エンティティは個々のカードとは別物として、ゾーン×カード種類をキーにする
+    for (const [catalogId, { card, count }] of groups) this.add(card, zone, count, `${zone}:${catalogId}`);
   }
 
   private addHidden(id: string, zone: Zone): void {
@@ -262,7 +301,9 @@ export class ObservationBuilder {
     }
 
     // 盤面・候補の後に、残り枠でデッキ残り（自分は中身を知っている）と捨札（公開情報）を入れる
-    const opp = this.core.players.find(p => p.id !== this.me.id);
+    const opp = this.opp;
+    // 相手がこれまでに見せたカード（インスタンス単位で重複なく集計）
+    if (opp && this.knowledge) this.addAggregated(this.knowledge.knownCardsOf(this.me.id, opp), 'oppSeen');
     this.addAggregated(this.me.deck, 'myDeck');
     this.addAggregated(this.me.trash, 'myTrash');
     if (opp) this.addAggregated(opp.trash, 'oppTrash');
@@ -271,6 +312,8 @@ export class ObservationBuilder {
       ...oneHot(EVENTS.length, prompt.event ? EVENTS.indexOf(prompt.event) : -1),
       prompt.source ? 1 : 0,
       prompt.source && prompt.source.owner.id === this.me.id ? 1 : 0,
+      this.knownOppHand / 7,
+      this.hiddenOppTrigger / 4,
     ];
     return {
       ctx: CONTEXTS.indexOf(ctx),

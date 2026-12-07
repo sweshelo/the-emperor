@@ -9,6 +9,11 @@ export interface DecisionRequest {
   playerId: string;
   ctx: DecisionContext;
   obs: Observation;
+  /**
+   * 補助課題の正解ラベル（相手の非公開カードの語彙インデックス）。
+   * 学習時の答え合わせ専用で、判断に使ってはならない。wantsAux のエージェントにだけ渡される。
+   */
+  aux?: number[];
   /** 候補数（obs.cf.length と同じ） */
   n: number;
   /** 候補の種類（ヒューリスティック用） */
@@ -25,6 +30,8 @@ export interface Agent {
   readonly name: string;
   /** true の場合、この決定は学習用の軌跡として記録される */
   readonly record: boolean;
+  /** true の場合、補助課題の正解ラベル（aux）を受け取る */
+  readonly wantsAux?: boolean;
   decide(req: DecisionRequest): Promise<DecisionResult>;
 }
 

@@ -30,6 +30,7 @@ class PPOConfig:
     lr: float = 3e-4
     value_coef: float = 0.5
     entropy_coef: float = 0.01
+    aux_coef: float = 0.2
     max_grad_norm: float = 1.0
 
 
@@ -59,7 +60,7 @@ def update(
     for ep in episodes:
         adv, ret = compute_gae(ep, cfg.gamma, cfg.lam)
         for s, a_, r_ in zip(ep.steps, adv, ret):
-            samples.append((s.obs, s.a, s.logp, a_, r_))
+            samples.append((s.obs, s.a, s.logp, a_, r_, s.aux))
     if not samples:
         return {}
 
@@ -67,7 +68,8 @@ def update(
     mean, std = advs.mean(), advs.std() + 1e-8
 
     model.train()
-    stats = {"policy_loss": 0.0, "value_loss": 0.0, "entropy": 0.0, "clipfrac": 0.0, "n": 0}
+    stats = {"policy_loss": 0.0, "value_loss": 0.0, "entropy": 0.0, "clipfrac": 0.0,
+             "aux_loss": 0.0, "aux_recall10": 0.0, "n": 0}
     for _ in range(cfg.epochs):
         random.shuffle(samples)
         for i in range(0, len(samples), cfg.batch_size):
@@ -78,7 +80,7 @@ def update(
             adv = (torch.tensor([m[3] for m in mb]) - mean) / std
             ret = torch.tensor([m[4] for m in mb])
 
-            logits, value = model(b)
+            logits, value, hidden = model.forward_all(b)
             logp_all = F.log_softmax(logits, dim=-1)
             logp = logp_all.gather(1, a.unsqueeze(1)).squeeze(1)
             p = logp_all.exp()
@@ -87,7 +89,23 @@ def update(
             ratio = (logp - old_logp).exp()
             pl = -torch.min(ratio * adv, ratio.clamp(1 - cfg.clip, 1 + cfg.clip) * adv).mean()
             vl = F.mse_loss(value, ret)
-            loss = pl + cfg.value_coef * vl - cfg.entropy_coef * entropy
+            # 補助課題: 相手の非公開カードの多ラベル分類（正解はシミュレータが知っている）
+            target = torch.zeros_like(hidden)
+            has_aux = torch.zeros(len(mb), dtype=torch.bool)
+            for j, m in enumerate(mb):
+                if m[5]:
+                    target[j, torch.tensor(m[5])] = 1.0
+                    has_aux[j] = True
+            if has_aux.any():
+                al = F.binary_cross_entropy_with_logits(hidden[has_aux], target[has_aux])
+                with torch.no_grad():
+                    top = hidden[has_aux].topk(10, dim=-1).indices
+                    hit = target[has_aux].gather(1, top).sum(-1)
+                    recall = (hit / target[has_aux].sum(-1).clamp(min=1)).mean()
+            else:
+                al = torch.zeros(())
+                recall = torch.zeros(())
+            loss = pl + cfg.value_coef * vl - cfg.entropy_coef * entropy + cfg.aux_coef * al
 
             opt.zero_grad()
             loss.backward()
@@ -98,6 +116,8 @@ def update(
             stats["value_loss"] += float(vl.detach())
             stats["entropy"] += float(entropy.detach())
             stats["clipfrac"] += float(((ratio - 1).abs() > cfg.clip).float().mean())
+            stats["aux_loss"] += float(al.detach())
+            stats["aux_recall10"] += float(recall)
             stats["n"] += 1
     n = max(stats.pop("n"), 1)
     out = {k: v / n for k, v in stats.items()}

@@ -101,3 +101,57 @@ describe('observation v2', () => {
     }
   });
 });
+
+describe('knowledge and auxiliary labels (v3)', () => {
+  test('補助ラベルは wantsAux のエージェントにだけ渡り、観測には含まれない', async () => {
+    const [a, b] = pool;
+    if (!a || !b) throw new Error('deck pool is empty');
+    const greedy = new GreedyAgent();
+    let withAux = 0;
+    let leaked = false;
+    const auxAgent = {
+      name: 'aux',
+      record: false,
+      wantsAux: true,
+      decide: async (req: Parameters<GreedyAgent['decide']>[0]) => {
+        if (req.aux) withAux++;
+        if ('aux' in req.obs) leaked = true;
+        return greedy.decide(req);
+      },
+    };
+    let otherGotAux = false;
+    const plain = {
+      name: 'plain',
+      record: false,
+      decide: async (req: Parameters<GreedyAgent['decide']>[0]) => {
+        if (req.aux) otherGotAux = true;
+        return greedy.decide(req);
+      },
+    };
+    await runGame([a, b], [auxAgent, plain]);
+    expect(withAux).toBeGreaterThan(0);
+    expect(leaked).toBe(false);
+    expect(otherGotAux).toBe(false);
+  });
+
+  test('相手の判明済み手札は相手の手札枚数を超えない', async () => {
+    const [a, b] = pool;
+    if (!a || !b) throw new Error('deck pool is empty');
+    const greedy = new GreedyAgent();
+    // g の末尾2つ: 判明済み相手手札/7, 未判明の伏せトリガー/4
+    let violated = false;
+    const spy = {
+      name: 'spy',
+      record: false,
+      decide: async (req: Parameters<GreedyAgent['decide']>[0]) => {
+        const g = req.obs.g;
+        const known = Math.round((g[g.length - 2] ?? 0) * 7);
+        const oppHand = Math.round((g[9] ?? 0) * 7);
+        if (known > oppHand) violated = true;
+        return greedy.decide(req);
+      },
+    };
+    await runGame([a, b], [spy, spy]);
+    expect(violated).toBe(false);
+  });
+});

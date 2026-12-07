@@ -57,8 +57,15 @@ class PolicyValueNet(nn.Module):
         self.value = mlp(d, d, 1)
         # v2: 選択を求めている効果元カードのトークンを状態に混ぜる
         self.src_mix = nn.Linear(d, d)
+        # v3: 補助課題「相手の非公開カード（未判明の手札・伏せトリガー）に各カードが含まれるか」
+        self.hidden_head = mlp(d, d, dims.vocab)
 
     def forward(self, b: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+        logits, value, _ = self.forward_all(b)
+        return logits, value
+
+    def forward_all(self, b: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """方策ロジット・価値・補助課題（相手の非公開カード予測）のロジットを返す。"""
         ent = self.card_emb(b["eid"]) + self.ent_proj(b["ef"])  # [B,E,d]
         state_tok = (self.glob(b["g"]) + self.ctx_emb(b["ctx"])).unsqueeze(1)  # [B,1,d]
         x = torch.cat([state_tok, ent], dim=1)
@@ -79,7 +86,8 @@ class PolicyValueNet(nn.Module):
         logits = self.score(torch.cat([s, cand, ref, ref2], dim=-1)).squeeze(-1)
         logits = logits.masked_fill(b["cmask"], float("-inf"))
         value = torch.tanh(self.value(state)).squeeze(-1)
-        return logits, value
+        hidden = self.hidden_head(state)
+        return logits, value, hidden
 
 
 def collate(obs_list: list[dict[str, Any]], device: str = "cpu") -> dict[str, torch.Tensor]:

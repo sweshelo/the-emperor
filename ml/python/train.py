@@ -126,6 +126,7 @@ def main() -> None:
                 f"[iter {it:4d}] {opponent:6s} games={len(results)} total={total_games} "
                 f"({rec['games_per_sec']}/s) samples={stats.get('samples', 0)} "
                 f"vloss={stats.get('value_loss', 0):.3f} ent={stats.get('entropy', 0):.3f} "
+                f"aux_r10={stats.get('aux_recall10', 0):.3f} "
                 f"play={t_play:.1f}s train={t_train:.1f}s"
             )
             if (it + 1) % args.eval_every == 0 and args.eval_games > 0:

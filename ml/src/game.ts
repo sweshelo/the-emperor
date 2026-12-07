@@ -18,6 +18,7 @@ import {
 } from './encode';
 import type { Agent } from './agents';
 import { activeStacks, installStackTracker } from './stack-tracker';
+import { Knowledge } from './knowledge';
 import type { DeckList } from './decks';
 
 export interface Step {
@@ -123,6 +124,7 @@ async function runGameUnsafe(
   core.firstPlayerIndex = Math.random() < 0.5 ? 0 : 1;
 
   const steps: [Step[], Step[]] = [[], []];
+  const knowledge = new Knowledge();
   const seatOf = (playerId: string): 0 | 1 => (playerId === 'p0' ? 0 : 1);
   let result: GameResult | undefined;
   let failure: string | undefined;
@@ -151,10 +153,14 @@ async function runGameUnsafe(
     if (!player) throw new Error(`unknown player ${playerId}`);
     const seat = seatOf(playerId);
     const agent = agents[seat];
-    const obs = new ObservationBuilder(core, player).build(ctx, specs, prompt);
+    knowledge.observePublic(core);
+    const builder = new ObservationBuilder(core, player, knowledge);
+    const obs = builder.build(ctx, specs, prompt);
+    // 補助課題の正解ラベル（観測とは別に渡す。判断の入力には使わない）
+    const aux = agent.wantsAux ? builder.hiddenTargets() : undefined;
     pending++;
     try {
-      const res = await agent.decide({ gameId, playerId, ctx, obs, n: specs.length, kinds: specs.map(s => s.kind) });
+      const res = await agent.decide({ gameId, playerId, ctx, obs, aux, n: specs.length, kinds: specs.map(s => s.kind) });
       decisions++;
       const index = Math.min(Math.max(res.index, 0), specs.length - 1);
       if (agent.record) steps[seat].push({ obs, a: index, logp: res.logp ?? 0, v: res.value ?? 0 });
@@ -167,6 +173,14 @@ async function runGameUnsafe(
 
   const answerPrompt = async (req: PromptRequest): Promise<string[]> => {
     const { choices, playerId } = req;
+    // 選択肢として提示されたカードは、提示されたプレイヤーに正体が判明する（手札公開効果など）
+    if (choices.type !== 'option') {
+      const shown = choices.items.flatMap(it => {
+        const c = findCard(core, it.id);
+        return c ? [c] : [];
+      });
+      knowledge.reveal(playerId, shown);
+    }
     // ブロック選択はスタック外で行われるため、いま宣言中のアタッカーを効果元として渡す
     const prompt: PromptContext =
       choices.type === 'block' && attacker ? { source: attacker, event: 'attack' } : promptContext(core, req.promptId);

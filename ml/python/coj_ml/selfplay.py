@@ -23,6 +23,7 @@ class Step:
     a: int
     logp: float
     v: float
+    aux: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -125,7 +126,9 @@ def play(
             reqs = msg["reqs"]
             res = infer([r["obs"] for r in reqs], [bool(r.get("greedy")) for r in reqs])
             for r, out in zip(reqs, res):
-                traj.setdefault((r["gid"], r["seat"]), []).append(Step(r["obs"], out["a"], out["logp"], out["v"]))
+                traj.setdefault((r["gid"], r["seat"]), []).append(
+                    Step(r["obs"], out["a"], out["logp"], out["v"], r.get("aux") or [])
+                )
             w.send({"t": "act", "res": [{"a": o["a"]} for o in res]})
         elif t == "game":
             results.append(msg)
