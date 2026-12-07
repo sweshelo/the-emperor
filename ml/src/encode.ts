@@ -123,11 +123,28 @@ const oneHot = (n: number, i: number): number[] => {
   return v;
 };
 
-function cardBP(card: Card): number {
-  if (card instanceof Unit) return card.currentBP;
+/** カタログ上の値（Lv に応じた BP） */
+function catalogBP(card: Card): number {
   const bp = card.catalog.bp;
   if (!bp) return 0;
   return bp[Math.min(Math.max(card.lv, 1), 3) - 1] ?? 0;
+}
+
+/**
+ * ゲームのルール上、カードの状態（BP の増減・行動権・キーワードなど）が意味を持つのはフィールドのユニットだけで、
+ * 手札・トラッシュなどのユニットはただのカードとして扱われる。
+ * エンジンの内部では、フィールドを離れたユニットの BP が 0 に戻っていたり、Delta が残っていたりするため、
+ * フィールド外のカードはカタログの値だけを使う（コストは手札でのみ増減を反映する）。
+ */
+function cardState(card: Card): { cost: number; bp: number; unit: Unit | undefined } {
+  const owner = card.owner;
+  const fieldUnit = card instanceof Unit && owner.field.some(u => u.id === card.id) ? card : undefined;
+  const inHand = owner.hand.some(c => c.id === card.id);
+  return {
+    cost: inHand || fieldUnit ? card.currentCost : card.catalog.cost,
+    bp: fieldUnit ? fieldUnit.currentBP : catalogBP(card),
+    unit: fieldUnit,
+  };
 }
 
 function entityFeatures(card: Card | undefined, zone: Zone): number[] {
@@ -137,14 +154,14 @@ function entityFeatures(card: Card | undefined, zone: Zone): number[] {
     return [...z, ...Array.from({ length: ENTITY_DIM - ZONES.length }, () => 0)];
   }
   const cat = card.catalog;
-  const unit = card instanceof Unit ? card : undefined;
+  const { cost, bp, unit } = cardState(card);
   const intercept = card instanceof Intercept ? card : undefined;
   return [
     ...z,
     ...oneHot(TYPES.length, TYPES.findIndex(t => t === cat.type)),
     ...oneHot(7, cat.color),
-    card.currentCost / 10,
-    cardBP(card) / 10000,
+    cost / 10,
+    bp / 10000,
     card.lv / 3,
     unit?.active ? 1 : 0,
     unit?.isBooted ? 1 : 0,
