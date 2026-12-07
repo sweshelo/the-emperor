@@ -20,11 +20,37 @@ function isImplemented(c: CatalogWithHandler): boolean {
 
 /** デッキ本体（40枚）に入れられるカード種別。Player.initDeck が受け付けるもの */
 const DECK_CARD_TYPES = new Set(['unit', 'advanced_unit', 'intercept', 'trigger']);
+export const DECK_SIZE = 40;
+export const JOKER_COUNT = 2;
 
-/** Player.initDeck で例外にならないデッキか */
-export function isPlayableDeck(d: { cards: string[]; jokers: string[] }): boolean {
-  return d.cards.every(id => DECK_CARD_TYPES.has(catalog.get(id)?.type ?? ''));
+/**
+ * 学習に使えないデッキの理由を返す（空なら使える）。
+ * 効果が未実装のカードはシミュレータ上で効果なしのカードとして振る舞い、
+ * 「弱いカード」という誤った学習になるため、1枚でも含むデッキは使わない。
+ * 枚数が足りないデッキ（ジョーカーを含む）も、本来の試合と条件が違うので使わない。
+ */
+export function deckProblems(d: { cards: string[]; jokers: string[] }): string[] {
+  const problems: string[] = [];
+  if (d.cards.length !== DECK_SIZE) problems.push(`デッキが ${d.cards.length} 枚（${DECK_SIZE} 枚必要）`);
+  for (const id of new Set(d.cards)) {
+    const c = catalog.get(id);
+    if (!c) problems.push(`存在しないカード ${id}`);
+    else if (!DECK_CARD_TYPES.has(c.type)) problems.push(`デッキに入れられない種別 ${id}（${c.type}）`);
+    else if (c.species?.includes('ウィルス')) problems.push(`ウィルス ${id}`);
+    else if (!isImplemented(c)) problems.push(`効果未実装 ${id}（${c.name}）`);
+  }
+  if (d.jokers.length !== JOKER_COUNT) problems.push(`ジョーカーが ${d.jokers.length} 枚（${JOKER_COUNT} 枚必要）`);
+  if (new Set(d.jokers).size !== d.jokers.length) problems.push('ジョーカーが重複');
+  for (const id of d.jokers) {
+    const c = catalog.get(id);
+    if (!c) problems.push(`存在しないジョーカー ${id}`);
+    else if (c.type !== 'joker') problems.push(`ジョーカーでないカード ${id}（${c.type}）`);
+    else if (!isImplemented(c)) problems.push(`効果未実装のジョーカー ${id}（${c.name}）`);
+  }
+  return problems;
 }
+
+export const isValidDeck = (d: { cards: string[]; jokers: string[] }): boolean => deckProblems(d).length === 0;
 
 function isUsable(c: CatalogWithHandler): boolean {
   if (!DECK_CARD_TYPES.has(c.type)) return false;
@@ -71,8 +97,8 @@ export function generateDeck(color: number, rng: () => number): DeckList {
 
   const jokers = sample(
     rng,
-    all.filter(c => c.type === 'joker'),
-    2
+    [...catalog.values()].filter(c => c.type === 'joker' && isImplemented(c)),
+    JOKER_COUNT
   ).map(c => c.id);
 
   return { name: `${COLOR_NAMES[color] ?? color}-${Math.floor(rng() * 1e6)}`, cards, jokers };
@@ -102,10 +128,21 @@ function isDeckList(v: unknown): v is DeckList {
 export async function loadDeckPool(path: string): Promise<DeckList[]> {
   const raw: unknown = await Bun.file(resolveFromCwd(path)).json();
   if (!Array.isArray(raw)) throw new Error('デッキファイルは DeckList の配列である必要があります');
-  // カタログに無いカードや、デッキに入れられない種別（ジョーカー等）を含むデッキは除外する
-  const decks = raw.filter(isDeckList).filter(d => d.jokers.every(id => catalog.has(id)) && isPlayableDeck(d));
+  // 未実装カード・枚数不足（ジョーカー含む）・入れられないカードを含むデッキは除外する
+  const lists = raw.filter(isDeckList);
+  const decks = lists.filter(isValidDeck);
   const dropped = raw.length - decks.length;
-  if (dropped > 0) process.stderr.write(`[decks] ${dropped} decks dropped (invalid cards)\n`);
+  if (dropped > 0) {
+    const reasons = new Map<string, number>();
+    for (const d of lists) {
+      for (const p of deckProblems(d)) {
+        const kind = p.replace(/ .*$/, '');
+        reasons.set(kind, (reasons.get(kind) ?? 0) + 1);
+      }
+    }
+    const summary = [...reasons].map(([k, n]) => `${k}: ${n}`).join(', ');
+    process.stderr.write(`[decks] ${decks.length}/${raw.length} decks usable, ${dropped} dropped (${summary})\n`);
+  }
   if (decks.length === 0) throw new Error('有効なデッキがありません');
   return decks;
 }
@@ -127,16 +164,14 @@ export interface DeckSource {
 }
 
 const MAX_COPIES = 3;
-const DECK_SIZE = 40;
 
 /** 実デッキの検証。プライバシーのためタイトル等は持たず、連番の名前を付ける */
 export function sanitizeRealDecks(src: DeckSource['decks']): DeckList[] {
   const seen = new Set<string>();
   const out: DeckList[] = [];
   for (const d of src) {
-    if (d.cards.length !== DECK_SIZE) continue;
-    if (!isPlayableDeck(d)) continue;
     const jokers = d.jokers.filter(id => catalog.get(id)?.type === 'joker');
+    if (!isValidDeck({ cards: d.cards, jokers })) continue;
     const key = [...d.cards].sort().join(',') + '|' + [...jokers].sort().join(',');
     if (seen.has(key)) continue;
     seen.add(key);
@@ -230,11 +265,12 @@ export function synthesizeDecks(source: DeckSource, count: number, seed: number)
       jokers.filter(j => j !== jokerA),
       j => (jokerUse.get(j.id) ?? 0) + 1
     );
-    decks.push({
+    const deck = {
       name: `synth-${COLOR_NAMES[main] ?? main}${sub ? '+' + (COLOR_NAMES[sub] ?? sub) : ''}-${n + 1}`,
       cards,
       jokers: [jokerA, jokerB].flatMap(j => (j ? [j.id] : [])),
-    });
+    };
+    if (isValidDeck(deck)) decks.push(deck);
   }
   return decks;
 }

@@ -2,7 +2,8 @@ import '../src/env';
 import { describe, expect, test } from 'bun:test';
 import { runGame } from '../src/game';
 import { GreedyAgent, RandomAgent } from '../src/agents';
-import { generateDeckPool, loadDeckPool } from '../src/decks';
+import { deckProblems, generateDeckPool, isValidDeck, loadDeckPool } from '../src/decks';
+import catalog from '@/game-data/catalog';
 import { DIMS, VOCAB_SIZE } from '../src/encode';
 import { buildCardTable } from '../src/card-features';
 import { CARD_TEXT_DIM } from '../src/card-text';
@@ -65,12 +66,50 @@ describe('invalid decks', () => {
     expect(rec.error).toContain('setup');
   });
 
+  // テキストはあるが効果の実装がないカード
+  const unimplemented = [...catalog.values()].find(
+    c => c.type === 'unit' && c.ability.trim() !== '' && !Object.values(c).some(v => typeof v === 'function')
+  );
+
+  test('自動生成デッキはすべて検証を通る（ジョーカー2枚を含む）', () => {
+    for (const d of generateDeckPool(7, 3)) {
+      expect(deckProblems(d)).toEqual([]);
+      expect(d.jokers.length).toBe(2);
+    }
+  });
+
+  test('効果未実装のカードを含むデッキでは試合を始めない', async () => {
+    const [a, b] = pool;
+    if (!a || !b || !unimplemented) throw new Error('fixture missing');
+    const broken = { ...a, cards: [unimplemented.id, ...a.cards.slice(1)] };
+    expect(isValidDeck(broken)).toBe(false);
+    const rec = await runGame([broken, b], [new RandomAgent(), new RandomAgent()]);
+    expect(rec.error).toContain('効果未実装');
+    expect(rec.decisions).toBe(0);
+  });
+
+  test('枚数が足りないデッキ（ジョーカー含む）では試合を始めない', async () => {
+    const [a, b] = pool;
+    if (!a || !b) throw new Error('deck pool is empty');
+    for (const broken of [
+      { ...a, cards: a.cards.slice(1) },
+      { ...a, jokers: a.jokers.slice(1) },
+      { ...a, jokers: [] },
+    ]) {
+      const rec = await runGame([broken, b], [new RandomAgent(), new RandomAgent()]);
+      expect(rec.reason).toBe('error');
+      expect(rec.decisions).toBe(0);
+    }
+  });
+
   test('loadDeckPool は不正なデッキを除外する', async () => {
     const [a, b] = pool;
     if (!a || !b) throw new Error('deck pool is empty');
     const broken = { ...a, name: 'broken', cards: [a.jokers[0] ?? '', ...a.cards.slice(1)] };
     const path = `/tmp/ml-pool-${Date.now()}.json`;
-    await Bun.write(path, JSON.stringify([broken, b]));
+    const noJoker = { ...a, name: 'no-joker', jokers: [] };
+    const unimpl = { ...a, name: 'unimpl', cards: [unimplemented?.id ?? '', ...a.cards.slice(1)] };
+    await Bun.write(path, JSON.stringify([broken, noJoker, unimpl, b]));
     const loaded = await loadDeckPool(path);
     expect(loaded.map(d => d.name)).toEqual([b.name]);
   });

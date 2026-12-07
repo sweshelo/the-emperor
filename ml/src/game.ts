@@ -19,7 +19,7 @@ import {
 import type { Agent } from './agents';
 import { activeStacks, installStackTracker } from './stack-tracker';
 import { Knowledge } from './knowledge';
-import type { DeckList } from './decks';
+import { deckProblems, type DeckList } from './decks';
 
 export interface Step {
   obs: Observation;
@@ -86,6 +86,11 @@ export async function runGame(
   opts: GameOptions = {}
 ): Promise<GameRecord> {
   try {
+    // 学習を歪めるデッキ（未実装カード・枚数不足）では試合を始めない
+    for (const d of decks) {
+      const problems = deckProblems(d);
+      if (problems.length) throw new Error(`invalid deck ${d.name}: ${problems.slice(0, 3).join(' / ')}`);
+    }
     return await runGameUnsafe(decks, agents, opts);
   } catch (e) {
     // 盤面初期化の失敗など、試合の外側で起きた例外も異常終了の試合として返す
