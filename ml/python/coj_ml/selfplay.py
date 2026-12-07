@@ -95,6 +95,7 @@ class Worker:
         self.dims: dict[str, Any] = hello["dims"]
         self.vocab: list[str] = hello.get("vocab", [])
         self.decks: list[str] = hello.get("decks", [])
+        self.pf_names: list[str] = hello.get("pfNames", [])
 
     def _read_loop(self) -> None:
         assert self.proc.stdout is not None

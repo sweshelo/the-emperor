@@ -1,4 +1,4 @@
-"""自己対戦の局面と勝敗から「有利さの式」Φ(s) の係数を当てはめる。
+"""自己対戦の局面と勝敗から「有利さの式」Φ(s)（ml/src/potential.ts）の係数を当てはめる。
 
   python ml/python/fit_potential.py --ckpt ml/runs/real-decks/latest.pt --games 400
   python ml/python/fit_potential.py --load ml/runs/potential/samples.json   # 集めたデータで当てはめ直す
@@ -7,7 +7,8 @@
 （ライフ・ユニット・手札などの「自分 − 相手」の差）と、その判断をした側が最終的に勝ったかを記録する。
 それをロジスティック回帰（勝つ確率 = sigmoid(Σ 係数 × 材料)）で当てはめ、係数と当てはまり具合を出す。
 
-材料はすべて観測（obs）から計算するので、Bun 側の変更はいらない。
+材料は Bun 側（potential.ts）で計算し、観測の obs["pf"] として受け取る。評価器も同じ計算を使う。
+係数は coef.json に保存し、評価器（ML_POTENTIAL）から読み込む。
 試合単位でデータを分け、当てはめに使わなかった試合で精度を測る（同じ試合の局面は似ているため）。
 """
 
@@ -30,61 +31,24 @@ from coj_ml import checkpoint  # noqa: E402
 from coj_ml.model import Dims, PolicyValueNet, act  # noqa: E402
 from coj_ml.selfplay import Worker, play  # noqa: E402
 
-# ml/src/encode.ts の並びに合わせる
-ZONES = ["myHand", "myField", "myTrigger", "oppField", "oppTrigger", "myJoker", "other",
-         "myDeck", "myTrash", "oppTrash", "oppHandKnown", "oppSeen"]
-Z_MY_FIELD, Z_OPP_FIELD = ZONES.index("myField"), ZONES.index("oppField")
-E_BP = len(ZONES) + 6 + 7 + 1   # zones, types, colors, cost の次
-E_ACTIVE = E_BP + 2             # bp, lv の次
-
-# (名前, 単位の説明)
-FEATURES = [
-    ("life", "ライフ 1 点"),
-    ("life_x_round", "ライフ 1 点 × (ラウンド / 10)"),
-    ("units", "ユニット 1 体"),
-    ("bp", "フィールドの BP 合計 1000"),
-    ("active", "行動可能なユニット 1 体"),
-    ("hand", "手札 1 枚"),
-    ("trigger", "トリガーゾーン 1 枚"),
-    ("joker", "ジョーカーゲージ 10%"),
-    ("cpmax", "CP 最大値 1"),
-    ("deck", "デッキ残り 1 枚"),
-    ("my_turn", "自分の手番（1/0）"),
-    ("first", "自分が先攻（1/0）"),
-]
+# 材料の説明（並びは ml/src/potential.ts の POTENTIAL_FEATURES。ワーカーの hello から受け取る）
+UNITS = {
+    "life": "ライフ 1 点",
+    "life_x_round": "ライフ 1 点 × (ラウンド / 10)",
+    "units": "ユニット 1 体",
+    "dominant": "相手のどのユニットより BP が高いユニット 1 体",
+    "dominant_lv2": "　そのうちレベル 2 以上",
+    "dominant_active": "　そのうち行動可能",
+    "hand": "手札 1 枚",
+    "trigger": "トリガーゾーン 1 枚",
+    "joker": "ジョーカーゲージ 10%",
+    "cpmax": "CP 最大値 1",
+    "my_turn": "自分の手番（1/0）",
+    "first": "自分が先攻（1/0）",
+}
 
 
-def features(obs: dict[str, Any]) -> list[float]:
-    """判断した側から見た材料。値は「自分 − 相手」の差（手番・先攻は 1/0）"""
-    g = obs["g"]
-    my_life, opp_life = g[0] * 8, g[1] * 8
-    rnd = g[5] * 10
-    my = {"units": 0.0, "bp": 0.0, "active": 0.0}
-    opp = {"units": 0.0, "bp": 0.0, "active": 0.0}
-    for e in obs["ef"]:
-        side = my if e[Z_MY_FIELD] else opp if e[Z_OPP_FIELD] else None
-        if side is None:
-            continue
-        side["units"] += 1
-        side["bp"] += e[E_BP] * 10000 / 1000
-        side["active"] += e[E_ACTIVE]
-    return [
-        my_life - opp_life,
-        (my_life - opp_life) * rnd / 10,
-        my["units"] - opp["units"],
-        my["bp"] - opp["bp"],
-        my["active"] - opp["active"],
-        (g[8] - g[9]) * 7,
-        (g[12] - g[13]) * 4,
-        (g[14] - g[15]) * 10,
-        (g[3] - g[4]) * 12,
-        (g[10] - g[11]) * 40,
-        g[6],
-        g[7],
-    ]
-
-
-def collect(args: argparse.Namespace) -> list[dict[str, Any]]:
+def collect(args: argparse.Namespace) -> tuple[list[str], list[dict[str, Any]]]:
     ck = checkpoint.load(args.ckpt)
     dims = Dims.from_json(ck["dims"])
     a = ck.get("args", {})
@@ -94,12 +58,14 @@ def collect(args: argparse.Namespace) -> list[dict[str, Any]]:
     model.to(dev)
 
     env = checkpoint.vocab_env(ck, Path(args.ckpt).parent)
+    env["ML_POTENTIAL_FEATURES"] = "1"  # 観測に有利さの式の材料（obs["pf"]）を付けさせる
     if os.environ.get("ML_DECKS") and Path(os.environ["ML_DECKS"]).exists():
         env["ML_DECKS"] = str(Path(os.environ["ML_DECKS"]).resolve())
     workers = [Worker(seed=args.seed + i, env=env) for i in range(args.workers)]
     try:
         if workers[0].dims != ck["dims"]:
             raise SystemExit("チェックポイントと現在の観測フォーマットが一致しません。")
+        names = workers[0].pf_names
         per = math.ceil(args.games / args.workers)
         print(f"[fit] {args.ckpt}（iter {ck.get('iter')}）同士で {per * args.workers} 試合を集めます", file=sys.stderr, flush=True)
         with torch.no_grad():
@@ -113,9 +79,9 @@ def collect(args: argparse.Namespace) -> list[dict[str, Any]]:
         if ep.reward == 0:
             continue
         for s in ep.steps:
-            samples.append({"gid": ep.info["gid"], "x": features(s.obs), "y": 1 if ep.reward > 0 else 0,
+            samples.append({"gid": ep.info["gid"], "x": s.obs["pf"], "y": 1 if ep.reward > 0 else 0,
                             "v": s.v, "round": s.obs["g"][5] * 10})
-    return samples
+    return names, samples
 
 
 def fit(x: torch.Tensor, y: torch.Tensor, l2: float) -> tuple[torch.Tensor, torch.Tensor]:
@@ -158,13 +124,14 @@ def main() -> None:
 
     out = Path(args.out)
     if args.load:
-        samples = json.loads(Path(args.load).read_text(encoding="utf-8"))
+        data = json.loads(Path(args.load).read_text(encoding="utf-8"))
+        names, samples = data["features"], data["samples"]
     else:
         if not args.ckpt:
             raise SystemExit("--ckpt か --load を指定してください")
-        samples = collect(args)
+        names, samples = collect(args)
         out.mkdir(parents=True, exist_ok=True)
-        (out / "samples.json").write_text(json.dumps(samples), encoding="utf-8")
+        (out / "samples.json").write_text(json.dumps({"features": names, "samples": samples}), encoding="utf-8")
 
     gids = sorted({s["gid"] for s in samples})
     random.Random(0).shuffle(gids)
@@ -176,12 +143,11 @@ def main() -> None:
     print(f"\n局面 {len(samples)}（{len(gids)} 試合）: 当てはめ {len(tr)} / 検証 {len(te)}（{len(test_g)} 試合）")
 
     w, b = fit(xtr, ytr, args.l2)
-    names = [n for n, _ in FEATURES]
     print("\n係数（勝つ確率の対数オッズへの寄与。正なら有利）")
     life_w = float(w[0])
-    for (n, unit), wi in zip(FEATURES, w.tolist()):
-        print(f"  {n:13s} {wi:+.3f}   {unit}")
-    print(f"  {'bias':13s} {float(b):+.3f}")
+    for n, wi in zip(names, w.tolist()):
+        print(f"  {n:16s} {wi:+.3f}   {UNITS.get(n, '')}")
+    print(f"  {'bias':16s} {float(b):+.3f}")
 
     # 比較: 定数 / ライフ差だけ / 全材料 / 価値ヘッド
     base_p = float(ytr.mean())
@@ -209,8 +175,8 @@ def main() -> None:
     life5 = life_w + float(w[1]) * 0.5
     if life5:
         print("\nラウンド 5 時点のライフ 1 点に換算すると")
-        for i, (n, unit) in enumerate(FEATURES[2:], start=2):
-            print(f"  {unit:22s} = ライフ {float(w[i]) / life5:+.2f} 点")
+        for i, n in enumerate(names[2:], start=2):
+            print(f"  {UNITS.get(n, n):24s} = ライフ {float(w[i]) / life5:+.2f} 点")
 
     out.mkdir(parents=True, exist_ok=True)
     (out / "coef.json").write_text(json.dumps({"features": names, "w": w.tolist(), "b": float(b)}, indent=2), encoding="utf-8")

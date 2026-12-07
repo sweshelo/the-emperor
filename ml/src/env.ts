@@ -2,7 +2,7 @@
  * ヘッドレス実行のための実行環境セットアップ。
  *
  * - the-fool の config.ts は `./config.yaml` を cwd 相対で読むため、the-fool に chdir する
- * - 演出用の setTimeout 待ち (2000ms 等) を 0ms にする
+ * - 演出用の setTimeout 待ち (2000ms 等) を待たずに次の周回へ回す（Windows のタイマー精度による遅れも避ける）
  * - エンジンの console 出力を抑制する（stdout はワーカーのプロトコルに使う）
  * - Math.random をシード付き PRNG に差し替える
  *
@@ -28,8 +28,17 @@ const originalSetTimeout = globalThis.setTimeout;
 export const realSetTimeout = originalSetTimeout;
 /** 実時間で待つ */
 export const sleep = (ms: number): Promise<void> => new Promise(resolve => originalSetTimeout(resolve, ms));
-const zeroDelaySetTimeout = (handler: () => void): ReturnType<typeof originalSetTimeout> =>
-  originalSetTimeout(handler, 0);
+// Windows ではタイマーの最小単位が約 15ms のため、0ms のタイマーでも毎回それだけ待たされる。
+// そこで setImmediate で次のイベントループの周回にすぐ回す（エンジンは clearTimeout を使わないので挙動は同じ）。
+// ML_FAST_TIMERS=0 で元の 0ms タイマーに戻す
+const fastTimers = process.env.ML_FAST_TIMERS !== '0';
+const zeroDelaySetTimeout = (handler: () => void): ReturnType<typeof originalSetTimeout> => {
+  if (fastTimers) {
+    setImmediate(handler);
+    return originalSetTimeout(() => {}, 0);
+  }
+  return originalSetTimeout(handler, 0);
+};
 Object.defineProperty(globalThis, 'setTimeout', {
   value: zeroDelaySetTimeout,
   writable: true,

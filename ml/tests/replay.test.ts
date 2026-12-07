@@ -16,40 +16,7 @@ import { runGame } from '../src/game';
 import { HeadlessRoom } from '../src/room';
 import type { Agent } from '../src/agents';
 import { generateDeckPool, loadDeckPool, type DeckList } from '../src/decks';
-import { canonicalState, diffState, replay, restore, snapshot, toAnswer, toWireMessage, type Snapshot } from '../src/sandbox';
-import type { Message } from '@/submodule/suit/types/message/message';
-import type { Choices } from '@/submodule/suit/types/game/system';
-
-/** 選択肢の提示を記録する Room */
-class RecordingRoom extends HeadlessRoom {
-  onChoices: ((promptId: string, choices: Choices) => void) | undefined;
-
-  private record(message: Message): void {
-    const p = message.payload;
-    if (p.type === 'Choices') this.onChoices?.(p.promptId, p.choices);
-  }
-
-  override broadcastToAll(message: Message): void {
-    this.record(message);
-    super.broadcastToAll(message);
-  }
-
-  override broadcastToPlayer(playerId: string, message: Message): void {
-    this.record(message);
-    super.broadcastToPlayer(playerId, message);
-  }
-}
-
-interface Window {
-  snap: Snapshot;
-  seed: number;
-  /** 区間内のメインの操作（候補が 1 つの判断はエージェントを通らないので、複数入ることがある） */
-  messages: Message[];
-  /** 届いた順の選択肢と答え（同じ効果から同じミリ秒に出た選択肢は promptId が重なるので、ID ではなく順番で対応させる） */
-  prompts: { promptId: string; choices: Choices; answer?: string[] }[];
-  turn: number;
-  kind: string;
-}
+import { WindowRecorder, canonicalState, diffState, replay, restore, toAnswer, type ActionWindow } from '../src/sandbox';
 
 async function loadPool(): Promise<DeckList[]> {
   const path = process.env.ML_DECKS;
@@ -71,30 +38,16 @@ describe('snapshot replay', () => {
       const a = pool[(g * 7) % pool.length];
       const b = pool[(g * 7 + 3) % pool.length];
       if (!a || !b) throw new Error('deck pool is empty');
-      const room = new RecordingRoom('replay');
+      const room = new HeadlessRoom('replay');
       const core = room.core;
       const rng = mulberry32(1000 + g);
-      let window: Window | undefined;
+      const recorder = new WindowRecorder(room);
+      const seeds = new Map<ActionWindow, number>();
 
-      // 操作と選択の記録（本物の Core のメソッドを包む）
-      const handleMessage = core.handleMessage.bind(core);
-      core.handleMessage = async (m: Message) => {
-        window?.messages.push(toWireMessage(m));
-        return handleMessage(m);
-      };
-      const handleEffectResponse = core.handleEffectResponse.bind(core);
-      core.handleEffectResponse = (promptId: string, ids: string[]) => {
-        const p = window?.prompts.find(x => x.promptId === promptId && !x.answer);
-        if (p) p.answer = ids;
-        return handleEffectResponse(promptId, ids);
-      };
-      room.onChoices = (promptId, choices) => window?.prompts.push({ promptId, choices });
-
-      const finish = async (w: Window): Promise<void> => {
-        if (!w.messages.length) return;
+      const finish = async (w: ActionWindow): Promise<void> => {
         const expected = canonicalState(core);
         const answers = w.prompts.map(p => toAnswer(p.choices, p.answer ?? []));
-        Math.random = mulberry32(w.seed);
+        Math.random = mulberry32(seeds.get(w) ?? 0);
         const sandbox = restore(w.snap);
         const r = await replay(sandbox, w.messages, answers);
         const actual = canonicalState(sandbox.core);
@@ -102,7 +55,7 @@ describe('snapshot replay', () => {
         if (w.prompts.length) withPrompts++;
         const diff = diffState(expected, actual);
         if (diff || !r.ok || r.extraPrompts > 0) {
-          const where = `game ${g} turn ${w.turn} ${w.kind} ops=${w.messages.length} prompts=${w.prompts.length}`;
+          const where = `game ${g} turn ${w.snap.body.game.turn} ${w.messages[0]?.payload.type ?? '?'} prompts=${w.prompts.length}`;
           const why = diff ?? `${r.error ?? ''} extra=${r.extraPrompts}`;
           const key = why.replace(/\[\d+\]|\.\d+/g, '[i]').slice(0, 80);
           failures.set(key, (failures.get(key) ?? 0) + 1);
@@ -139,29 +92,22 @@ describe('snapshot replay', () => {
         }
       };
 
+      // 操作ごとに区間を区切る。区間の始まりで前の区間を再生して比べ、乱数を既知のシードに揃える
+      recorder.beforeWindow = async prev => {
+        if (prev) await finish(prev);
+      };
+      recorder.onWindow = w => {
+        const seed = Math.floor(rng() * 2 ** 31);
+        seeds.set(w, seed);
+        Math.random = mulberry32(seed);
+      };
       const agent: Agent = {
         name: 'replay-probe',
         record: false,
-        decide: async req => {
-          const index = Math.floor(rng() * req.n);
-          if (req.ctx === 'main') {
-            if (window) await finish(window);
-            const seed = Math.floor(rng() * 2 ** 31);
-            window = {
-              snap: snapshot(req.core),
-              seed,
-              messages: [],
-              prompts: [],
-              turn: req.core.turn,
-              kind: req.kinds[index] ?? '?',
-            };
-            Math.random = mulberry32(seed);
-          }
-          return { index };
-        },
+        decide: async req => ({ index: Math.floor(rng() * req.n) }),
       };
       const rec = await runGame([a, b], [agent, agent], { room, stallTimeoutMs: 60_000 });
-      if (window) await finish(window);
+      if (recorder.current) await finish(recorder.current);
       if (rec.error) throw new Error(`game ${g} failed: ${rec.error}`);
     }
 

@@ -21,6 +21,7 @@ import { activeStacks, installStackTracker } from './stack-tracker';
 import { Knowledge } from './knowledge';
 import { deckProblems, type DeckList } from './decks';
 import { findCard } from './cards';
+import { potentialFeatures } from './potential';
 
 export interface Step {
   obs: Observation;
@@ -56,6 +57,8 @@ export interface GameOptions {
 }
 
 installStackTracker();
+
+const WITH_POTENTIAL_FEATURES = process.env.ML_POTENTIAL_FEATURES === '1';
 
 /**
  * prompt を出した効果の文脈を復元する。
@@ -153,6 +156,7 @@ async function runGameUnsafe(
     knowledge.observePublic(core);
     const builder = new ObservationBuilder(core, player, knowledge);
     const obs = builder.build(ctx, specs, prompt);
+    if (WITH_POTENTIAL_FEATURES) obs.pf = potentialFeatures(core, playerId);
     // 補助課題の正解ラベル（観測とは別に渡す。判断の入力には使わない）
     const aux = agent.wantsAux ? builder.hiddenTargets() : undefined;
     pending++;

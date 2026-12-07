@@ -23,6 +23,7 @@ import { DIMS, VOCAB_IDS, missingFromCatalog, unknownToVocab, type Observation }
 import { runGame } from './game';
 import { GreedyAgent, RandomAgent, type Agent, type DecisionRequest, type DecisionResult } from './agents';
 import { generateDeckPool, loadDeckPool, type DeckList } from './decks';
+import { POTENTIAL_FEATURES } from './potential';
 
 const send = (obj: unknown): void => {
   process.stdout.write(JSON.stringify(obj) + '\n');
@@ -194,7 +195,7 @@ async function* lines(): AsyncGenerator<string> {
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
 
-send({ t: 'hello', dims: DIMS, vocab: VOCAB_IDS, seed: ENV.seed, decks: pool.map(d => d.name) });
+send({ t: 'hello', dims: DIMS, vocab: VOCAB_IDS, seed: ENV.seed, decks: pool.map(d => d.name), pfNames: POTENTIAL_FEATURES });
 
 let current: Promise<void> = Promise.resolve();
 for await (const line of lines()) {

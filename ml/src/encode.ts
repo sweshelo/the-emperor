@@ -149,6 +149,11 @@ export interface Observation {
   cref2: number[];
   /** 選択を求めている効果元カードのエンティティ（-1 はなし） */
   src: number;
+  /**
+   * 有利さの式の材料（potential.ts の POTENTIAL_FEATURES）。モデルの入力には使わない。
+   * 環境変数 ML_POTENTIAL_FEATURES=1 のときだけ付ける（係数の当てはめ用）
+   */
+  pf?: number[];
 }
 
 /** prompt で選択を求めている効果の文脈 */

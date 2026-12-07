@@ -13,6 +13,7 @@ import type { Core } from '@/package/core/index';
 import { Card } from '@/package/core/class/card';
 import { Unit } from '@/package/core/class/card/Unit';
 import { Intercept } from '@/package/core/class/card/Intercept';
+import { Trigger } from '@/package/core/class/card/Trigger';
 import { Stack } from '@/package/core/class/stack';
 import { Delta } from '@/package/core/class/delta';
 import { DummyUnit } from '@/sandbox/DummyCard';
@@ -95,6 +96,7 @@ export function restore(snap: Snapshot): HeadlessRoom {
     if (card) core.histories.push({ card, generation: h.generation, action: h.action });
   }
   restoreNonStandardUnits(core, snap.body);
+  restoreCalled(core, snap.body);
   restoreExtraCardState(core, snap.body);
   remountPermanentEffects(core);
   return room;
@@ -177,6 +179,26 @@ function restoreNonStandardUnits(core: Core, body: SyncBody): void {
   }
 }
 
+/** 呼び出し中のトリガー・インターセプト（called）を戻す。StateLoader は戻さない */
+function restoreCalled(core: Core, body: SyncBody): void {
+  for (const p of core.players) {
+    const data: unknown = body.players[p.id];
+    const called: unknown = typeof data === 'object' && data !== null && 'called' in data ? data.called : undefined;
+    if (!Array.isArray(called)) continue;
+    p.called = called.flatMap((d: unknown) => {
+      if (typeof d !== 'object' || d === null || !('id' in d) || typeof d.id !== 'string') return [];
+      if (!('catalogId' in d) || typeof d.catalogId !== 'string') return [];
+      const master = catalog.get(d.catalogId);
+      if (!master) return [];
+      const card = master.type === 'intercept' ? new Intercept(p, d.catalogId) : new Trigger(p, d.catalogId);
+      card.id = d.id;
+      if ('lv' in d && typeof d.lv === 'number') card.lv = d.lv;
+      if ('generation' in d && typeof d.generation === 'number') card.generation = d.generation;
+      return [card];
+    });
+  }
+}
+
 /** StateLoader が戻さないカードの状態（オーバークロック済み・インターセプトの残り回数）を補う */
 function restoreExtraCardState(core: Core, body: SyncBody): void {
   for (const data of Object.values(body.players)) {
@@ -200,18 +222,29 @@ export function toWireMessage(message: Message): Message {
   return wire;
 }
 
-/** 選択肢への答え（提示された items の何番目を選んだか。空ならパス） */
-export type Answer = number[];
+/**
+ * 選択肢への答え。両方空ならパス。
+ * 再生先で同じカード ID が提示されていれば ID で、なければ提示順の番号で答える
+ * （効果で生成されたカードは再生のたびに ID が変わり、伏せ札を埋め直すと提示順が変わるため）
+ */
+export interface Answer {
+  ids: string[];
+  index: number[];
+}
 
-/** 選んだカード ID を、提示された選択肢の番号に直す（再生先ではカード ID が変わることがあるため） */
+/** 選んだカード ID から答えを作る */
 export function toAnswer(choices: Choices, ids: readonly string[]): Answer {
   const items: { id: string }[] = choices.items;
-  return ids.map(id => items.findIndex(it => it.id === id)).filter(i => i >= 0);
+  return { ids: [...ids], index: ids.map(id => items.findIndex(it => it.id === id)).filter(i => i >= 0) };
 }
+
+/** 提示順の番号だけの答え */
+export const indexAnswer = (...index: number[]): Answer => ({ ids: [], index });
 
 const fromAnswer = (choices: Choices, answer: Answer): string[] => {
   const items: { id: string }[] = choices.items;
-  return answer.flatMap(i => {
+  if (answer.ids.length && answer.ids.every(id => items.some(it => it.id === id))) return [...answer.ids];
+  return answer.index.flatMap(i => {
     const it = items[i];
     return it ? [it.id] : [];
   });
@@ -259,7 +292,7 @@ export async function replay(
       if (answer) next++;
       else {
         extraPrompts++;
-        answer = opts.onExtraPrompt?.(req, room) ?? (req.choices.type === 'intercept' ? [] : [0]);
+        answer = opts.onExtraPrompt?.(req, room) ?? (req.choices.type === 'intercept' ? indexAnswer() : indexAnswer(0));
       }
       const ids = fromAnswer(req.choices, answer);
       queueMicrotask(() => core.handleEffectResponse(req.promptId, ids));
@@ -298,6 +331,12 @@ export async function replay(
   }
 }
 
+/** 効果の識別コードに埋め込まれたカード ID も、カードの種類で表す */
+function canonicalCode(core: Core, code: unknown): unknown {
+  if (typeof code !== 'string') return code;
+  return code.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, id => findCard(core, id)?.catalogId ?? 'gone');
+}
+
 function canonicalDelta(core: Core, d: unknown): unknown {
   if (typeof d !== 'object' || d === null) return d;
   const source: unknown = Reflect.get(d, 'source');
@@ -308,7 +347,7 @@ function canonicalDelta(core: Core, d: unknown): unknown {
     id: undefined,
     source:
       typeof source === 'object' && source !== null
-        ? { unit: sourceCard?.catalogId ?? 'gone', effectCode: Reflect.get(source, 'effectCode') }
+        ? { unit: sourceCard?.catalogId ?? 'gone', effectCode: canonicalCode(core, Reflect.get(source, 'effectCode')) }
         : source,
   };
 }
@@ -369,3 +408,75 @@ export function diffState(a: unknown, b: unknown, path = ''): string | undefined
   return undefined;
 }
 
+
+/** 区間内に届いた選択肢と、それへの答え */
+export interface RecordedPrompt {
+  promptId: string;
+  playerId: string;
+  choices: Choices;
+  /** 答えたカード ID（未回答なら undefined） */
+  answer?: string[];
+}
+
+/** メインの操作 1 つぶんの区間：操作の直前の盤面・操作・その処理中に届いた選択肢 */
+export interface ActionWindow {
+  snap: Snapshot;
+  messages: Message[];
+  /** 届いた順（同じ効果から同じミリ秒に出た選択肢は promptId が重なるので、ID ではなく順番で対応させる） */
+  prompts: RecordedPrompt[];
+}
+
+/**
+ * 試合の Room に取り付けて、メインの操作ごとに区間を記録する。
+ * 操作の直前（効果の処理がすべて終わっている時点）に盤面を保存するので、
+ * その操作の処理中に出た選択肢は「保存した盤面 → 操作 → それまでの答え」で再現できる。
+ */
+export class WindowRecorder {
+  current: ActionWindow | undefined;
+  /** 新しい区間を始める直前に呼ぶ（前の区間を渡す。盤面は前の区間の処理がすべて終わった状態） */
+  beforeWindow?: (prev: ActionWindow | undefined) => Promise<void> | void;
+  /** 新しい区間の盤面を保存した直後に呼ぶ */
+  onWindow?: (w: ActionWindow) => void;
+
+  constructor(room: HeadlessRoom) {
+    const core = room.core;
+    const handleMessage = core.handleMessage.bind(core);
+    core.handleMessage = async (m: Message) => {
+      await this.beforeWindow?.(this.current);
+      const w: ActionWindow = { snap: snapshot(core), messages: [toWireMessage(m)], prompts: [] };
+      this.current = w;
+      this.onWindow?.(w);
+      return handleMessage(m);
+    };
+    const handleEffectResponse = core.handleEffectResponse.bind(core);
+    core.handleEffectResponse = (promptId: string, ids: string[]) => {
+      const p = this.current?.prompts.find(x => x.promptId === promptId && !x.answer);
+      if (p) p.answer = [...ids];
+      return handleEffectResponse(promptId, ids);
+    };
+    const record = (message: Message): void => {
+      const p = message.payload;
+      if (p.type === 'Choices') this.current?.prompts.push({ promptId: p.promptId, playerId: p.player, choices: p.choices });
+    };
+    const toAll = room.broadcastToAll.bind(room);
+    room.broadcastToAll = (message: Message): void => {
+      record(message);
+      toAll(message);
+    };
+    const toPlayer = room.broadcastToPlayer.bind(room);
+    room.broadcastToPlayer = (playerId: string, message: Message): void => {
+      record(message);
+      toPlayer(playerId, message);
+    };
+  }
+
+  /** playerId に出ていて、まだ答えていない最新の選択肢（区間内での番号つき） */
+  pendingPrompt(playerId: string): { index: number; prompt: RecordedPrompt } | undefined {
+    const prompts = this.current?.prompts ?? [];
+    for (let i = prompts.length - 1; i >= 0; i--) {
+      const p = prompts[i];
+      if (p && p.playerId === playerId && !p.answer) return { index: i, prompt: p };
+    }
+    return undefined;
+  }
+}
