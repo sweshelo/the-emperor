@@ -3,7 +3,8 @@
  * stdin/stdout で JSON Lines をやり取りする。
  *
  * Python → Worker
- *   {"cmd":"play","games":N,"concurrency":C,"opponent":"self"|"random"|"greedy","greedy":false}
+ *   {"cmd":"play","games":N,"concurrency":C,"opponent":"self"|"random"|"greedy"|"routine"|"routine-strict","greedy":false}
+ *   routine は規定の赤単を規定のルーチンで回す相手（試合ごとに性格を抽選）。routine-strict は性格を固定（評価用）
  *   {"t":"act","res":[{"a":0}, ...]}       … 直前の infer に対する応答（送信順）
  *   {"cmd":"quit"}
  *
@@ -23,6 +24,7 @@ import { DIMS, VOCAB_IDS, missingFromCatalog, unknownToVocab, type Observation }
 import { runGame } from './game';
 import { GreedyAgent, RandomAgent, type Agent, type DecisionRequest, type DecisionResult } from './agents';
 import { generateDeckPool, loadDeckPool, type DeckList } from './decks';
+import { RED_MONO_DECK, RoutineAgent, STRICT_PERSONALITY, samplePersonality } from './routine';
 import { POTENTIAL_FEATURES } from './potential';
 
 const send = (obj: unknown): void => {
@@ -108,12 +110,32 @@ class ModelAgent implements Agent {
 interface PlayCommand {
   games: number;
   concurrency: number;
-  opponent: 'self' | 'random' | 'greedy';
+  opponent: Opponent;
   greedy: boolean;
 }
 
+const OPPONENTS = ['self', 'random', 'greedy', 'routine', 'routine-strict'] as const;
+type Opponent = (typeof OPPONENTS)[number];
+const isOpponent = (v: unknown): v is Opponent => OPPONENTS.some(o => o === v);
+
+/** ベースラインの相手と、その相手が使うデッキ（undefined ならプールから） */
+function makeBaseline(opponent: Opponent): { agent: Agent; deck?: DeckList } | undefined {
+  switch (opponent) {
+    case 'random':
+      return { agent: new RandomAgent() };
+    case 'greedy':
+      return { agent: new GreedyAgent() };
+    case 'routine':
+      return { agent: new RoutineAgent(samplePersonality()), deck: RED_MONO_DECK };
+    case 'routine-strict':
+      return { agent: new RoutineAgent(STRICT_PERSONALITY), deck: RED_MONO_DECK };
+    case 'self':
+      return undefined;
+  }
+}
+
 function parsePlay(v: Record<string, unknown>): PlayCommand {
-  const opponent = v.opponent === 'random' || v.opponent === 'greedy' ? v.opponent : 'self';
+  const opponent: Opponent = isOpponent(v.opponent) ? v.opponent : 'self';
   return {
     games: typeof v.games === 'number' ? v.games : 16,
     concurrency: typeof v.concurrency === 'number' ? v.concurrency : 16,
@@ -150,14 +172,15 @@ async function play(cmd: PlayCommand): Promise<void> {
       const gid = `${ENV.seed}-${gameCounter++}`;
       // 対ベースライン時はモデルの席を交互にする
       const modelSeat = started % 2;
-      const baseline: Agent | undefined =
-        cmd.opponent === 'random' ? new RandomAgent() : cmd.opponent === 'greedy' ? new GreedyAgent() : undefined;
+      const baseline = makeBaseline(cmd.opponent);
       const seatAgent = (seat: number): Agent =>
-        baseline && seat !== modelSeat ? baseline : new ModelAgent(bridge, seat, cmd.greedy);
+        baseline && seat !== modelSeat ? baseline.agent : new ModelAgent(bridge, seat, cmd.greedy);
+      const seatDeck = (seat: number): DeckList =>
+        baseline?.deck && seat !== modelSeat ? baseline.deck : pickDeck();
       const modelSeats = baseline ? [modelSeat] : [0, 1];
       running++;
       bridge.waitingCapacity = Math.max(1, cmd.opponent === 'self' ? running : Math.ceil(running / 2));
-      const rec = await runGame([pickDeck(), pickDeck()], [seatAgent(0), seatAgent(1)], { gameId: gid });
+      const rec = await runGame([seatDeck(0), seatDeck(1)], [seatAgent(0), seatAgent(1)], { gameId: gid });
       running--;
       bridge.waitingCapacity = Math.max(1, running);
       send({

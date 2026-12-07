@@ -50,7 +50,22 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=2, help="0 で CPU コア数-1")
     ap.add_argument("--games", type=int, default=32, help="1イテレーション・1ワーカーあたりの試合数")
     ap.add_argument("--concurrency", type=int, default=16, help="1ワーカー内の同時試合数")
-    ap.add_argument("--opponent", default="self", choices=["self", "random", "greedy", "mix"])
+    ap.add_argument(
+        "--opponent",
+        default="self",
+        choices=["self", "random", "greedy", "routine", "mix"],
+        help="routine は規定の赤単を規定のルーチンで回す相手（試合ごとに性格を抽選）。mix は --mix の順に回す",
+    )
+    ap.add_argument(
+        "--mix",
+        default="self,self,greedy,random",
+        help="--opponent mix で、イテレーションごとに順に使う相手（カンマ区切り。例: self,self,greedy,routine）",
+    )
+    ap.add_argument(
+        "--eval-opponents",
+        default="random,greedy,routine",
+        help="定期評価の相手（カンマ区切り）。routine の評価は性格を固定する",
+    )
     ap.add_argument("--eval-every", type=int, default=5)
     ap.add_argument("--eval-games", type=int, default=50, help="評価時の1ワーカーあたり試合数")
     ap.add_argument("--out", default="runs/default")
@@ -93,6 +108,16 @@ def main() -> None:
         help="β をこのイテレーション数かけて 0 まで直線的に下げる（0 は一定）。開始点はチェックポイントに保存し、再開しても引き継ぐ",
     )
     args = ap.parse_args()
+    opponent_names = {"self", "random", "greedy", "routine"}
+    mix = [o.strip() for o in args.mix.split(",") if o.strip()]
+    eval_opponents = [o.strip() for o in args.eval_opponents.split(",") if o.strip()]
+    for name in mix + eval_opponents:
+        if name not in opponent_names:
+            raise SystemExit(f"--mix / --eval-opponents に使えない相手: {name}（{', '.join(sorted(opponent_names))}）")
+    if not mix:
+        raise SystemExit("--mix が空です")
+    if "self" in eval_opponents:
+        raise SystemExit("--eval-opponents に self は使えません")
 
     torch.manual_seed(args.seed)
     train_threads = torch.get_num_threads()
@@ -199,15 +224,20 @@ def main() -> None:
     def evaluate(it: int) -> dict:
         torch.set_num_threads(play_threads)
         res = {}
-        for opp in ("random", "greedy"):
-            _, results = play(workers, infer, args.eval_games, opponent=opp, greedy=True, concurrency=args.concurrency)
+        for opp in eval_opponents:
+            # routine の評価は性格を固定して、回ごとの比較をしやすくする
+            worker_opp = "routine-strict" if opp == "routine" else opp
+            _, results = play(workers, infer, args.eval_games, opponent=worker_opp, greedy=True, concurrency=args.concurrency)
             res[opp] = summarize(results)
         return res
+
+    def eval_line(ev: dict) -> str:
+        return "  ".join(f"vs {opp} {ev[opp]['win_rate']:.3f}" for opp in eval_opponents)
 
     try:
         if start == 0 and args.eval_games > 0:
             ev = evaluate(-1)
-            print(f"[eval  init] vs random {ev['random']['win_rate']:.3f}  vs greedy {ev['greedy']['win_rate']:.3f}", flush=True)
+            print(f"[eval  init] {eval_line(ev)}", flush=True)
             metrics.write(json.dumps({"iter": -1, "eval": ev}) + "\n")
             metrics.flush()
 
@@ -218,7 +248,7 @@ def main() -> None:
             t0 = time.time()
             opponent = args.opponent
             if opponent == "mix":
-                opponent = ["self", "self", "greedy", "random"][it % 4]
+                opponent = mix[it % len(mix)]
             torch.set_num_threads(play_threads)
             episodes, results = play(workers, infer, args.games, opponent=opponent, concurrency=args.concurrency)
             t_play = time.time() - t0
@@ -239,7 +269,7 @@ def main() -> None:
                 "total_games": total_games,
             }
             line = (
-                f"[iter {it:4d}] {opponent:6s} games={len(results)} total={total_games} "
+                f"[iter {it:4d}] {opponent:7s} games={len(results)} total={total_games} "
                 f"({rec['games_per_sec']}/s) samples={stats.get('samples', 0)} "
                 f"vloss={stats.get('value_loss', 0):.3f} ent={stats.get('entropy', 0):.3f} "
                 f"aux_r10={stats.get('aux_recall10', 0):.3f} "
@@ -249,7 +279,7 @@ def main() -> None:
             if (it + 1) % args.eval_every == 0 and args.eval_games > 0:
                 ev = evaluate(it)
                 rec["eval"] = ev
-                line += f" | eval vs random {ev['random']['win_rate']:.3f} vs greedy {ev['greedy']['win_rate']:.3f}"
+                line += f" | eval {eval_line(ev)}"
             print(line, flush=True)
             metrics.write(json.dumps(rec, ensure_ascii=False) + "\n")
             metrics.flush()

@@ -50,7 +50,7 @@ def main() -> None:
     ap.add_argument("--workers", default="4,8,12", help="試すワーカー数（カンマ区切り）")
     ap.add_argument("--games", type=int, default=16, help="1ワーカーあたりの試合数")
     ap.add_argument("--concurrency", type=int, default=16)
-    ap.add_argument("--opponent", default="self", choices=["self", "random", "greedy"])
+    ap.add_argument("--opponent", default="self", choices=["self", "random", "greedy", "routine"])
     ap.add_argument("--infer-device", default="cpu,cuda")
     ap.add_argument("--train-device", default="cpu,cuda")
     ap.add_argument("--torch-threads", default="0", help="試す PyTorch の CPU スレッド数。0 は既定のまま")

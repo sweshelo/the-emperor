@@ -46,6 +46,10 @@ bun run ml:bench 200 16 greedy random      # [試合数] [同時試合数] [A] [
 # 学習（ワーカー数 ≒ CPU コア数）
 python3 ml/python/train.py --iters 100 --workers 4 --games 32 --opponent mix --out ml/runs/exp1
 
+# ルーチン（規定の赤単を規定の回し方で使う、greedy より強い相手）を混ぜる
+python3 ml/python/train.py --opponent mix --mix self,self,greedy,routine --out ml/runs/exp2
+# 定期評価の相手は --eval-opponents（既定 random,greedy,routine。routine の評価は性格を固定）
+
 # ワーカー数・推論デバイス・PyTorch スレッド数の比較（学習を止めて CPU が空いている状態で）
 python3 ml/python/bench.py --workers 4,8,12 --infer-device cpu,cuda --torch-threads 0,2,4 --ckpt ml/runs/exp1/latest.pt
 
@@ -190,6 +194,19 @@ PowerShell では `$env:ML_DECKS="ml/data/pool.json"` を先に実行してく�
 
 選んだ手・評価値（V(s)、-1〜+1 の勝率見込み）・上位候補の確率がターミナルに表示されます。
 モデルを使わずに接続だけ試すときは `bun run ml/src/live/main.ts --room <ID> --policy greedy` です。
+
+### ルーチン（赤単ラー）と対戦する
+
+`--policy routine` で、規定の赤単を規定のルーチン（[docs/red-mono-routine.md](docs/red-mono-routine.md)）で回す相手が参加します。
+`--deck` を省略すると規定の赤単を使います（`ML_DECKS` が設定されていると、そちらのデッキになるので注意）。
+`--policy routine-noise` は、試合ごとに性格（調整値）を抽選します。
+
+```sh
+bun run ml/src/live/main.ts --policy routine --name ルーチン --room <ルームID>
+```
+
+`--room` を省略すると、ルームを作って ID を表示し、参加を待ちます。
+サーバ（the-fool）を手元で動かす場合は、`PORT=5000 bun run src/index.ts` のようにポートを指定してください（指定しないと Bun の既定の 3000 番で起動します）。
 
 対戦時の観測は学習時と同じものを目指していますが、サーバから届く情報の都合で次の点だけ異なります。
 
