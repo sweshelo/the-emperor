@@ -93,6 +93,7 @@ class Worker:
         if hello.get("t") != "hello":
             raise RuntimeError(f"unexpected hello: {hello}")
         self.dims: dict[str, Any] = hello["dims"]
+        self.vocab: list[str] = hello.get("vocab", [])
         self.decks: list[str] = hello.get("decks", [])
 
     def _read_loop(self) -> None:

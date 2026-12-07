@@ -20,6 +20,7 @@ import type { Agent } from './agents';
 import { activeStacks, installStackTracker } from './stack-tracker';
 import { Knowledge } from './knowledge';
 import { deckProblems, type DeckList } from './decks';
+import { findCard } from './cards';
 
 export interface Step {
   obs: Observation;
@@ -50,17 +51,8 @@ export interface GameOptions {
   maxMulligans?: number;
   /** 進行が無い状態がこの時間続いたら打ち切る（ミリ秒、実時間） */
   stallTimeoutMs?: number;
-}
-
-function findCard(core: Core, id: string): Card | undefined {
-  for (const p of core.players) {
-    const zones: Card[][] = [p.hand, p.field, p.trigger, p.deck, p.trash, p.delete, p.called, p.joker.card];
-    for (const z of zones) {
-      const hit = z.find(c => c.id === id);
-      if (hit) return hit;
-    }
-  }
-  return undefined;
+  /** 試合に使う Room（テストで Sync を捕捉する場合など）。未指定なら新しい HeadlessRoom */
+  room?: HeadlessRoom;
 }
 
 installStackTracker();
@@ -119,7 +111,7 @@ async function runGameUnsafe(
   const stallTimeoutMs = opts.stallTimeoutMs ?? 20000;
   const gameId = opts.gameId ?? crypto.randomUUID();
 
-  const room = new HeadlessRoom('ml');
+  const room = opts.room ?? new HeadlessRoom('ml');
   const core = room.core;
   const players = [
     new Player({ id: 'p0', name: decks[0].name, deck: { cards: decks[0].cards, jokers: decks[0].jokers } }, core),
@@ -165,7 +157,19 @@ async function runGameUnsafe(
     const aux = agent.wantsAux ? builder.hiddenTargets() : undefined;
     pending++;
     try {
-      const res = await agent.decide({ gameId, playerId, ctx, obs, aux, n: specs.length, kinds: specs.map(s => s.kind) });
+      const res = await agent.decide({
+        gameId,
+        playerId,
+        ctx,
+        obs,
+        aux,
+        n: specs.length,
+        kinds: specs.map(s => s.kind),
+        specs,
+        core,
+        prompt,
+        knowledge,
+      });
       decisions++;
       const index = Math.min(Math.max(res.index, 0), specs.length - 1);
       if (agent.record) steps[seat].push({ obs, a: index, logp: res.logp ?? 0, v: res.value ?? 0 });

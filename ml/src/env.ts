@@ -24,6 +24,10 @@ export function resolveFromCwd(p: string): string {
 }
 
 const originalSetTimeout = globalThis.setTimeout;
+/** 0ms にする前の setTimeout（対戦クライアントなど、実時間で待ちたい処理に使う） */
+export const realSetTimeout = originalSetTimeout;
+/** 実時間で待つ */
+export const sleep = (ms: number): Promise<void> => new Promise(resolve => originalSetTimeout(resolve, ms));
 const zeroDelaySetTimeout = (handler: () => void): ReturnType<typeof originalSetTimeout> =>
   originalSetTimeout(handler, 0);
 Object.defineProperty(globalThis, 'setTimeout', {

@@ -3,7 +3,8 @@
   python ml/python/train.py --iters 50 --workers 4 --games 32 --out ml/runs/exp1
 
 出力（--out 以下）:
-  config.json        学習設定と次元情報
+  config.json        学習設定と次元情報・語彙
+  vocab.json         語彙（カードIDの並び。埋め込みの行と対応）
   metrics.jsonl      イテレーションごとの損失・自己対戦統計・ベースライン評価
   ckpt_XXXX.pt       チェックポイント（モデル重み＋オプティマイザ）
   latest.pt          最新チェックポイント
@@ -23,6 +24,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from coj_ml import checkpoint  # noqa: E402
 from coj_ml.cards import DEFAULT_CARDS, DEFAULT_EMB, load_card_tables  # noqa: E402
 from coj_ml.model import Dims, PolicyValueNet, act  # noqa: E402
 from coj_ml.ppo import PPOConfig, update  # noqa: E402
@@ -99,7 +101,21 @@ def main() -> None:
 
     # 再開時に同じ乱数列にならないよう、開始時刻をシードに混ぜる
     run_salt = int(time.time()) % 100000
-    workers = [Worker(seed=args.seed * 1000 + run_salt * 100 + i + 1) for i in range(args.workers)]
+    # 再開時はチェックポイントの語彙でワーカーを起動する（カタログ更新で埋め込みがずれないように）
+    ck = checkpoint.load(args.resume) if args.resume else None
+    env = checkpoint.vocab_env(ck, out)
+    # 特徴表の書き出し（export-cards.ts）も同じ語彙で行うよう、子プロセス全体に渡す
+    os.environ.update(env)
+    workers = [Worker(seed=args.seed * 1000 + run_salt * 100 + i + 1, env=env) for i in range(args.workers)]
+    if ck and ck.get("dims") != workers[0].dims:
+        for w in workers:
+            w.close()
+        raise SystemExit(
+            f"チェックポイントの入力次元が現在の観測と一致しません（{ck.get('dims')} != {workers[0].dims}）。"
+            " 観測フォーマットが変わっているため、別の --out で学習し直してください。"
+        )
+    vocab = workers[0].vocab
+    (out / "vocab.json").write_text(json.dumps(vocab, ensure_ascii=False), encoding="utf-8")
     dims = Dims.from_json(workers[0].dims)
     struct, text, card_meta = load_card_tables(
         workers[0].dims, Path(args.cards), None if args.no_text else Path(args.card_emb)
@@ -115,13 +131,7 @@ def main() -> None:
     opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
     start = 0
     total_games = 0
-    if args.resume:
-        ck = torch.load(args.resume, weights_only=False, map_location="cpu")
-        if ck.get("dims") != workers[0].dims:
-            raise SystemExit(
-                f"チェックポイントの入力次元が現在の観測と一致しません（{ck.get('dims')} != {workers[0].dims}）。"
-                " 観測フォーマットが変わっているため、別の --out で学習し直してください。"
-            )
+    if ck:
         if ck.get("text_dim", 0) != text_dim:
             raise SystemExit(f"チェックポイントのテキスト埋め込み次元 {ck.get('text_dim', 0)} != 現在 {text_dim}。")
         model.load_state_dict(ck["model"])
@@ -132,7 +142,11 @@ def main() -> None:
         total_games = ck.get("total_games", 0)
 
     (out / "config.json").write_text(
-        json.dumps({"args": vars(args), "dims": workers[0].dims, "cards": card_meta, "decks": workers[0].decks, "ppo": cfg.__dict__}, ensure_ascii=False, indent=2),
+        json.dumps(
+            {"args": vars(args), "dims": workers[0].dims, "vocab": vocab, "cards": card_meta, "decks": workers[0].decks, "ppo": cfg.__dict__},
+            ensure_ascii=False,
+            indent=2,
+        ),
         encoding="utf-8",
     )
     metrics = (out / "metrics.jsonl").open("a", encoding="utf-8")
@@ -201,7 +215,7 @@ def main() -> None:
             print(line, flush=True)
             metrics.write(json.dumps(rec, ensure_ascii=False) + "\n")
             metrics.flush()
-            ck = {"model": model.state_dict(), "opt": opt.state_dict(), "iter": it, "total_games": total_games, "dims": workers[0].dims, "text_dim": text_dim, "cards": card_meta, "args": vars(args)}
+            ck = {"model": model.state_dict(), "opt": opt.state_dict(), "iter": it, "total_games": total_games, "dims": workers[0].dims, "vocab": vocab, "text_dim": text_dim, "cards": card_meta, "args": vars(args)}
             torch.save(ck, out / "latest.pt")
             if (it + 1) % args.eval_every == 0:
                 torch.save(ck, out / f"ckpt_{it:04d}.pt")

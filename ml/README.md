@@ -19,8 +19,8 @@ LLM で手を決める従来の the-emperor とは別に、**the-fool のエン�
 ```sh
 git submodule update --init --recursive
 bun install
-bun run ml:setup          # the-fool の依存と PyTorch を入れる
-bun run ml:test           # ヘッドレス試合が最後まで進むか確認
+bun run ml:setup          # the-fool の依存と、仮想環境 ml/.venv に CPU 版 PyTorch を入れる
+bun run ml:test           # ヘッドレス試合と、影 Core の一致テストが通るか確認
 ```
 
 GPU は必須ではありませんが、あれば PPO 更新が大幅に速くなります（RTX 3060 で 1.2 万サンプルの更新が CPU 約 70 秒 → 約 5 秒）。
@@ -33,6 +33,9 @@ ml/.venv-cuda/Scripts/python -m pip install numpy torch --index-url https://down
 
 `train.py` は `--device auto`（既定）で CUDA があれば学習に使います。自己対戦中の推論は 1 回あたりの局面数が少ないため
 `--infer-device cpu`（既定）にしています。GPU で保存したチェックポイントも CPU 版の torch で読めます。
+
+`bun run ml:setup` は仮想環境 `ml/.venv` に CPU 版 PyTorch を入れます（Ubuntu 23.04 以降はシステムの pip に直接入れられないため）。
+以下の `python3` は `ml/.venv/bin/python`（Windows は `ml/.venv-cuda/Scripts/python` など）に読み替えてください。
 
 ## 使い方
 
@@ -74,6 +77,11 @@ python3 ml/python/analyze.py --ckpt ml/runs/exp1/latest.pt --games 4 --opponent 
 | `python/coj_ml/ppo.py` | GAE による信用割当と PPO 更新 |
 | `python/train.py` | 学習ループ・定期評価・チェックポイント保存 |
 | `python/analyze.py` | V(s) の推移から悪手候補を抽出 |
+| `python/coj_ml/checkpoint.py` | チェックポイントの読み込みと語彙の固定 |
+| `src/live/shadow.ts` | 対戦サーバの Sync から Core を復元する影 Core（対戦用。学習と同じ観測・合法手を使う） |
+| `src/live/tracker.ts` | Sync をまたいで判明情報・履歴を積み上げる記録係（対戦用） |
+| `src/live/player.ts` / `main.ts` | 対戦サーバに 1 プレイヤーとして接続し、メッセージに応じて判断・行動を送る |
+| `python/play_live.py` | チェックポイントを読み込み、`main.ts` を起動して推論を返す（対戦の入口） |
 
 ## 何が出力（学習）されるか
 
@@ -86,7 +94,8 @@ python3 ml/python/analyze.py --ckpt ml/runs/exp1/latest.pt --games 4 --opponent 
 | └ 価値 V(s) | 手番側から見たその局面の勝率（-1〜+1）。悪手検出や勝率推移グラフに使える |
 | └ カード埋め込み | `card_emb`。学習が進むと、似た役割のカードが近いベクトルになる |
 | `metrics.jsonl` | イテレーションごとの損失・エントロピー・自己対戦統計と、ランダム/グリーディ相手の勝率 |
-| `config.json` | 学習設定・入力次元・使用デッキ |
+| `config.json` | 学習設定・入力次元・語彙・使用デッキ |
+| `vocab.json` | 語彙（カードIDの並び。`card_emb` の行と対応）。チェックポイントにも同じものが入る |
 
 ## 実デッキからのデッキプール作成
 
@@ -121,6 +130,75 @@ ML_DECKS=ml/data/pool.json python3 ml/python/train.py ...
 
 解決中のスタックは `the-fool` の `resolveStack` が pop してから解決するため `core.stack` に残りません。
 エンジンを改変せずに文脈を取るため、`src/stack-tracker.ts` で `Stack.prototype.resolve` を包んで追跡しています。
+
+## 語彙（カードID ↔ 埋め込み）の固定
+
+`card_emb` の行はカードIDの並び（語彙）と対応します。語彙はカタログから作るため、
+カタログにカードが追加・削除されると並びが変わり、学習済みモデルが別のカードを見てしまいます。
+そのため語彙をチェックポイントに保存し、学習の再開・解析・対戦では保存した語彙を使います
+（ワーカーには環境変数 `ML_VOCAB` で渡します）。語彙にない新しいカードは「不明なカード」として扱われます
+（コスト・BP・色などの特徴量は使われます）。語彙が保存されていない古いチェックポイントでは、現在のカタログから作った語彙を使い、
+入力次元が合わない場合は起動を止めます（次元情報に語彙の指紋 `vocabHash` が入っているため、カードが増減していれば検出できます）。
+
+## 対戦サーバで学習済みモデルと対戦する
+
+学習途中のチェックポイントでも、the-fool のサーバ上で人と対戦させられます（学習を止める必要はありません）。
+
+1. ブラウザ（the-magician）でルームを作り、ルーム ID を控える
+2. モデルをそのルームに参加させる
+
+```sh
+ML_DECKS=ml/data/pool.json ml/.venv-cuda/Scripts/python ml/python/play_live.py   --ckpt ml/runs/real-decks/latest.pt --room <ルームID>
+```
+
+PowerShell では `$env:ML_DECKS="ml/data/pool.json"` を先に実行してください。
+
+| 引数 | 内容 |
+| --- | --- |
+| `--server` | 接続先（既定 `ws://localhost:5000`。環境変数 `GAME_SERVER_URL` でも可） |
+| `--room` | 参加するルーム ID。省略すると既定のルールでルームを作り、ID を表示して相手を待つ |
+| `--deck` / `--deck-name` | デッキ一覧（既定は `ML_DECKS`、なければ自動生成の単色デッキ）と、その中から使うデッキ名（省略時はランダム） |
+| `--think-ms` | 行動を送る前に待つ時間（既定 800ms。人が盤面を追えるように） |
+| `--sample` | 最善手ではなく方策の確率に従って選ぶ |
+
+選んだ手・評価値（V(s)、-1〜+1 の勝率見込み）・上位候補の確率がターミナルに表示されます。
+モデルを使わずに接続だけ試すときは `bun run ml/src/live/main.ts --room <ID> --policy greedy` です。
+
+対戦時の観測は学習時と同じものを目指していますが、サーバから届く情報の都合で次の点だけ異なります。
+
+- 効果の選択を求められたとき、効果元カードは効果表示（DisplayEffect）の `unitId` から復元します。
+  効果の起点イベント（召喚時・攻撃時など）の種類はサーバから届かないため、観測では空になります
+- 効果元が盤面のどこにもないカード（解決中のトリガーなど）の場合、効果元なしとして扱います
+
+## 影 Core（対戦サーバとの接続用）
+
+対戦サーバから届く Sync（盤面の JSON）を、the-fool の `StateLoader` で Core に復元し、
+学習と同じ `ObservationBuilder` / `enumerateMainActions` で観測と合法手を作ります（`src/live/shadow.ts`）。
+JSON 専用のエンコーダを別に書かないことで、学習時と対戦時の観測のずれを防ぎます。
+
+- `tests/shadow.test.ts` が、学習用の試合の各意思決定点で「エンジンの Core から作った観測」と
+  「サーバと同じ形式の Sync だけを受け取る記録係（`src/live/tracker.ts`）が復元した Core で作った観測・合法手」が
+  一致することを確かめます（`PARITY_GAMES=40 bun test ml/tests/shadow.test.ts` で試合数を増やせます）
+- デバッグ用の公開設定（`rule.debug.reveal`）で相手の手札などが見えていても、学習時と同じく伏せます
+- 相手の判明済みカード（公開ゾーンに出た・選択肢で提示された）は、記録係が覚えた正体で復元します
+- 自分のデッキは Sync では ID しか届かないため、デッキリストから他のゾーンに見えているカードを除いて中身を復元します
+  （観測はデッキを種類ごとの枚数で使うので順番は不要）。効果で生成されたカードは差し引きません
+- Sync に含まれない履歴（このターンに起動・ジョーカーを使ったか）は、自分の行動とフィールドへの登場から記録し、
+  エンジンと同じくターンが変わったら消します
+
+### フィールド外のカードの特徴量
+
+ルール上、BP の増減・行動権・キーワードが意味を持つのはフィールドのユニットだけです。
+エンジンの内部では、フィールドを離れたユニットの BP が 0 になっていたり（`Unit.reset()`）、
+トラッシュに送られたカードに Delta が残っていたりするため、観測ではフィールド外のカードにカタログの値だけを使います
+（コストは手札でのみ増減を反映します）。
+
+次のエンティティも、インスタンスの状態（Lv・BP の増減・行動権など）を使わずカタログの値（Lv1）で表します。
+
+- 種類ごとに集約したエンティティ（デッキ残り・捨札・相手が見せたカード）: 代表に選ばれたインスタンスの状態が混ざっていたため
+- 相手の手札・伏せトリガーで正体だけが判明しているカード: 手札でのオーバーライドによる Lv 上昇など、相手から見えない情報が漏れていたため
+
+入力次元は変わらないので、この変更より前のチェックポイントからもそのまま再開・対戦できます（特徴量が少し変わるため、数イテレーションで馴染みます）。
 
 ## 意思決定点の扱い
 

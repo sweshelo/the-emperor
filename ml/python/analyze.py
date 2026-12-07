@@ -13,10 +13,10 @@ import json
 import sys
 from pathlib import Path
 
-import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from coj_ml import checkpoint  # noqa: E402
 from coj_ml.model import Dims, PolicyValueNet, act  # noqa: E402
 from coj_ml.selfplay import Worker, play  # noqa: E402
 
@@ -43,14 +43,14 @@ def main() -> None:
     ap.add_argument("--out", default=None, help="勝率推移を JSON で保存するパス")
     args = ap.parse_args()
 
-    ck = torch.load(args.ckpt, weights_only=False, map_location="cpu")
+    ck = checkpoint.load(args.ckpt)
     dims = Dims.from_json(ck["dims"])
     # 解析に使うワーカーの観測フォーマットと一致しているかは Worker 起動後に確認する
     a = ck.get("args", {})
     model = PolicyValueNet(dims, d=a.get("d", 64), layers=a.get("layers", 2), text_dim=ck.get("text_dim", 0))
     model.load_state_dict(ck["model"])
 
-    w = Worker(seed=12345)
+    w = Worker(seed=12345, env=checkpoint.vocab_env(ck, Path(args.ckpt).parent))
     if w.dims != ck["dims"]:
         w.close()
         raise SystemExit("チェックポイントと現在の観測フォーマットが一致しません。学習時と同じブランチで実行してください。")

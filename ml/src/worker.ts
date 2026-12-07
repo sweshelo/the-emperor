@@ -8,7 +8,10 @@
  *   {"cmd":"quit"}
  *
  * Worker → Python
- *   {"t":"hello","dims":{...},"seed":S}
+ *   {"t":"hello","dims":{...},"vocab":[...],"seed":S}
+ *
+ * 環境変数 ML_VOCAB に語彙ファイル（カードIDの JSON 配列）を渡すと、その並びで観測を作る。
+ * 学習再開時に、チェックポイントの語彙とカタログの差でインデックスがずれるのを防ぐ。
  *   {"t":"infer","reqs":[{"gid":"..","seat":0,"obs":{...}}, ...]}
  *   {"t":"game","gid":"..","winner":0|1|null,"reason":"..","turns":T,"modelSeats":[0,1],...}
  *   {"t":"done","games":N,"seconds":S}
@@ -16,7 +19,7 @@
  * 推論は複数試合の要求をまとめてバッチで送る（非同期設計を活かしたベクトル化環境）。
  */
 import { ENV, log } from './env';
-import { DIMS, type Observation } from './encode';
+import { DIMS, VOCAB_IDS, missingFromCatalog, unknownToVocab, type Observation } from './encode';
 import { runGame } from './game';
 import { GreedyAgent, RandomAgent, type Agent, type DecisionRequest, type DecisionResult } from './agents';
 import { generateDeckPool, loadDeckPool, type DeckList } from './decks';
@@ -118,6 +121,14 @@ function parsePlay(v: Record<string, unknown>): PlayCommand {
   };
 }
 
+// 語彙は encode.ts の読み込み時に ML_VOCAB から固定される
+if (process.env.ML_VOCAB) {
+  const unknown = unknownToVocab();
+  if (unknown.length > 0) log(`[vocab] ${unknown.length} cards are not in the model vocab (treated as unknown)`);
+  const missing = missingFromCatalog();
+  if (missing.length > 0) log(`[vocab] ${missing.length} vocab entries are no longer in the catalog`);
+}
+
 const bridge = new Bridge();
 const deckPath = process.env.ML_DECKS;
 const pool: DeckList[] = deckPath ? await loadDeckPool(deckPath) : generateDeckPool(Number(process.env.ML_DECK_SEED ?? 1));
@@ -183,7 +194,7 @@ async function* lines(): AsyncGenerator<string> {
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
 
-send({ t: 'hello', dims: DIMS, seed: ENV.seed, decks: pool.map(d => d.name) });
+send({ t: 'hello', dims: DIMS, vocab: VOCAB_IDS, seed: ENV.seed, decks: pool.map(d => d.name) });
 
 let current: Promise<void> = Promise.resolve();
 for await (const line of lines()) {

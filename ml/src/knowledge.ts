@@ -41,6 +41,19 @@ export class Knowledge {
     for (const p of core.players) this.reveal(p.id, publicCards);
   }
 
+  /**
+   * 記録しているカードを、別の Core 上の同じカード（ID とカタログ ID が一致するもの）に付け替える。
+   * 対戦時は Sync のたびに盤面を作り直すため、ゾーンなどの状態を最新の盤面から読めるようにする。
+   */
+  rebind(find: (id: string) => Card | undefined): void {
+    for (const s of this.known.values()) {
+      for (const [id, old] of s) {
+        const c = find(id);
+        if (c && c.catalogId === old.catalogId) s.set(id, c);
+      }
+    }
+  }
+
   isKnown(observerId: string, card: Card): boolean {
     return this.known.get(observerId)?.has(card.id) ?? false;
   }

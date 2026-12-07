@@ -1,7 +1,9 @@
 /**
  * エージェントのインタフェースと、学習不要のベースラインエージェント。
  */
-import type { DecisionContext, Observation } from './encode';
+import type { Core } from '@/package/core/index';
+import type { CandidateSpec, DecisionContext, Observation, PromptContext } from './encode';
+import type { Knowledge } from './knowledge';
 
 export interface DecisionRequest {
   /** 試合ID（GameOptions.gameId） */
@@ -18,6 +20,14 @@ export interface DecisionRequest {
   n: number;
   /** 候補の種類（ヒューリスティック用） */
   kinds: string[];
+  /** 候補の中身（参照するカードなど）。説明表示や LLM 連携に使う */
+  specs: CandidateSpec[];
+  /** 判断時点の盤面（読み取り専用として扱うこと） */
+  core: Core;
+  /** 選択を求めている効果の文脈 */
+  prompt: PromptContext;
+  /** 判断時点の判明情報の記録（読み取り専用として扱うこと） */
+  knowledge: Knowledge;
 }
 
 export interface DecisionResult {

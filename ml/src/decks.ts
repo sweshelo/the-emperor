@@ -126,7 +126,10 @@ function isDeckList(v: unknown): v is DeckList {
 }
 
 export async function loadDeckPool(path: string): Promise<DeckList[]> {
-  const raw: unknown = await Bun.file(resolveFromCwd(path)).json();
+  const file = Bun.file(resolveFromCwd(path));
+  // 存在しないファイルの json() は環境によって失敗せずに止まることがあるため、先に確かめる
+  if (!(await file.exists())) throw new Error(`デッキファイルが見つかりません: ${resolveFromCwd(path)}`);
+  const raw: unknown = await file.json();
   if (!Array.isArray(raw)) throw new Error('デッキファイルは DeckList の配列である必要があります');
   // 未実装カード・枚数不足（ジョーカー含む）・入れられないカードを含むデッキは除外する
   const lists = raw.filter(isDeckList);

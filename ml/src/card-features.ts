@@ -76,7 +76,7 @@ export function buildCardTable(llmDir: string = LLM_DIR): CardTable {
     });
   });
   if (struct.length !== VOCAB_SIZE) throw new Error(`特徴表の行数 ${struct.length} が語彙 ${VOCAB_SIZE} と一致しません`);
-  const table = { vocabIds: VOCAB_IDS, structDim: CARD_TEXT_DIM, rows, struct };
+  const table = { vocabIds: [...VOCAB_IDS], structDim: CARD_TEXT_DIM, rows, struct };
   if (llmDir === LLM_DIR) cached = table;
   return table;
 }
