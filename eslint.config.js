@@ -29,7 +29,7 @@ export default defineConfig(
   },
   // 機械学習プロトタイプ（ml/）。the-fool を @/ で参照するため専用の tsconfig を使う
   {
-    files: ['ml/src/**/*.ts'],
+    files: ['ml/src/**/*.ts', 'ml/tools/**/*.ts'],
     languageOptions: {
       parser: tseslint.parser,
       parserOptions: {
