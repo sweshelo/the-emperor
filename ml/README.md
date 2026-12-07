@@ -111,6 +111,14 @@ SUPABASE_DB_URL=postgres://... bun run ml/src/import-decks.ts --out ml/data/pool
 ML_DECKS=ml/data/pool.json python3 ml/python/train.py ...
 ```
 
+デッキの名前で選びたい小さなプール（対戦相手の指定など）は、`--use-title` を付けると `title` をデッキ名にします。
+重複した名前には「赤単 2」のように番号を付けます。効果が未実装のカードを含むデッキは除外されます。
+
+```sh
+bun run ml/src/import-decks.ts --from ml/data/decks-2.csv --out ml/data/decks-2.json --synth 0 --use-title
+bun run ml/src/live/main.ts --deck ml/data/decks-2.json --deck-name 赤単 --policy greedy --room <ルームID>
+```
+
 クラウドで長時間回す手順は [cloud/README.md](cloud/README.md) を参照してください。
 
 ## 観測フォーマット（v2 / v3）

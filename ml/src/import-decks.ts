@@ -11,7 +11,9 @@
  *   bun run ml/src/import-decks.ts --from decks.csv [--ranking ranking.csv] --out ml/data/pool.json
  *   ランキングを省略した場合は、デッキ内の採用枚数から使用ランキングを代用する。
  *
- * 出力にはユーザーID・デッキ名を含めない。公開リポジトリにはコミットしないこと（ml/data は .gitignore 済み）。
+ * --use-title を付けると、デッキの title をデッキ名にする（重複したら「赤単 2」のように番号を付ける）。
+ * 付けなければデッキ名は user-1, user-2, … で、ユーザーID・デッキ名を含めない。
+ * どちらの場合も公開リポジトリにはコミットしないこと（ml/data は .gitignore 済み）。
  */
 import { log, resolveFromCwd } from './env';
 import { sanitizeRealDecks, synthesizeDecks, type DeckSource, type RankingEntry } from './decks';
@@ -111,7 +113,11 @@ function parseSource(raw: unknown): DeckSource {
   const decks = Array.isArray(root.decks) ? root.decks : [];
   const ranking = Array.isArray(root.ranking) ? root.ranking : [];
   return {
-    decks: decks.filter(isRecord).map(d => ({ cards: toStrings(d.cards), jokers: toStrings(d.jokers) })),
+    decks: decks.filter(isRecord).map(d => ({
+      cards: toStrings(d.cards),
+      jokers: toStrings(d.jokers),
+      title: typeof d.title === 'string' ? d.title : undefined,
+    })),
     ranking: ranking.filter(isRecord).flatMap((r): RankingEntry[] =>
       typeof r.card_id === 'string' ? [{ cardId: r.card_id, useCount: Number(r.use_count ?? 0) }] : []
     ),
@@ -138,7 +144,7 @@ if (from) {
   source = await fetchFromDb(url);
 }
 
-const real = sanitizeRealDecks(source.decks);
+const real = sanitizeRealDecks(source.decks, { useTitle: args.includes('--use-title') });
 const synth = synthesizeDecks(source, synthCount, seed);
 await Bun.write(out, JSON.stringify([...real, ...synth]));
 log({ rawDecks: source.decks.length, realDecks: real.length, rankedCards: source.ranking.length, synthDecks: synth.length, out });

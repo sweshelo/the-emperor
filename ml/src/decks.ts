@@ -161,7 +161,7 @@ export interface RankingEntry {
 
 export interface DeckSource {
   /** 実ユーザーのデッキ（40枚・カタログに存在するもののみ採用） */
-  decks: { cards: string[]; jokers: string[] }[];
+  decks: { cards: string[]; jokers: string[]; title?: string }[];
   /** 使用カードランキング（get_card_usage_ranking の結果） */
   ranking: RankingEntry[];
 }
@@ -169,16 +169,27 @@ export interface DeckSource {
 const MAX_COPIES = 3;
 
 /** 実デッキの検証。プライバシーのためタイトル等は持たず、連番の名前を付ける */
-export function sanitizeRealDecks(src: DeckSource['decks']): DeckList[] {
+export function sanitizeRealDecks(src: DeckSource['decks'], opts: { useTitle?: boolean } = {}): DeckList[] {
   const seen = new Set<string>();
+  const names = new Set<string>();
   const out: DeckList[] = [];
+  /** デッキ名（title を使う場合、重複したら「赤単 2」のように番号を付ける） */
+  const nameOf = (title: string | undefined): string => {
+    const base = opts.useTitle ? title?.trim() : undefined;
+    if (!base) return `user-${out.length + 1}`;
+    let name = base;
+    for (let n = 2; names.has(name); n++) name = `${base} ${n}`;
+    return name;
+  };
   for (const d of src) {
     const jokers = d.jokers.filter(id => catalog.get(id)?.type === 'joker');
     if (!isValidDeck({ cards: d.cards, jokers })) continue;
     const key = [...d.cards].sort().join(',') + '|' + [...jokers].sort().join(',');
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push({ name: `user-${out.length + 1}`, cards: d.cards, jokers });
+    const name = nameOf(d.title);
+    names.add(name);
+    out.push({ name, cards: d.cards, jokers });
   }
   return out;
 }
