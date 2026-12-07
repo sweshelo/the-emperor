@@ -35,3 +35,14 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 
 # Claude Code temp files
 tmpclaude-*-cwd
+
+# ML prototype
+ml/runs/
+__pycache__/
+*.pt
+ml/data/
+ml/cards/code-features.json
+ml/cards/text-features.json
+ml/cards/cards.json
+ml/cards/cards-emb.npy
+ml/cards/cards-emb.json
