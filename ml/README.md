@@ -82,6 +82,8 @@ python3 ml/python/analyze.py --ckpt ml/runs/exp1/latest.pt --games 4 --opponent 
 | `src/live/tracker.ts` | Sync をまたいで判明情報・履歴を積み上げる記録係（対戦用） |
 | `src/live/player.ts` / `main.ts` | 対戦サーバに 1 プレイヤーとして接続し、メッセージに応じて判断・行動を送る |
 | `python/play_live.py` | チェックポイントを読み込み、`main.ts` を起動して推論を返す（対戦の入口） |
+| `src/sandbox.ts` | 盤面のスナップショットと、別の Core での再生（選択肢を全部試して比べるための土台）。`tests/replay.test.ts` で再現性を確認 |
+| `python/fit_potential.py` | 自己対戦の局面と勝敗から「有利さの式」の係数をロジスティック回帰で当てはめる |
 
 ## 何が出力（学習）されるか
 
