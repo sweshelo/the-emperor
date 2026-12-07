@@ -79,8 +79,28 @@ function apiName(call: ts.CallExpression): string | undefined {
   return undefined;
 }
 
-function analyzeFile(path: string, source: string): HandlerFeatures[] {
+/** 別カードの効果をそのまま流用しているファイル（`export { effects } from './1-1-027'` 等）の流用元 ID */
+function reexportSource(sf: ts.SourceFile): string | undefined {
+  const imported = new Map<string, string>();
+  for (const st of sf.statements) {
+    if (ts.isImportDeclaration(st) && ts.isStringLiteral(st.moduleSpecifier)) {
+      const bindings = st.importClause?.namedBindings;
+      if (bindings && ts.isNamedImports(bindings)) {
+        for (const el of bindings.elements) imported.set(el.name.text, st.moduleSpecifier.text);
+      }
+    }
+    if (!ts.isExportDeclaration(st) || !st.exportClause || !ts.isNamedExports(st.exportClause)) continue;
+    if (!st.exportClause.elements.some(el => el.name.text === 'effects')) continue;
+    const from = st.moduleSpecifier && ts.isStringLiteral(st.moduleSpecifier) ? st.moduleSpecifier.text : imported.get('effects');
+    if (from?.startsWith('./')) return from.slice(2).replace(/\.ts$/, '');
+  }
+  return undefined;
+}
+
+function analyzeFile(path: string, source: string): HandlerFeatures[] | { reexport: string } {
   const sf = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const reexport = reexportSource(sf);
+  if (reexport) return { reexport };
 
   // ファイル内で定義された補助関数（ハンドラから呼ばれていれば中身も解析に含める）
   const localFns = new Map<string, ts.Node>();
@@ -156,10 +176,20 @@ function analyzeFile(path: string, source: string): HandlerFeatures[] {
 
 const files = readdirSync(CARDS_DIR).filter(f => f.endsWith('.ts'));
 const byId = new Map<string, HandlerFeatures[]>();
+const reexports = new Map<string, string>();
 for (const f of files) {
   const id = f.replace(/\.ts$/, '');
-  byId.set(id, analyzeFile(f, await Bun.file(`${CARDS_DIR}/${f}`).text()));
+  const result = analyzeFile(f, await Bun.file(`${CARDS_DIR}/${f}`).text());
+  if (Array.isArray(result)) byId.set(id, result);
+  else reexports.set(id, result.reexport);
 }
+// 流用元をたどって同じハンドラを持たせる（流用の連鎖にも対応）
+for (const [id] of reexports) {
+  let src = reexports.get(id);
+  for (let depth = 0; src && reexports.has(src) && depth < 8; depth++) src = reexports.get(src);
+  byId.set(id, (src && byId.get(src)) || []);
+}
+log(`効果の流用: ${reexports.size} 枚`);
 
 const cards: CardCodeFeatures[] = [...catalog.values()].map(c => ({
   id: c.id,

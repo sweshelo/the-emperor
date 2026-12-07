@@ -7,7 +7,7 @@
 import '../src/env';
 import catalog from '@/game-data/catalog';
 import { ENV, log } from '../src/env';
-import { parseCardText, TIMINGS, EFFECTS, type CardTextFeatures, type EffectKind, type Timing } from '../src/card-text';
+import { parseCardText, cardFromJsonLine, TIMINGS, type CardTextFeatures, type EffectKind, type Timing } from '../src/card-text';
 
 const OUT_DIR = `${ENV.originalCwd}/ml/cards`;
 
@@ -94,7 +94,7 @@ const EFFECT_GROUPS: Record<string, { apis: string[]; kinds: EffectKind[] }> = {
   // 捨札からの回収やトリガーカードのドローは Effect.move で実装されることが多い
   手札補充: {
     apis: ['EffectTemplate.draw', 'EffectTemplate.reinforcements', 'Effect.move', 'Effect.make'],
-    kinds: ['draw', 'search', 'recycle'],
+    kinds: ['draw', 'search', 'recycle', 'create'],
   },
   CP: { apis: ['Effect.modifyCP'], kinds: ['cpUp', 'cpDown'] },
   紫ゲージ: { apis: ['Effect.modifyPurple'], kinds: ['purple'] },
@@ -102,7 +102,7 @@ const EFFECT_GROUPS: Record<string, { apis: string[]; kinds: EffectKind[] }> = {
   // ウィルスの特殊召喚は EffectTemplate.virusInject で実装されている
   特殊召喚: { apis: ['Effect.summon', 'EffectTemplate.virusInject'], kinds: ['summon'] },
   デスカウンター: { apis: ['Effect.death'], kinds: ['deathCounter'] },
-  コスト: { apis: ['Effect.modifyCost', 'Effect.dynamicCost'], kinds: ['costChange'] },
+  コスト: { apis: ['Effect.modifyCost', 'Effect.dynamicCost'], kinds: ['costUp', 'costDown'] },
   ジョーカーゲージ: { apis: ['Effect.modifyJokerGauge'], kinds: ['jokerGauge'] },
   ウィルス: { apis: ['EffectTemplate.virusInject'], kinds: ['virus'] },
 };
@@ -112,52 +112,12 @@ const codeRaw: unknown = await Bun.file(`${OUT_DIR}/code-features.json`).json();
 const code = new Map(parseCode(codeRaw).map(c => [c.id, c]));
 
 const parsed = new Map<string, CardTextFeatures>();
-for (const c of catalog.values()) parsed.set(c.id, parseCardText(c.ability));
+for (const c of catalog.values()) parsed.set(c.id, parseCardText(c.ability, { type: c.type }));
 await Bun.write(
   `${OUT_DIR}/text-features.json`,
   JSON.stringify(Object.fromEntries([...parsed].map(([id, f]) => [id, f])), null, 1)
 );
 
-
-const TIMING_SET = new Set<string>(TIMINGS);
-const EFFECT_SET = new Set<string>(EFFECTS);
-const isTiming = (v: unknown): v is Timing => typeof v === 'string' && TIMING_SET.has(v);
-const isEffect = (v: unknown): v is EffectKind => typeof v === 'string' && EFFECT_SET.has(v);
-
-/** LLM の出力1行を読む。評価に使うタイミング・効果以外の項目は既定値で埋める */
-function parseLlmLine(line: string): { id: string; features: CardTextFeatures } | undefined {
-  let v: unknown;
-  try {
-    v = JSON.parse(line);
-  } catch {
-    return undefined;
-  }
-  if (!isRecord(v) || typeof v.id !== 'string' || !Array.isArray(v.abilities)) return undefined;
-  const abilities = v.abilities.filter(isRecord).map(a => {
-    const timings = Array.isArray(a.timings) ? a.timings.filter(isTiming) : [];
-    return {
-      timing: timings[0] ?? 'other',
-      timings: timings.length ? timings : ['other' as const],
-      subject: 'none' as const,
-      turn: 'none' as const,
-      subjectFiltered: false,
-      effects: Array.isArray(a.effects) ? a.effects.filter(isEffect) : [],
-      side: 'none' as const,
-      selection: 'none' as const,
-      count: 0,
-      upTo: false,
-      amount: 0,
-      temporary: false,
-      conditional: false,
-      purpleGauge: 0,
-      options: 0,
-      targetFiltered: false,
-      oncePerTurn: false,
-      keywords: Array.isArray(a.keywords) ? a.keywords.filter((k): k is string => typeof k === 'string') : [],
-    };
-  });
-  return { id: v.id, features: { abilities } };
-}
 
 interface EvalResult {
   label: string;
@@ -321,8 +281,8 @@ if (llmFiles.length) {
   for (const f of llmFiles) {
     for (const line of (await Bun.file(`${OUT_DIR}/${f}`).text()).split('\n')) {
       if (!line.trim()) continue;
-      const parsedLine = parseLlmLine(line);
-      if (parsedLine) llm.set(parsedLine.id, parsedLine.features);
+      const r = cardFromJsonLine(line);
+      if (r.id && r.features) llm.set(r.id, r.features);
     }
   }
   results.push(await evaluate('LLM', llm, 'llm-report.md'));

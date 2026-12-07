@@ -7,9 +7,9 @@
 | カタログ全体 | 1724 |
 | テキストあり（ジョーカー除く） | 1673 |
 | 効果実装ファイルあり | 947 |
-| うち Effect 系の呼び出しを抽出できたもの | 887 |
+| うち Effect 系の呼び出しを抽出できたもの | 937 |
 | **テキストはあるが実装なし（シミュレータ上はバニラ扱い）** | 726 |
-| 条件分岐が多い（if/三項が4つ以上）実装 | 147 |
+| 条件分岐が多い（if/三項が4つ以上）実装 | 151 |
 
 実装なしの内訳: intercept 391 / unit 266 / trigger 50 / advanced_unit 19
 
@@ -17,52 +17,52 @@
 
 | ハンドラ | 枚数 |
 | --- | --- |
-| onDriveSelf | 432 |
-| onDrive | 219 |
-| onTurnStart | 127 |
-| onTurnEnd | 98 |
-| onBreakSelf | 79 |
-| onAttackSelf | 76 |
-| fieldEffect | 72 |
-| onAttack | 50 |
-| onOverclockSelf | 48 |
-| onPlayerAttack | 44 |
-| onBreak | 39 |
-| onPlayerAttackSelf | 35 |
-| onBootSelf | 34 |
-| onBattle | 29 |
+| onDriveSelf | 461 |
+| onDrive | 234 |
+| onTurnStart | 129 |
+| onTurnEnd | 101 |
+| onBreakSelf | 87 |
+| onAttackSelf | 80 |
+| fieldEffect | 79 |
+| onAttack | 53 |
+| onOverclockSelf | 52 |
+| onPlayerAttack | 46 |
+| onBreak | 41 |
+| onPlayerAttackSelf | 38 |
+| onBootSelf | 35 |
+| onBattle | 30 |
 | onClockupSelf | 23 |
-| onBattleSelf | 18 |
+| onBattleSelf | 20 |
 | onIntercept | 14 |
 | handEffect | 13 |
 | onBlockSelf | 11 |
-| onWin | 7 |
+| onWin | 9 |
 
 ## 効果の種類（カード数）
 
 | 効果 | 枚数 |
 | --- | --- |
-| Effect.keyword | 254 |
-| Effect.break | 203 |
-| Effect.modifyBP | 177 |
-| Effect.damage | 114 |
-| EffectTemplate.reinforcements | 113 |
-| Effect.move | 113 |
-| EffectTemplate.draw | 84 |
+| Effect.keyword | 267 |
+| Effect.break | 215 |
+| Effect.modifyBP | 183 |
+| EffectTemplate.reinforcements | 136 |
+| Effect.damage | 119 |
+| Effect.move | 115 |
+| EffectTemplate.draw | 87 |
+| Effect.activate | 81 |
 | Effect.clock | 75 |
-| Effect.activate | 74 |
+| Effect.modifyCP | 70 |
 | Effect.summon | 69 |
-| Effect.delete | 65 |
-| Effect.modifyCP | 64 |
-| Effect.modifyPurple | 61 |
-| Effect.speedMove | 60 |
-| Effect.modifyLife | 53 |
-| Effect.bounce | 51 |
-| Effect.clone | 22 |
-| Effect.modifyCost | 22 |
-| EffectTemplate.reincarnate | 17 |
+| Effect.delete | 67 |
+| Effect.speedMove | 66 |
+| Effect.modifyPurple | 63 |
+| Effect.modifyLife | 54 |
+| Effect.bounce | 53 |
+| Effect.clone | 23 |
+| Effect.modifyCost | 23 |
+| EffectTemplate.reincarnate | 18 |
+| Effect.make | 16 |
 | EffectTemplate.virusInject | 15 |
-| Effect.make | 15 |
 | Effect.death | 13 |
 | Effect.dynamicBP | 12 |
 | Effect.removeKeyword | 11 |
@@ -72,40 +72,40 @@
 
 | ヘルパー | 枚数 |
 | --- | --- |
-| EffectHelper.pickUnit | 266 |
-| EffectHelper.isUnitSelectable | 262 |
-| EffectHelper.random | 235 |
-| EffectHelper.selectCard | 73 |
-| EffectHelper.choice | 49 |
-| EffectHelper.combine | 39 |
+| EffectHelper.pickUnit | 276 |
+| EffectHelper.isUnitSelectable | 272 |
+| EffectHelper.random | 244 |
+| EffectHelper.selectCard | 76 |
+| EffectHelper.choice | 52 |
+| EffectHelper.combine | 42 |
 | EffectHelper.repeat | 17 |
 | EffectHelper.isVirusInjectable | 15 |
+| EffectHelper.shuffle | 12 |
 | EffectHelper.isBreakByEffect | 12 |
-| EffectHelper.exceptSelf | 11 |
 
 ## 付与・除去されるキーワード（カード数）
 
 | キーワード | 枚数 |
 | --- | --- |
-| 加護 | 42 |
-| 貫通 | 33 |
-| 沈黙 | 28 |
-| 不屈 | 27 |
-| 秩序の盾 | 26 |
-| 呪縛 | 22 |
-| 固着 | 22 |
+| 加護 | 44 |
+| 貫通 | 34 |
+| 沈黙 | 30 |
+| 不屈 | 30 |
+| 秩序の盾 | 28 |
+| 呪縛 | 25 |
+| 固着 | 23 |
 | 次元干渉 | 19 |
-| 破壊効果耐性 | 13 |
+| 破壊効果耐性 | 14 |
 | 防御禁止 | 13 |
-| 無我の境地 | 11 |
-| 消滅効果耐性 | 11 |
+| 無我の境地 | 12 |
+| 消滅効果耐性 | 12 |
 
 ## 対象の陣営（カード数）
 
 | 陣営 | 枚数 |
 | --- | --- |
-| opponents | 104 |
-| owns | 28 |
+| opponents | 110 |
+| owns | 31 |
 | all | 4 |
 
 ## 抽出例

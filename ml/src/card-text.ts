@@ -62,7 +62,9 @@ export const EFFECTS = [
   'triggerDestroy',
   'deathCounter',
   'deckReturn',
-  'costChange',
+  'costUp',
+  'costDown',
+  'create', // カードを作成する（選んだユニットのコピーを同じコスト・レベルで手札に生成。奪うわけではない）
   'jokerGauge',
   'virus',
   'cantBlockOrAttack',
@@ -74,6 +76,75 @@ export type Side = (typeof SIDES)[number];
 
 export const SELECTIONS = ['choose', 'random', 'every', 'self', 'none'] as const;
 export type Selection = (typeof SELECTIONS)[number];
+
+/** 能力が働く場所 */
+export const ZONES = ['field', 'trigger', 'hand', 'trash'] as const;
+export type Zone = (typeof ZONES)[number];
+
+/** 見出しに書かれたメカニクス */
+export const ABILITY_CLASSES = [
+  'none',
+  'boot', // 起動
+  'miracle', // 奇跡（【神託】を消費）
+  'reinforce', // 援軍（種族のカードを手札に加える）
+  'generate', // ジェネレイト（自分の場にウィルスを出す）
+  'force', // フォース（相手の場にウィルスを出す）
+  'element', // エレメント（場の属性ごとに効果）
+  'oppChoice', // 選告（対戦相手が選択肢を選ぶ）
+  'rebirth', // 武身転生
+] as const;
+export type AbilityClass = (typeof ABILITY_CLASSES)[number];
+
+/** 量が何に比例するか（［〜×N］） */
+export const SCALINGS = [
+  'none',
+  'life', // ライフ・受けているライフダメージ
+  'round',
+  'purple',
+  'unitCount', // フィールドのユニット数（種族限定含む）
+  'handCount',
+  'trashCount',
+  'deckCount',
+  'cost', // ユニットのコスト
+  'bp', // ユニットの BP（破壊したユニットの BP 等）
+  'other',
+] as const;
+export type Scaling = (typeof SCALINGS)[number];
+
+/** BP の変え方。内部的にはどれも増減だが、倍・半減・入れ替えは量が盤面で決まる */
+export const BP_MODES = ['none', 'add', 'multiply', 'halve', 'swap', 'set'] as const;
+export type BpMode = (typeof BP_MODES)[number];
+
+/** 持ち主にとって不利な効果の種類（自分側に向いたとき）。ネガティブ判定のルールベース用 */
+const HARMFUL: ReadonlySet<EffectKind> = new Set<EffectKind>([
+  'destroy',
+  'triggerDestroy',
+  'bounce',
+  'banish',
+  'exile',
+  'damage',
+  'bpDown',
+  'levelDown',
+  'keywordRemove',
+  'discardSelf',
+  'lifeDamageSelf',
+  'cpDown',
+  'actionConsume',
+  'deathCounter',
+  'deckReturn',
+  'costUp',
+  'cantBlockOrAttack',
+]);
+/** 持ち主にとって有利な効果の種類（相手側に向いたときは不利） */
+const BENEFICIAL: ReadonlySet<EffectKind> = new Set<EffectKind>([
+  'bpUp',
+  'levelUp',
+  'lifeGain',
+  'cpUp',
+  'actionRecover',
+  'draw',
+  'costDown',
+]);
 
 export const KEYWORDS = [
   '特殊召喚',
@@ -136,6 +207,27 @@ export interface AbilityFeatures {
   /** 1ターンに1度 */
   oncePerTurn: boolean;
   keywords: string[];
+  /** 能力が働く場所 */
+  zone: Zone;
+  /** 見出しのメカニクス */
+  abilityClass: AbilityClass;
+  /** ウィルス本体のように、場にいる限り常に持っている性質（付与ではない） */
+  inherent: boolean;
+  /** 使用回数の制限（「5回使用すると捨札にいく」）。なければ 0 */
+  uses: number;
+  /** effects のうち、カードの持ち主にとって不利なもの（代償・ウィルスの妨害など） */
+  negative: EffectKind[];
+  /** 「そうした場合」で、前の効果を実行できたときだけ発生する効果を含む */
+  chained: boolean;
+  /** 量が何に比例するか */
+  scaling: Scaling;
+  /** 誘発したユニットそのもの（「フィールドに出たユニット」「そのユニット」）が対象 */
+  targetIsTrigger: boolean;
+  bpMode: BpMode;
+}
+
+export interface CardMeta {
+  type?: string;
 }
 
 export interface CardTextFeatures {
@@ -149,7 +241,7 @@ const TIMING_PATTERNS: [Timing, RegExp][] = [
   ['playerAttackSuccess', /プレイヤーアタックに成功/],
   ['overclock', /オーバークロック/],
   ['clockup', /クロックアップ/],
-  ['battleWin', /戦闘に勝利/],
+  ['battleWin', /戦闘に勝利|戦闘によって[^、]*破壊した/],
   ['break', /破壊され/],
   ['drive', /(フィールドに|が)出(た|る)/],
   ['block', /ブロック(し|する)/],
@@ -209,15 +301,16 @@ const EFFECT_PATTERNS: [EffectKind, RegExp][] = [
   ['lifeDamageSelf', /あなたは\s*[0-9０-９]+\s*ライフダメージを受ける/],
   ['lifeGain', /ライフを\s*\+|ライフを[0-9０-９]+回復/],
   ['damage', /(?<!ライフ)ダメージを与える/],
-  ['bpUp', /BPを\s*[+＋]/],
-  ['bpDown', /BPを\s*[-－]/],
+  ['bpUp', /BP(を|は)\s*[+＋]|BPを\d倍|BPを入れ替/],
+  ['bpDown', /BP(を|は)\s*[-－]|BPを1／2|BPを半|BPを入れ替/],
   ['levelUp', /レベルを\s*[+＋]|レベルを3にする|クロックアップさせる/],
   ['levelDown', /レベルを\s*[-－]|クロックダウン/],
   ['keywordRemove', /を取り除く/],
   ['keywordGrant', /】を与える|】と【[^】]+】を与える|効果を与える/],
-  ['draw', /カードを\s*[0-9０-９]+\s*枚引く|トリガーカードを[0-9０-９]+枚引く|インターセプトカードを[0-9０-９]+枚引く/],
+  ['draw', /まで[^。]*カードを引く|カードを\s*[0-9０-９]+\s*枚引く|トリガーカードを[0-9０-９]+枚引く|インターセプトカードを[0-9０-９]+枚引く/],
   ['recycle', /捨札[^]*?手札に加える/],
-  ['search', /デッキ[^]*?手札に加える|ランダムで手札に加える|カードを[0-9０-９]+枚作成し/],
+  ['search', /デッキ[^]*?手札に加える|ランダムで手札に加える/],
+  ['create', /作成する|作成し/],
   ['discardOpp', /対戦相手は(自分の)?手札を|対戦相手の手札を[^。]*(捨て|破壊)/],
   ['discardSelf', /あなたは手札を[^。]*捨てる/],
   ['cpUp', /CPを\s*[+＋]/],
@@ -228,7 +321,8 @@ const EFFECT_PATTERNS: [EffectKind, RegExp][] = [
   ['summon', /【特殊召喚】する|フィールドに出す|【複製】する/],
   ['deathCounter', /デスカウンター/],
   ['deckReturn', /デッキに戻す/],
-  ['costChange', /コスト(を|は)[^。]*?[+＋\-－]\s*[0-9０-９]/],
+  ['costUp', /コスト(を|は)[^。]*?[+＋]\s*[0-9０-９［]/],
+  ['costDown', /コスト(を|は)[^。]*?[-－]\s*[0-9０-９［]/],
   ['jokerGauge', /ジョーカーゲージ/],
   ['virus', /ウィルス/],
   ['cantBlockOrAttack', /アタックできない|ブロックできない/],
@@ -253,7 +347,66 @@ function selectionOf(s: string): Selection {
 
 const toHalf = (s: string): string => s.replace(/[０-９]/g, d => String.fromCharCode(d.charCodeAt(0) - 0xfee0));
 
-function parseBlock(title: string, body: string, isStatic: boolean, inheritedCondition: boolean): AbilityFeatures {
+function scalingOf(s: string): Scaling {
+  const m = /［([^］]*)(×|の(数|枚数))[^］]*］/.exec(s) ?? /［([^］]*BP)］/.exec(s);
+  if (!m) return 'none';
+  const x = m[1] ?? '';
+  if (/ライフ/.test(x)) return 'life';
+  if (/ラウンド/.test(x)) return 'round';
+  if (/紫ゲージ/.test(x)) return 'purple';
+  if (/手札/.test(x)) return 'handCount';
+  if (/捨札/.test(x)) return 'trashCount';
+  if (/デッキ/.test(x)) return 'deckCount';
+  if (/コスト/.test(x)) return 'cost';
+  if (/BP/.test(x)) return 'bp';
+  if (/ユニット|【|フィールド/.test(x)) return 'unitCount';
+  return 'other';
+}
+
+function bpModeOf(s: string): BpMode {
+  if (/BPを入れ替/.test(s)) return 'swap';
+  if (/BPを1／2|BPを半/.test(s)) return 'halve';
+  if (/BPを\d倍/.test(s)) return 'multiply';
+  if (/BP(を[^。]*にする|にする)/.test(s) && !/BPを\s*[+＋\-－]/.test(s)) return 'set';
+  if (/BPを\s*[+＋\-－]/.test(s)) return 'add';
+  return 'none';
+}
+
+function classOf(title: string): AbilityClass {
+  if (title.startsWith('起動')) return 'boot';
+  if (title.startsWith('奇跡')) return 'miracle';
+  if (title.startsWith('援軍')) return 'reinforce';
+  if (title.startsWith('ジェネレイト')) return 'generate';
+  if (title.startsWith('フォース')) return 'force';
+  if (title.startsWith('エレメント')) return 'element';
+  if (title.startsWith('選告')) return 'oppChoice';
+  if (title.startsWith('武身転生')) return 'rebirth';
+  return 'none';
+}
+
+/** 文ごとに、効果の向き（自分側か相手側か）から持ち主にとって不利な効果を推定する */
+function negativeOf(sentences: string[]): EffectKind[] {
+  const out = new Set<EffectKind>();
+  for (const s of sentences) {
+    const side = sideOf(s);
+    for (const [k, re] of EFFECT_PATTERNS) {
+      if (!re.test(s)) continue;
+      if (k === 'lifeDamageSelf' || k === 'discardSelf') out.add(k);
+      else if (HARMFUL.has(k) && (side === 'own' || side === 'self')) out.add(k);
+      else if (BENEFICIAL.has(k) && side === 'opp') out.add(k);
+      else if (k === 'cpDown' && /あなたのCPを/.test(s)) out.add(k);
+    }
+  }
+  return [...out];
+}
+
+function parseBlock(
+  title: string,
+  body: string,
+  isStatic: boolean,
+  inheritedCondition: boolean,
+  meta: CardMeta
+): AbilityFeatures {
   const text = toHalf(body);
   const sentences = text.split(/(?<=。)/).map(s => s.trim()).filter(Boolean);
   const first = sentences[0] ?? '';
@@ -263,9 +416,12 @@ function parseBlock(title: string, body: string, isStatic: boolean, inheritedCon
   let base: { timings: Timing[]; subject: Subject; turn: AbilityFeatures['turn'] };
   // キーワード能力だけが書かれている場合（■見出しより前の【加護】等）は、召喚時に自身へ付与される。
   // 「（この能力はこのユニットがフィールドに出た時に付与される）」と注記された能力も同じ扱い
-  const grantedOnDrive = isStatic || /フィールドに出た時に付与される/.test(text);
-  if (grantedOnDrive) base = { timings: ['drive'], subject: 'self', turn: 'none' };
-  else if (title.startsWith('起動')) base = { timings: ['boot'], subject: 'self', turn: 'none' };
+  // ただしウィルスは「召喚」されないので、場にいる限り常に持つ性質として扱う
+  const inherent = isStatic && meta.type === 'virus';
+  const grantedOnDrive = !inherent && (isStatic || /フィールドに出た時に付与される/.test(text));
+  if (inherent) base = { timings: ['continuous'], subject: 'none', turn: 'none' };
+  else if (grantedOnDrive) base = { timings: ['drive'], subject: 'self', turn: 'none' };
+  else if (classOf(title) === 'boot') base = { timings: ['boot'], subject: 'self', turn: 'none' };
   else if (split) base = timingOf(split.clause);
   else base = { timings: ['continuous'], subject: 'none', turn: 'none' };
 
@@ -277,6 +433,17 @@ function parseBlock(title: string, body: string, isStatic: boolean, inheritedCon
   if (effectSet.has('triggerDestroy') && !/ユニット[^。]*破壊/.test(effectText)) effectSet.delete('destroy');
 
   if (grantedOnDrive) effectSet.add('keywordGrant');
+  // ウィルス本体のキーワードは付与ではなく性質。効果の種類は持たせない
+  if (inherent) effectSet.clear();
+  const effectSentences = effectText.split(/(?<=。)/).filter(Boolean);
+  const zone: Zone = /手札(にある|の)この(カード|ユニット)/.test(text)
+    ? 'hand'
+    : /捨札(にある|の)この(カード|ユニット)|このユニットを捨札から/.test(text)
+      ? 'trash'
+      : meta.type === 'intercept' || meta.type === 'trigger'
+        ? 'trigger'
+        : 'field';
+  const uses = /(\d+)回使用すると/.exec(text);
 
   const counts = [...effectText.matchAll(/(\d+)\s*(体|枚|つ)/g)].map(m => Number(m[1]));
   const amounts = [
@@ -293,28 +460,38 @@ function parseBlock(title: string, body: string, isStatic: boolean, inheritedCon
     turn: base.turn,
     subjectFiltered: split ? /【[^】]+】ユニット|レベル\d|コスト\d/.test(split.clause) : false,
     effects: [...effectSet],
-    side: grantedOnDrive ? 'self' : sideOf(effectText),
-    selection: grantedOnDrive ? 'self' : selectionOf(effectText),
+    side: grantedOnDrive || inherent ? 'self' : sideOf(effectText),
+    selection: grantedOnDrive || inherent ? 'self' : selectionOf(effectText),
     count: counts.length ? Math.max(...counts) : 0,
     upTo: /(体|枚)まで/.test(effectText),
     amount: amounts.length ? Math.max(...amounts) : 0,
     temporary: /ターン終了時まで|次の.*ターン/.test(effectText),
-    conditional: inheritedCondition || /場合|ならば|時点で|につき|の時、|いる時、/.test(text),
+    // 状態の条件だけ（「そうした場合」は代償の後に続く効果なので chained で表す）
+    conditional: inheritedCondition || /(?<!そうした)場合|ならば|時点で|の時、|いる時、/.test(text),
     purpleGauge: gauge ? Number(gauge[1]) : 0,
     options: /以下の効果から/.test(text) ? Math.max(2, (text.match(/[①②③④]/g) ?? []).length) : 0,
     targetFiltered: /(レベル|コスト|BP)\d+(以上|以下)|行動済/.test(effectText),
     oncePerTurn: /1ターンに1度|ターンに1回/.test(text),
     keywords,
+    zone,
+    abilityClass: classOf(title),
+    inherent,
+    uses: uses ? Number(uses[1]) : 0,
+    negative: negativeOf(effectSentences).filter(k => effectSet.has(k)),
+    chained: /そうした場合/.test(text),
+    scaling: scalingOf(effectText),
+    targetIsTrigger: /(フィールドに出た|アタックした|ブロックした|破壊された)ユニット(に|を|の)|^そのユニット|それの基本BP/.test(effectText) && split !== undefined,
+    bpMode: bpModeOf(effectText),
   };
 }
 
 /** HTML タグを除いたカードテキストを、能力（■見出し）ごとに構造化する */
-export function parseCardText(raw: string): CardTextFeatures {
+export function parseCardText(raw: string, meta: CardMeta = {}): CardTextFeatures {
   const text = raw.replace(/<[^>]+>/g, '');
   const parts = text.split('■');
   const abilities: AbilityFeatures[] = [];
   const pre = parts[0]?.trim() ?? '';
-  if (pre) abilities.push(parseBlock('', pre, true, false));
+  if (pre) abilities.push(parseBlock('', pre, true, false, meta));
   for (const part of parts.slice(1)) {
     const lines = part.split('\n').map(l => l.trim());
     const title = lines[0] ?? '';
@@ -322,8 +499,14 @@ export function parseCardText(raw: string): CardTextFeatures {
     // 「（〜）」の注記行は直前の能力の補足なので結合する。「〜の場合、以下の効果が発動する」は後続行の条件
     let condition = false;
     const bodies: string[] = [];
+    // 見出し直後の注記（「（このインターセプトは5回使用すると捨札にいく）」）は次の能力に含める
+    let pending = '';
     for (const line of lines.slice(1)) {
       if (!line) continue;
+      if (/^[（(]/.test(line) && !bodies.length) {
+        pending += line;
+        continue;
+      }
       // 注記「（〜）」や、前の行の続き（「それの〜」「そうした場合」「●［黄］」「【レベル1】」）は直前の能力に結合する
       if (/^([（(]|それ|そうした|その後|●|【レベル|［)/.test(line) && bodies.length) {
         bodies[bodies.length - 1] += line;
@@ -333,15 +516,17 @@ export function parseCardText(raw: string): CardTextFeatures {
         condition = true;
         continue;
       }
-      bodies.push(line);
+      bodies.push(pending + line);
+      pending = '';
     }
+    if (pending) bodies.push(pending);
     // 「以下の効果から1つを選び」の①②は1つの能力にまとめる
     const merged: string[] = [];
     for (const b of bodies) {
       if (/^[①②③④]/.test(b) && merged.length) merged[merged.length - 1] += b;
       else merged.push(b);
     }
-    for (const b of merged) abilities.push(parseBlock(title, b, false, condition));
+    for (const b of merged) abilities.push(parseBlock(title, b, false, condition, meta));
   }
   return { abilities };
 }
@@ -374,11 +559,37 @@ function abilityVector(a: AbilityFeatures | undefined): number[] {
     a.targetFiltered ? 1 : 0,
     a.oncePerTurn ? 1 : 0,
     ...KEYWORDS.map(k => (a.keywords.includes(k) ? 1 : 0)),
+    ...oneHot(ZONES, a.zone),
+    ...oneHot(ABILITY_CLASSES, a.abilityClass),
+    a.inherent ? 1 : 0,
+    Math.min(a.uses, 10) / 10,
+    ...EFFECTS.map(e => (a.negative.includes(e) ? 1 : 0)),
+    a.chained ? 1 : 0,
+    ...oneHot(SCALINGS, a.scaling),
+    a.targetIsTrigger ? 1 : 0,
+    ...oneHot(BP_MODES, a.bpMode),
   ];
 }
 
 export const ABILITY_DIM =
-  1 + TIMINGS.length + SUBJECTS.length + 4 + 1 + EFFECTS.length + SIDES.length + SELECTIONS.length + 9 + KEYWORDS.length;
+  1 +
+  TIMINGS.length +
+  SUBJECTS.length +
+  4 +
+  1 +
+  EFFECTS.length +
+  SIDES.length +
+  SELECTIONS.length +
+  9 +
+  KEYWORDS.length +
+  ZONES.length +
+  ABILITY_CLASSES.length +
+  2 +
+  EFFECTS.length +
+  1 +
+  SCALINGS.length +
+  1 +
+  BP_MODES.length;
 
 /**
  * カード1枚の構造化テキストを固定長ベクトルにする。
@@ -392,3 +603,92 @@ export function cardTextVector(f: CardTextFeatures): number[] {
 }
 
 export const CARD_TEXT_DIM = (MAX_ABILITIES + 1) * ABILITY_DIM + 1;
+
+// ---------------------------------------------------------------------------
+// LLM が出力した JSON の読み込み（検証ツールと評価ツール、モデル入力で共用）
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
+const pick = <T extends string>(list: readonly T[], v: unknown): T | undefined => list.find(x => x === v);
+const pickAll = <T extends string>(list: readonly T[], v: unknown): T[] | undefined =>
+  Array.isArray(v) && v.every(x => pick(list, x) !== undefined) ? v.flatMap(x => pick(list, x) ?? []) : undefined;
+const TURNS = ['mine', 'opp', 'both', 'none'] as const;
+
+/** LLM 出力の能力1つを読む。スキーマに合わない項目があれば errors に理由を入れる */
+export function abilityFromJson(a: unknown): { ability?: AbilityFeatures; errors: string[] } {
+  const errors: string[] = [];
+  if (!isRecord(a)) return { errors: ['オブジェクトでない'] };
+  const req = <T>(name: string, v: T | undefined): T | undefined => {
+    if (v === undefined) errors.push(`${name} が不正 (${JSON.stringify(a[name])})`);
+    return v;
+  };
+  const num = (name: string): number => {
+    const v = a[name];
+    if (typeof v !== 'number') errors.push(`${name} は数値`);
+    return typeof v === 'number' ? v : 0;
+  };
+  const bool = (name: string): boolean => {
+    const v = a[name];
+    if (typeof v !== 'boolean') errors.push(`${name} は真偽値`);
+    return v === true;
+  };
+  const timings = req('timings', pickAll(TIMINGS, a.timings));
+  const effects = req('effects', pickAll(EFFECTS, a.effects));
+  const negative = req('negative', pickAll(EFFECTS, a.negative));
+  const keywords =
+    Array.isArray(a.keywords) && a.keywords.every(k => typeof k === 'string')
+      ? a.keywords.filter((k): k is string => typeof k === 'string')
+      : undefined;
+  if (!keywords) errors.push('keywords は文字列配列');
+  if (negative && effects && negative.some(n => !effects.includes(n))) errors.push('negative は effects の部分集合');
+  const ability: AbilityFeatures = {
+    timing: timings?.[0] ?? 'other',
+    timings: timings?.length ? timings : ['other'],
+    subject: req('subject', pick(SUBJECTS, a.subject)) ?? 'none',
+    turn: req('turn', pick(TURNS, a.turn)) ?? 'none',
+    subjectFiltered: bool('subjectFiltered'),
+    effects: effects ?? [],
+    side: req('side', pick(SIDES, a.side)) ?? 'none',
+    selection: req('selection', pick(SELECTIONS, a.selection)) ?? 'none',
+    count: num('count'),
+    upTo: bool('upTo'),
+    amount: num('amount'),
+    temporary: bool('temporary'),
+    conditional: bool('conditional'),
+    purpleGauge: num('purpleGauge'),
+    options: num('options'),
+    targetFiltered: bool('targetFiltered'),
+    oncePerTurn: bool('oncePerTurn'),
+    keywords: keywords ?? [],
+    zone: req('zone', pick(ZONES, a.zone)) ?? 'field',
+    abilityClass: req('abilityClass', pick(ABILITY_CLASSES, a.abilityClass)) ?? 'none',
+    inherent: bool('inherent'),
+    uses: num('uses'),
+    negative: negative ?? [],
+    chained: bool('chained'),
+    scaling: req('scaling', pick(SCALINGS, a.scaling)) ?? 'none',
+    targetIsTrigger: bool('targetIsTrigger'),
+    bpMode: req('bpMode', pick(BP_MODES, a.bpMode)) ?? 'none',
+  };
+  return errors.length ? { errors } : { ability, errors };
+}
+
+/** LLM 出力の1行（1カード）を読む */
+export function cardFromJsonLine(line: string): { id?: string; features?: CardTextFeatures; errors: string[] } {
+  let v: unknown;
+  try {
+    v = JSON.parse(line);
+  } catch {
+    return { errors: ['JSON として読めない'] };
+  }
+  if (!isRecord(v) || typeof v.id !== 'string' || !Array.isArray(v.abilities)) {
+    return { errors: ['id（文字列）と abilities（配列）が必要'] };
+  }
+  const errors: string[] = [];
+  const abilities: AbilityFeatures[] = [];
+  v.abilities.forEach((a, j) => {
+    const r = abilityFromJson(a);
+    if (r.ability) abilities.push(r.ability);
+    errors.push(...r.errors.map(e => `abilities[${j}]: ${e}`));
+  });
+  return { id: v.id, features: errors.length ? undefined : { abilities }, errors };
+}
