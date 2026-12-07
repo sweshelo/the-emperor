@@ -46,12 +46,18 @@ drop role coj_ml_reader;
 
 ### 既存の VM で新しい観測（v4）の学習に切り替える
 
-起動スクリプトは毎回ブランチの最新を取り込みます。v1 の学習を止めて v4 を始めるには:
+メタデータに貼った起動スクリプトは古いままなので、リポジトリ内の最新版を直接実行します。
 
 ```sh
 sudo pkill -f train.py          # 走っている学習を止める（latest.pt は残る）
-sudo google_metadata_script_runner startup   # 起動スクリプトをもう一度実行
+cd /opt/coj/the-emperor
+sudo git fetch --depth 1 origin feat/ml-obs-v2:feat/ml-obs-v2 && sudo git checkout feat/ml-obs-v2
+sudo bash ml/cloud/gce-startup.sh
 ```
+
+メタデータ `branch` に別のブランチを書いている場合は、`feat/ml-obs-v2` に直すか削除してください。
+次回以降の起動（Spot の再開を含む）でも v4 を続けるには、メタデータの起動スクリプトも
+`ml/cloud/gce-startup.sh` の最新の中身に貼り替えてください。
 
 v4 は出力先が `cloud-v4` に分かれるので、v1/v2 のチェックポイントは上書きされません。
 
