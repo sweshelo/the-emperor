@@ -7,7 +7,9 @@
 # インスタンスのメタデータ（カスタムメタデータ）:
 #   supabase-db-url   本番 DB の接続文字列（読み取り専用ロール推奨）。未指定なら自動生成デッキで学習
 #   hours             学習時間の上限（既定 20）
-#   branch            the-emperor のブランチ（既定 feat/ml-obs-v2）
+#   branch            the-emperor のブランチ（既定 main。環境変数 BRANCH が優先）
+#   workers           自己対戦ワーカー数（既定: 14 vCPU 以上なら 12、それ未満は vCPU-1）
+#   games             1イテレーション・1ワーカーあたりの試合数（既定 11）
 #   shutdown-after    1 なら学習終了後に VM を停止して課金を止める（既定 1）
 set -u
 META=http://metadata.google.internal/computeMetadata/v1/instance/attributes
@@ -15,7 +17,12 @@ meta() { curl -sf -H 'Metadata-Flavor: Google' "$META/$1"; }
 
 DB_URL=${SUPABASE_DB_URL:-$(meta supabase-db-url || true)}
 HOURS=${HOURS:-$(meta hours || echo 20)}
-BRANCH=$(meta branch || echo feat/ml-obs-v2)
+BRANCH=${BRANCH:-$(meta branch || echo main)}
+# 自己対戦ワーカー数。推論を担う Python 側が 12 前後で頭打ちになる（16 スレッドの CPU で計測）ので、それ以上は増やさない
+NPROC=$(nproc)
+WORKERS=${WORKERS:-$(meta workers || echo $(( NPROC > 13 ? 12 : NPROC - 1 )))}
+# 1イテレーションの試合数 = WORKERS × GAMES（12 × 11 ≒ 130 試合）
+GAMES=${GAMES:-$(meta games || echo 11)}
 SHUTDOWN=$(meta shutdown-after || echo 1)
 # 観測フォーマットごとに出力先を分ける（v1 のチェックポイントからは再開できない）
 OUT=${OUT:-ml/runs/cloud-v4}
@@ -41,6 +48,8 @@ if [ ! -x "$WORK/venv/bin/python" ]; then
   "$WORK/venv/bin/pip" install -q numpy
   say "setup done"
 fi
+# 既存の VM にも後から追加した依存を入れる（ワーカーとの通信の JSON を高速化。なくても動く）
+"$WORK/venv/bin/pip" install -q orjson >/dev/null 2>&1 || say "orjson install failed (標準の json で続行)"
 
 cd "$REPO"
 export PATH=/usr/local/bin:$PATH
@@ -89,7 +98,7 @@ cd "$REPO"
 export PATH=/usr/local/bin:\$PATH
 ${ML_DECKS:+export ML_DECKS="$ML_DECKS"}
 "$WORK/venv/bin/python" -u ml/python/train.py \\
-  --iters 100000 --workers 0 --games 32 --concurrency 16 \\
+  --iters 100000 --workers $WORKERS --games $GAMES --concurrency 16 --torch-threads 2 \\
   --opponent mix --eval-every 20 --eval-games 10 \\
   --out $OUT --auto-resume --hours "$HOURS" $TEXT_FLAG 2>&1 | tee -a "$LOG" > /dev/ttyS0
 echo "[coj] train finished" | tee -a "$LOG" > /dev/ttyS0

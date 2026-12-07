@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import sys
@@ -25,7 +26,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from coj_ml.cards import DEFAULT_CARDS, DEFAULT_EMB, load_card_tables  # noqa: E402
 from coj_ml.model import Dims, PolicyValueNet, act  # noqa: E402
 from coj_ml.ppo import PPOConfig, update  # noqa: E402
-from coj_ml.selfplay import Worker, play, summarize  # noqa: E402
+from coj_ml.selfplay import JSON_BACKEND, Worker, play, summarize  # noqa: E402
+
+
+def resolve_device(name: str) -> torch.device:
+    if name == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dev = torch.device(name)
+    if dev.type == "cuda" and not torch.cuda.is_available():
+        raise SystemExit(
+            f"--device {name} が指定されましたが CUDA が使えません（torch {torch.__version__}）。"
+            " CUDA 版の PyTorch を入れてください（ml/README.md 参照）。"
+        )
+    return dev
 
 
 def main() -> None:
@@ -50,10 +63,26 @@ def main() -> None:
     ap.add_argument("--no-text", action="store_true", help="テキスト埋め込みを使わない")
     ap.add_argument("--require-text", action="store_true", help="テキスト埋め込みがなければ中止する")
     ap.add_argument("--id-dropout", type=float, default=0.15, help="学習中にカードIDを不明に置き換える確率")
+    ap.add_argument("--device", default="auto", help="学習（PPO 更新）のデバイス。auto は CUDA があれば cuda")
+    ap.add_argument(
+        "--infer-device",
+        default="cpu",
+        help="自己対戦中の推論のデバイス。auto は --device と同じ。小さなバッチの推論は CPU の方が速いことが多い",
+    )
+    ap.add_argument(
+        "--torch-threads",
+        type=int,
+        default=0,
+        help="自己対戦中の推論に使う PyTorch の CPU スレッド数（Bun ワーカーと CPU を取り合わないよう絞る）。0 は既定のまま。"
+        " PPO 更新では既定のスレッド数（物理コア数）に戻す",
+    )
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
-    torch.set_num_threads(max(1, torch.get_num_threads()))
+    train_threads = torch.get_num_threads()
+    play_threads = args.torch_threads if args.torch_threads > 0 else train_threads
+    train_dev = resolve_device(args.device)
+    infer_dev = train_dev if args.infer_device == "auto" else resolve_device(args.infer_device)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -62,7 +91,11 @@ def main() -> None:
     if args.auto_resume and not args.resume and (out / "latest.pt").exists():
         args.resume = str(out / "latest.pt")
     deadline = time.time() + args.hours * 3600 if args.hours > 0 else float("inf")
-    print(f"workers={args.workers} resume={args.resume}", flush=True)
+    print(
+        f"workers={args.workers} resume={args.resume} device={train_dev} infer={infer_dev}"
+        f" threads(play/train)={play_threads}/{train_threads} json={JSON_BACKEND}",
+        flush=True,
+    )
 
     # 再開時に同じ乱数列にならないよう、開始時刻をシードに混ぜる
     run_salt = int(time.time()) % 100000
@@ -77,12 +110,13 @@ def main() -> None:
     print(f"cards: 構造化 {card_meta['struct_sources']} テキスト {card_meta['text']}", flush=True)
     model = PolicyValueNet(dims, d=args.d, layers=args.layers, text_dim=text_dim, id_dropout=args.id_dropout)
     model.set_card_tables(struct, text)
+    model.to(train_dev)
     cfg = PPOConfig(lr=args.lr)
     opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
     start = 0
     total_games = 0
     if args.resume:
-        ck = torch.load(args.resume, weights_only=False)
+        ck = torch.load(args.resume, weights_only=False, map_location="cpu")
         if ck.get("dims") != workers[0].dims:
             raise SystemExit(
                 f"チェックポイントの入力次元が現在の観測と一致しません（{ck.get('dims')} != {workers[0].dims}）。"
@@ -98,12 +132,22 @@ def main() -> None:
         total_games = ck.get("total_games", 0)
 
     (out / "config.json").write_text(
-        json.dumps({"args": vars(args), "dims": workers[0].dims, "cards": card_meta, "decks": workers[0].decks, "ppo": cfg.__dict__}, ensure_ascii=False, indent=2)
+        json.dumps({"args": vars(args), "dims": workers[0].dims, "cards": card_meta, "decks": workers[0].decks, "ppo": cfg.__dict__}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
     )
-    metrics = (out / "metrics.jsonl").open("a")
-    infer = lambda obs, greedy: act(model, obs, greedy)  # noqa: E731
+    metrics = (out / "metrics.jsonl").open("a", encoding="utf-8")
+    # 推論デバイスが学習デバイスと違うときは推論用の複製を持ち、更新のたびに重みを写す
+    infer_model = model if infer_dev == train_dev else copy.deepcopy(model).to(infer_dev)
+
+    def sync_infer_model() -> None:
+        if infer_model is not model:
+            infer_model.load_state_dict(model.state_dict())
+
+    sync_infer_model()
+    infer = lambda obs, greedy: act(infer_model, obs, greedy)  # noqa: E731
 
     def evaluate(it: int) -> dict:
+        torch.set_num_threads(play_threads)
         res = {}
         for opp in ("random", "greedy"):
             _, results = play(workers, infer, args.eval_games, opponent=opp, greedy=True, concurrency=args.concurrency)
@@ -125,9 +169,12 @@ def main() -> None:
             opponent = args.opponent
             if opponent == "mix":
                 opponent = ["self", "self", "greedy", "random"][it % 4]
+            torch.set_num_threads(play_threads)
             episodes, results = play(workers, infer, args.games, opponent=opponent, concurrency=args.concurrency)
             t_play = time.time() - t0
+            torch.set_num_threads(train_threads)
             stats = update(model, opt, episodes, cfg)
+            sync_infer_model()
             total_games += len(results)
             t_train = time.time() - t0 - t_play
             sp = summarize(results)

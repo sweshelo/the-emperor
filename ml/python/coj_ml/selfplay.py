@@ -1,18 +1,41 @@
 """Bun ワーカー（ml/src/worker.ts）を起動し、推論要求に応えながら試合を集める。
 
-ワーカーは複数起動でき、selectors で多重化する（ワーカー数 ≒ 使える CPU コア数）。
+ワーカーは複数起動でき、ワーカーごとの読み取りスレッドが共通のキューに流して多重化する
+（ワーカー数 ≒ 使える CPU コア数）。Windows の select はパイプを扱えないため selectors は使わない。
 推論時に (gid, seat) ごとの軌跡を保持し、試合終了時に報酬を付けて返す。
 """
 
 from __future__ import annotations
 
-import json
 import os
-import selectors
+import queue
 import subprocess
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
+
+try:
+    # 観測の JSON は大きく、読み込みが Python 側の処理時間の多くを占めるので、あれば高速な orjson を使う
+    import orjson
+
+    def _loads(b: bytes) -> Any:
+        return orjson.loads(b)
+
+    def _dumps_line(obj: Any) -> bytes:
+        return orjson.dumps(obj) + b"\n"
+
+    JSON_BACKEND = "orjson"
+except ImportError:
+    import json
+
+    def _loads(b: bytes) -> Any:
+        return json.loads(b)
+
+    def _dumps_line(obj: Any) -> bytes:
+        return (json.dumps(obj) + "\n").encode()
+
+    JSON_BACKEND = "json"
 
 ML_DIR = Path(__file__).resolve().parents[2]
 
@@ -35,6 +58,18 @@ class Episode:
     info: dict[str, Any] = field(default_factory=dict)
 
 
+# 読み取りスレッドからの通知。msg は受信したメッセージ、None はワーカーの終了、例外は解釈できなかった行
+Inbox = queue.Queue[tuple["Worker", dict[str, Any] | Exception | None]]
+
+
+def _unwrap(item: dict[str, Any] | Exception | None) -> dict[str, Any]:
+    if item is None:
+        raise RuntimeError("worker exited")
+    if isinstance(item, Exception):
+        raise item
+    return item
+
+
 class Worker:
     def __init__(self, seed: int, env: dict[str, str] | None = None):
         e = os.environ.copy()
@@ -48,39 +83,52 @@ class Worker:
             stdout=subprocess.PIPE,
             env=e,
         )
-        self._buf = b""
-        self._lines: list[bytes] = []
+        # 受信は専用スレッドで行い、通常は自分のキュー、play() 中は共通のキューに流す
+        self._lock = threading.Lock()
+        self._own: Inbox = queue.Queue()
+        self._sink: Inbox = self._own
+        self._reader = threading.Thread(target=self._read_loop, name=f"worker-reader-{seed}", daemon=True)
+        self._reader.start()
         hello = self.readline()
         if hello.get("t") != "hello":
             raise RuntimeError(f"unexpected hello: {hello}")
         self.dims: dict[str, Any] = hello["dims"]
         self.decks: list[str] = hello.get("decks", [])
 
-    def fileno(self) -> int:
+    def _read_loop(self) -> None:
         assert self.proc.stdout is not None
-        return self.proc.stdout.fileno()
+        for line in self.proc.stdout:
+            if not line.strip():
+                continue
+            item: dict[str, Any] | Exception
+            try:
+                item = _loads(line)
+            except ValueError as e:
+                item = RuntimeError(f"invalid worker output: {line[:200]!r} ({e})")
+            with self._lock:
+                self._sink.put((self, item))
+        with self._lock:
+            self._sink.put((self, None))
 
-    def pump(self) -> list[dict[str, Any]]:
-        """パイプから読めるだけ読み、完成した行をすべて返す。
-
-        selectors と Python のバッファ付き readline を混ぜると、
-        バッファ内に行が残ったまま select が待ち続けるため、生の fd から読む。
-        """
-        chunk = os.read(self.fileno(), 1 << 20)
-        if not chunk:
-            raise RuntimeError("worker exited")
-        self._buf += chunk
-        *lines, self._buf = self._buf.split(b"\n")
-        return [json.loads(l) for l in lines if l.strip()]
+    def route_to(self, sink: Inbox | None) -> None:
+        """受信先を切り替える。None で自分のキューに戻す。自分のキューに溜まっていた分は移す"""
+        target = self._own if sink is None else sink
+        with self._lock:
+            if self._sink is self._own and target is not self._own:
+                while True:
+                    try:
+                        target.put(self._own.get_nowait())
+                    except queue.Empty:
+                        break
+            self._sink = target
 
     def readline(self) -> dict[str, Any]:
-        while not self._lines:
-            self._lines.extend(json.dumps(m).encode() for m in self.pump())
-        return json.loads(self._lines.pop(0))
+        _, item = self._own.get()
+        return _unwrap(item)
 
     def send(self, obj: dict[str, Any]) -> None:
         assert self.proc.stdin is not None
-        self.proc.stdin.write((json.dumps(obj) + "\n").encode())
+        self.proc.stdin.write(_dumps_line(obj))
         self.proc.stdin.flush()
 
     def close(self) -> None:
@@ -103,8 +151,9 @@ def play(
     concurrency: int = 16,
 ) -> tuple[list[Episode], list[dict[str, Any]]]:
     """全ワーカーで試合を行い、(学習用エピソード, 試合結果一覧) を返す。"""
-    sel = selectors.DefaultSelector()
+    inbox: Inbox = queue.Queue()
     for w in workers:
+        w.route_to(inbox)
         w.send(
             {
                 "cmd": "play",
@@ -114,44 +163,62 @@ def play(
                 "greedy": greedy,
             }
         )
-        sel.register(w.fileno(), selectors.EVENT_READ, w)
 
     traj: dict[tuple[str, int], list[Step]] = {}
     episodes: list[Episode] = []
     results: list[dict[str, Any]] = []
 
-    def handle(w: Worker, msg: dict[str, Any]) -> None:
-        t = msg.get("t")
-        if t == "infer":
-            reqs = msg["reqs"]
-            res = infer([r["obs"] for r in reqs], [bool(r.get("greedy")) for r in reqs])
-            for r, out in zip(reqs, res):
-                traj.setdefault((r["gid"], r["seat"]), []).append(
-                    Step(r["obs"], out["a"], out["logp"], out["v"], r.get("aux") or [])
-                )
-            w.send({"t": "act", "res": [{"a": o["a"]} for o in res]})
-        elif t == "game":
-            results.append(msg)
-            gid = msg["gid"]
-            for seat in (0, 1):
-                steps = traj.pop((gid, seat), [])
-                if msg.get("error") or seat not in msg["modelSeats"] or not steps:
-                    continue
-                winner = msg["winner"]
-                reward = 0.0 if winner is None else (1.0 if winner == seat else -1.0)
-                episodes.append(Episode(steps, reward, {"gid": gid, "seat": seat}))
+    def run_infer(msgs: list[tuple[Worker, dict[str, Any]]]) -> None:
+        """溜まっている推論要求を（ワーカーをまたいで）1 回の推論にまとめ、ワーカーごとに送信順で返す。"""
+        reqs = [r for _, m in msgs for r in m["reqs"]]
+        res = infer([r["obs"] for r in reqs], [bool(r.get("greedy")) for r in reqs])
+        for r, out in zip(reqs, res):
+            traj.setdefault((r["gid"], r["seat"]), []).append(
+                Step(r["obs"], out["a"], out["logp"], out["v"], r.get("aux") or [])
+            )
+        i = 0
+        for w, m in msgs:
+            n = len(m["reqs"])
+            w.send({"t": "act", "res": [{"a": o["a"]} for o in res[i : i + n]]})
+            i += n
 
-    remaining = len(workers)
-    while remaining > 0:
-        for key, _ in sel.select():
-            w: Worker = key.data
-            for msg in w.pump():
-                if msg.get("t") == "done":
-                    sel.unregister(key.fileobj)
+    def on_game(msg: dict[str, Any]) -> None:
+        results.append(msg)
+        gid = msg["gid"]
+        for seat in (0, 1):
+            steps = traj.pop((gid, seat), [])
+            if msg.get("error") or seat not in msg["modelSeats"] or not steps:
+                continue
+            winner = msg["winner"]
+            reward = 0.0 if winner is None else (1.0 if winner == seat else -1.0)
+            episodes.append(Episode(steps, reward, {"gid": gid, "seat": seat}))
+
+    try:
+        remaining = len(workers)
+        while remaining > 0:
+            # 1 件届くまで待ち、その時点で溜まっている分もまとめて取り出す
+            batch = [inbox.get()]
+            while True:
+                try:
+                    batch.append(inbox.get_nowait())
+                except queue.Empty:
+                    break
+            pending: list[tuple[Worker, dict[str, Any]]] = []
+            for w, item in batch:
+                msg = _unwrap(item)
+                t = msg.get("t")
+                if t == "done":
                     remaining -= 1
-                else:
-                    handle(w, msg)
-    sel.close()
+                elif t == "infer":
+                    pending.append((w, msg))
+                elif t == "game":
+                    # 試合の終了は、その試合の推論要求がすべて応答済みになってから届くので先に処理してよい
+                    on_game(msg)
+            if pending:
+                run_infer(pending)
+    finally:
+        for w in workers:
+            w.route_to(None)
     return episodes, results
 
 

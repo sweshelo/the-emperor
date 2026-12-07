@@ -43,7 +43,7 @@ def main() -> None:
     ap.add_argument("--out", default=None, help="勝率推移を JSON で保存するパス")
     args = ap.parse_args()
 
-    ck = torch.load(args.ckpt, weights_only=False)
+    ck = torch.load(args.ckpt, weights_only=False, map_location="cpu")
     dims = Dims.from_json(ck["dims"])
     # 解析に使うワーカーの観測フォーマットと一致しているかは Worker 起動後に確認する
     a = ck.get("args", {})
@@ -79,7 +79,7 @@ def main() -> None:
         dump.append({"gid": ep.info["gid"], "seat": ep.info["seat"], "reward": ep.reward, "values": values,
                      "actions": [describe(s.obs, s.a) for s in ep.steps]})
     if args.out:
-        Path(args.out).write_text(json.dumps(dump, ensure_ascii=False))
+        Path(args.out).write_text(json.dumps(dump, ensure_ascii=False), encoding="utf-8")
 
 
 if __name__ == "__main__":

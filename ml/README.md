@@ -23,7 +23,16 @@ bun run ml:setup          # the-fool の依存と PyTorch を入れる
 bun run ml:test           # ヘッドレス試合が最後まで進むか確認
 ```
 
-GPU は不要です（モデルが小さいので CPU で回ります）。PyTorch は CPU 版で十分です。
+GPU は必須ではありませんが、あれば PPO 更新が大幅に速くなります（RTX 3060 で 1.2 万サンプルの更新が CPU 約 70 秒 → 約 5 秒）。
+CUDA 版の PyTorch は別の venv に入れるのが安全です（学習中に既存の torch を入れ替えると壊れます）:
+
+```sh
+python -m venv ml/.venv-cuda
+ml/.venv-cuda/Scripts/python -m pip install numpy torch --index-url https://download.pytorch.org/whl/cu130   # Linux は ml/.venv-cuda/bin/python
+```
+
+`train.py` は `--device auto`（既定）で CUDA があれば学習に使います。自己対戦中の推論は 1 回あたりの局面数が少ないため
+`--infer-device cpu`（既定）にしています。GPU で保存したチェックポイントも CPU 版の torch で読めます。
 
 ## 使い方
 
@@ -33,6 +42,9 @@ bun run ml:bench 200 16 greedy random      # [試合数] [同時試合数] [A] [
 
 # 学習（ワーカー数 ≒ CPU コア数）
 python3 ml/python/train.py --iters 100 --workers 4 --games 32 --opponent mix --out ml/runs/exp1
+
+# ワーカー数・推論デバイス・PyTorch スレッド数の比較（学習を止めて CPU が空いている状態で）
+python3 ml/python/bench.py --workers 4,8,12 --infer-device cpu,cuda --torch-threads 0,2,4 --ckpt ml/runs/exp1/latest.pt
 
 # 学習済みモデルの解析（勝率推移と悪手候補）
 python3 ml/python/analyze.py --ckpt ml/runs/exp1/latest.pt --games 4 --opponent greedy

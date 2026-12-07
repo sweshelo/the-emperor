@@ -39,7 +39,10 @@ drop role coj_ml_reader;
 | プロビジョニングモデル | **標準**（Spot は中断時に自動再起動しないため、無人運用では非推奨） |
 | ブートディスク | Debian 12、20GB |
 | 詳細オプション → 管理 → 自動化（起動スクリプト） | `ml/cloud/gce-startup.sh` の中身を貼り付け |
-| 詳細オプション → 管理 → メタデータ | `supabase-db-url` = 手順1の URI、`hours` = `20` |
+| 詳細オプション → 管理 → メタデータ | `supabase-db-url` = 手順1の URI、`hours` = `20`（任意で `workers`、`games`、`branch`） |
+
+ワーカー数は既定で 12（14 vCPU 未満なら vCPU-1）です。推論を担う Python 側が 12 前後で頭打ちになるため、
+32 vCPU にしても自己対戦は速くなりません（GPU のない VM では PPO 更新だけが速くなります）。
 
 作成すると数分でセットアップが終わり、学習が始まります。
 `hours` を過ぎると学習を終えて VM が自動停止します（停止後はディスク代のみ）。
@@ -51,11 +54,12 @@ drop role coj_ml_reader;
 ```sh
 sudo pkill -f train.py          # 走っている学習を止める（latest.pt は残る）
 cd /opt/coj/the-emperor
-sudo git fetch --depth 1 origin feat/ml-obs-v2:feat/ml-obs-v2 && sudo git checkout feat/ml-obs-v2
-sudo bash ml/cloud/gce-startup.sh
+B=main                          # 学習に使うブランチ
+sudo git fetch --depth 1 origin "$B:$B" && sudo git checkout "$B"
+sudo BRANCH="$B" HOURS=1 bash ml/cloud/gce-startup.sh   # HOURS 時間学習して VM を停止
 ```
 
-メタデータ `branch` に別のブランチを書いている場合は、`feat/ml-obs-v2` に直すか削除してください。
+環境変数 `BRANCH` / `HOURS` / `WORKERS` / `GAMES` はメタデータより優先されます。
 次回以降の起動（Spot の再開を含む）でも v4 を続けるには、メタデータの起動スクリプトも
 `ml/cloud/gce-startup.sh` の最新の中身に貼り替えてください。
 

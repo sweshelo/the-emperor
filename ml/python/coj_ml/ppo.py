@@ -9,14 +9,14 @@
 
 from __future__ import annotations
 
-import random
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .model import PolicyValueNet, collate
+from .model import PolicyValueNet, collate, model_device
 from .selfplay import Episode
 
 
@@ -50,35 +50,81 @@ def compute_gae(ep: Episode, gamma: float, lam: float) -> tuple[list[float], lis
     return adv, ret
 
 
+# collate の出力のうち、エンティティ軸・候補軸を持つもの（ミニバッチごとに必要な長さまで切り詰める）
+_ENTITY_KEYS = ("eid", "fid", "ef", "emask")
+_CAND_KEYS = ("cf", "cref", "cref2", "cmask")
+
+
 def update(
     model: PolicyValueNet,
     opt: torch.optim.Optimizer,
     episodes: list[Episode],
     cfg: PPOConfig,
 ) -> dict[str, Any]:
-    samples = []
+    """PPO 更新。モデルが置かれたデバイスで学習する。
+
+    観測は最初に一度だけまとめてテンソル化してデバイスに置き、
+    エポック・ミニバッチはインデックスで切り出す（同じ観測を何度もテンソル化しない）。
+    """
+    dev = model_device(model)
+    obs: list[dict[str, Any]] = []
+    acts: list[int] = []
+    old_logps: list[float] = []
+    advs_l: list[float] = []
+    rets_l: list[float] = []
+    auxs: list[list[int]] = []
     for ep in episodes:
         adv, ret = compute_gae(ep, cfg.gamma, cfg.lam)
         for s, a_, r_ in zip(ep.steps, adv, ret):
-            samples.append((s.obs, s.a, s.logp, a_, r_, s.aux))
-    if not samples:
+            obs.append(s.obs)
+            acts.append(s.a)
+            old_logps.append(s.logp)
+            advs_l.append(a_)
+            rets_l.append(r_)
+            auxs.append(s.aux)
+    N = len(obs)
+    if N == 0:
         return {}
 
-    advs = torch.tensor([s[3] for s in samples])
-    mean, std = advs.mean(), advs.std() + 1e-8
+    data = collate(obs, dev)
+    elen = torch.tensor([max(1, len(o["eid"])) for o in obs], device=dev)
+    clen = torch.tensor([max(1, len(o["cf"])) for o in obs], device=dev)
+    a_all = torch.tensor(acts, device=dev)
+    old_logp_all = torch.tensor(old_logps, device=dev)
+    adv_all = torch.tensor(advs_l, device=dev)
+    adv_all = (adv_all - adv_all.mean()) / (adv_all.std() + 1e-8)
+    ret_all = torch.tensor(rets_l, device=dev)
+    # 補助課題の正解（相手の非公開カードの ID 一覧）を -1 埋めの表にしておく
+    K = max(1, max(len(x) for x in auxs))
+    aux_np = np.full((N, K), -1, dtype=np.int64)
+    for i, x in enumerate(auxs):
+        if x:
+            aux_np[i, : len(x)] = x
+    aux_idx = torch.from_numpy(aux_np).to(dev)
+    has_aux_all = aux_idx[:, 0] >= 0
+    vocab = model.dims.vocab
 
     model.train()
-    stats = {"policy_loss": 0.0, "value_loss": 0.0, "entropy": 0.0, "clipfrac": 0.0,
-             "aux_loss": 0.0, "aux_recall10": 0.0, "n": 0}
+    sums = torch.zeros(6, device=dev)  # policy, value, entropy, clipfrac, aux_loss, aux_recall10
+    n_mb = 0
     for _ in range(cfg.epochs):
-        random.shuffle(samples)
-        for i in range(0, len(samples), cfg.batch_size):
-            mb = samples[i : i + cfg.batch_size]
-            b = collate([m[0] for m in mb])
-            a = torch.tensor([m[1] for m in mb])
-            old_logp = torch.tensor([m[2] for m in mb])
-            adv = (torch.tensor([m[3] for m in mb]) - mean) / std
-            ret = torch.tensor([m[4] for m in mb])
+        perm = torch.randperm(N, device=dev)
+        for i in range(0, N, cfg.batch_size):
+            idx = perm[i : i + cfg.batch_size]
+            E = int(elen[idx].max())
+            C = int(clen[idx].max())
+            b = {}
+            for k, v in data.items():
+                v = v[idx]
+                if k in _ENTITY_KEYS:
+                    v = v[:, :E]
+                elif k in _CAND_KEYS:
+                    v = v[:, :C]
+                b[k] = v
+            a = a_all[idx]
+            old_logp = old_logp_all[idx]
+            adv = adv_all[idx]
+            ret = ret_all[idx]
 
             logits, value, hidden = model.forward_all(b)
             logp_all = F.log_softmax(logits, dim=-1)
@@ -90,36 +136,33 @@ def update(
             pl = -torch.min(ratio * adv, ratio.clamp(1 - cfg.clip, 1 + cfg.clip) * adv).mean()
             vl = F.mse_loss(value, ret)
             # 補助課題: 相手の非公開カードの多ラベル分類（正解はシミュレータが知っている）
-            target = torch.zeros_like(hidden)
-            has_aux = torch.zeros(len(mb), dtype=torch.bool)
-            for j, m in enumerate(mb):
-                if m[5]:
-                    target[j, torch.tensor(m[5])] = 1.0
-                    has_aux[j] = True
-            if has_aux.any():
-                al = F.binary_cross_entropy_with_logits(hidden[has_aux], target[has_aux])
+            has_aux = has_aux_all[idx]
+            if bool(has_aux.any()):
+                ai = aux_idx[idx][has_aux]
+                valid = (ai >= 0).to(hidden.dtype)
+                h = hidden[has_aux]
+                target = torch.zeros(h.size(0), vocab, device=dev, dtype=hidden.dtype)
+                target.scatter_add_(1, ai.clamp(min=0), valid).clamp_(max=1.0)
+                al = F.binary_cross_entropy_with_logits(h, target)
                 with torch.no_grad():
-                    top = hidden[has_aux].topk(10, dim=-1).indices
-                    hit = target[has_aux].gather(1, top).sum(-1)
-                    recall = (hit / target[has_aux].sum(-1).clamp(min=1)).mean()
+                    top = h.topk(10, dim=-1).indices
+                    hit = target.gather(1, top).sum(-1)
+                    recall = (hit / target.sum(-1).clamp(min=1)).mean()
             else:
-                al = torch.zeros(())
-                recall = torch.zeros(())
+                al = torch.zeros((), device=dev)
+                recall = torch.zeros((), device=dev)
             loss = pl + cfg.value_coef * vl - cfg.entropy_coef * entropy + cfg.aux_coef * al
 
-            opt.zero_grad()
+            opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
             opt.step()
 
-            stats["policy_loss"] += float(pl.detach())
-            stats["value_loss"] += float(vl.detach())
-            stats["entropy"] += float(entropy.detach())
-            stats["clipfrac"] += float(((ratio - 1).abs() > cfg.clip).float().mean())
-            stats["aux_loss"] += float(al.detach())
-            stats["aux_recall10"] += float(recall)
-            stats["n"] += 1
-    n = max(stats.pop("n"), 1)
-    out = {k: v / n for k, v in stats.items()}
-    out["samples"] = len(samples)
+            with torch.no_grad():
+                clipfrac = ((ratio - 1).abs() > cfg.clip).float().mean()
+                sums += torch.stack([pl, vl, entropy, clipfrac, al, recall]).detach()
+            n_mb += 1
+    keys = ("policy_loss", "value_loss", "entropy", "clipfrac", "aux_loss", "aux_recall10")
+    out: dict[str, Any] = dict(zip(keys, (sums / max(n_mb, 1)).cpu().tolist()))
+    out["samples"] = N
     return out
