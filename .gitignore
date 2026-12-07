@@ -42,3 +42,4 @@ __pycache__/
 *.pt
 ml/data/
 ml/cards/code-features.json
+ml/cards/text-features.json
