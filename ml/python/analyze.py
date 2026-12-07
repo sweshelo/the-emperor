@@ -47,7 +47,7 @@ def main() -> None:
     dims = Dims.from_json(ck["dims"])
     # 解析に使うワーカーの観測フォーマットと一致しているかは Worker 起動後に確認する
     a = ck.get("args", {})
-    model = PolicyValueNet(dims, d=a.get("d", 64), layers=a.get("layers", 2))
+    model = PolicyValueNet(dims, d=a.get("d", 64), layers=a.get("layers", 2), text_dim=ck.get("text_dim", 0))
     model.load_state_dict(ck["model"])
 
     w = Worker(seed=12345)

@@ -22,6 +22,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from coj_ml.cards import DEFAULT_CARDS, DEFAULT_EMB, load_card_tables  # noqa: E402
 from coj_ml.model import Dims, PolicyValueNet, act  # noqa: E402
 from coj_ml.ppo import PPOConfig, update  # noqa: E402
 from coj_ml.selfplay import Worker, play, summarize  # noqa: E402
@@ -44,6 +45,11 @@ def main() -> None:
     ap.add_argument("--d", type=int, default=64)
     ap.add_argument("--layers", type=int, default=2)
     ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--cards", default=str(DEFAULT_CARDS), help="カードの特徴表（なければ自動で書き出す）")
+    ap.add_argument("--card-emb", default=str(DEFAULT_EMB), help="テキスト埋め込み（embed_cards.py の出力）")
+    ap.add_argument("--no-text", action="store_true", help="テキスト埋め込みを使わない")
+    ap.add_argument("--require-text", action="store_true", help="テキスト埋め込みがなければ中止する")
+    ap.add_argument("--id-dropout", type=float, default=0.15, help="学習中にカードIDを不明に置き換える確率")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -62,7 +68,15 @@ def main() -> None:
     run_salt = int(time.time()) % 100000
     workers = [Worker(seed=args.seed * 1000 + run_salt * 100 + i + 1) for i in range(args.workers)]
     dims = Dims.from_json(workers[0].dims)
-    model = PolicyValueNet(dims, d=args.d, layers=args.layers)
+    struct, text, card_meta = load_card_tables(
+        workers[0].dims, Path(args.cards), None if args.no_text else Path(args.card_emb)
+    )
+    if args.require_text and text is None:
+        raise SystemExit(f"テキスト埋め込み {args.card_emb} がありません（python ml/python/embed_cards.py で作成）")
+    text_dim = 0 if text is None else int(text.shape[1])
+    print(f"cards: 構造化 {card_meta['struct_sources']} テキスト {card_meta['text']}", flush=True)
+    model = PolicyValueNet(dims, d=args.d, layers=args.layers, text_dim=text_dim, id_dropout=args.id_dropout)
+    model.set_card_tables(struct, text)
     cfg = PPOConfig(lr=args.lr)
     opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
     start = 0
@@ -74,13 +88,17 @@ def main() -> None:
                 f"チェックポイントの入力次元が現在の観測と一致しません（{ck.get('dims')} != {workers[0].dims}）。"
                 " 観測フォーマットが変わっているため、別の --out で学習し直してください。"
             )
+        if ck.get("text_dim", 0) != text_dim:
+            raise SystemExit(f"チェックポイントのテキスト埋め込み次元 {ck.get('text_dim', 0)} != 現在 {text_dim}。")
         model.load_state_dict(ck["model"])
+        # 表は最新の特徴表で上書き（LLM 出力の修正を反映。形が同じなら学習済みの射影はそのまま使える）
+        model.set_card_tables(struct, text)
         opt.load_state_dict(ck["opt"])
         start = ck["iter"] + 1
         total_games = ck.get("total_games", 0)
 
     (out / "config.json").write_text(
-        json.dumps({"args": vars(args), "dims": workers[0].dims, "decks": workers[0].decks, "ppo": cfg.__dict__}, ensure_ascii=False, indent=2)
+        json.dumps({"args": vars(args), "dims": workers[0].dims, "cards": card_meta, "decks": workers[0].decks, "ppo": cfg.__dict__}, ensure_ascii=False, indent=2)
     )
     metrics = (out / "metrics.jsonl").open("a")
     infer = lambda obs, greedy: act(model, obs, greedy)  # noqa: E731
@@ -136,7 +154,7 @@ def main() -> None:
             print(line, flush=True)
             metrics.write(json.dumps(rec, ensure_ascii=False) + "\n")
             metrics.flush()
-            ck = {"model": model.state_dict(), "opt": opt.state_dict(), "iter": it, "total_games": total_games, "dims": workers[0].dims, "args": vars(args)}
+            ck = {"model": model.state_dict(), "opt": opt.state_dict(), "iter": it, "total_games": total_games, "dims": workers[0].dims, "text_dim": text_dim, "cards": card_meta, "args": vars(args)}
             torch.save(ck, out / "latest.pt")
             if (it + 1) % args.eval_every == 0:
                 torch.save(ck, out / f"ckpt_{it:04d}.pt")

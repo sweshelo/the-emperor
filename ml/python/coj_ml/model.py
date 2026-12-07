@@ -2,7 +2,10 @@
 
 構成（会話で検討した「共有エンコーダ＋文脈トークン＋ポインタ型スコアリング＋価値ヘッド1本」）:
 
-  エンティティ（カード） = カードID埋め込み + 特徴量射影
+  エンティティ（カード） = カードID埋め込み + 構造化効果の射影 + テキスト埋め込みの射影 + 盤面特徴量の射影
+  （v4）構造化効果・テキスト埋め込みはカードごとの固定表（バッファ）を fid で引く。
+        学習中は一定確率で ID を「不明」に置き換え（ID ドロップアウト）、
+        ID だけで丸暗記せず効果・テキストからも判断できるようにする（新カードへの汎化）。
   [状態トークン, エンティティ...] → Transformer エンコーダ
   状態トークン = 盤面特徴量 + 文脈（main / unit / block / intercept / mulligan ...）
   候補スコア = MLP([状態, 候補特徴, 候補が指すカードのトークン])
@@ -19,6 +22,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+UNKNOWN_CARD = 1
+
+
 @dataclass
 class Dims:
     vocab: int
@@ -26,6 +32,7 @@ class Dims:
     global_: int
     candidate: int
     contexts: int
+    card_struct: int = 0
 
     @staticmethod
     def from_json(d: dict[str, Any]) -> "Dims":
@@ -35,6 +42,7 @@ class Dims:
             global_=d["global"],
             candidate=d["candidate"],
             contexts=d["contexts"],
+            card_struct=d.get("cardStruct", 0),
         )
 
 
@@ -43,10 +51,24 @@ def mlp(i: int, h: int, o: int) -> nn.Sequential:
 
 
 class PolicyValueNet(nn.Module):
-    def __init__(self, dims: Dims, d: int = 64, layers: int = 2, heads: int = 4):
+    def __init__(
+        self,
+        dims: Dims,
+        d: int = 64,
+        layers: int = 2,
+        heads: int = 4,
+        text_dim: int = 0,
+        id_dropout: float = 0.0,
+    ):
         super().__init__()
         self.dims = dims
+        self.id_dropout = id_dropout
         self.card_emb = nn.Embedding(dims.vocab, d, padding_idx=0)
+        # v4: カードごとの固定表（チェックポイントに含まれるので推論時も同じ表を使う）
+        self.register_buffer("struct_table", torch.zeros(dims.vocab, dims.card_struct))
+        self.register_buffer("text_table", torch.zeros(dims.vocab, text_dim))
+        self.struct_proj = nn.Linear(dims.card_struct, d) if dims.card_struct else None
+        self.text_proj = nn.Linear(text_dim, d) if text_dim else None
         self.ent_proj = nn.Linear(dims.entity, d)
         self.glob = mlp(dims.global_, d, d)
         self.ctx_emb = nn.Embedding(dims.contexts, d)
@@ -60,13 +82,35 @@ class PolicyValueNet(nn.Module):
         # v3: 補助課題「相手の非公開カード（未判明の手札・伏せトリガー）に各カードが含まれるか」
         self.hidden_head = mlp(d, d, dims.vocab)
 
+    def set_card_tables(self, struct: torch.Tensor | None, text: torch.Tensor | None) -> None:
+        if struct is not None:
+            if struct.shape != self.struct_table.shape:
+                raise ValueError(f"構造化効果の表の形 {tuple(struct.shape)} != {tuple(self.struct_table.shape)}")
+            self.struct_table.copy_(struct)
+        if text is not None:
+            if text.shape != self.text_table.shape:
+                raise ValueError(f"テキスト埋め込みの表の形 {tuple(text.shape)} != {tuple(self.text_table.shape)}")
+            self.text_table.copy_(text)
+
+    def card_repr(self, eid: torch.Tensor, fid: torch.Tensor) -> torch.Tensor:
+        """カードの表現 = ID 埋め込み + 構造化効果 + テキスト埋め込み"""
+        if self.training and self.id_dropout > 0:
+            drop = (torch.rand(eid.shape, device=eid.device) < self.id_dropout) & (eid > 0)
+            eid = eid.masked_fill(drop, UNKNOWN_CARD)
+        x = self.card_emb(eid)
+        if self.struct_proj is not None:
+            x = x + self.struct_proj(self.struct_table[fid])
+        if self.text_proj is not None:
+            x = x + self.text_proj(self.text_table[fid])
+        return x
+
     def forward(self, b: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
         logits, value, _ = self.forward_all(b)
         return logits, value
 
     def forward_all(self, b: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """方策ロジット・価値・補助課題（相手の非公開カード予測）のロジットを返す。"""
-        ent = self.card_emb(b["eid"]) + self.ent_proj(b["ef"])  # [B,E,d]
+        ent = self.card_repr(b["eid"], b["fid"]) + self.ent_proj(b["ef"])  # [B,E,d]
         state_tok = (self.glob(b["g"]) + self.ctx_emb(b["ctx"])).unsqueeze(1)  # [B,1,d]
         x = torch.cat([state_tok, ent], dim=1)
         pad = torch.cat([torch.zeros_like(b["emask"][:, :1]), b["emask"]], dim=1)
@@ -102,6 +146,7 @@ def collate(obs_list: list[dict[str, Any]], device: str = "cpu") -> dict[str, to
         fe = next((len(o["ef"][0]) for o in obs_list if o["ef"]), 1)
 
     eid = torch.zeros(B, E, dtype=torch.long)
+    fid = torch.zeros(B, E, dtype=torch.long)
     ef = torch.zeros(B, E, fe)
     emask = torch.ones(B, E, dtype=torch.bool)
     g = torch.zeros(B, fg)
@@ -116,6 +161,7 @@ def collate(obs_list: list[dict[str, Any]], device: str = "cpu") -> dict[str, to
         n = len(o["eid"])
         if n:
             eid[i, :n] = torch.tensor(o["eid"])
+            fid[i, :n] = torch.tensor(o.get("fid", o["eid"]))
             ef[i, :n] = torch.tensor(o["ef"])
             emask[i, :n] = False
         g[i] = torch.tensor(o["g"])
@@ -125,7 +171,7 @@ def collate(obs_list: list[dict[str, Any]], device: str = "cpu") -> dict[str, to
         cref[i, :m] = torch.tensor(o["cref"])
         cref2[i, :m] = torch.tensor(o.get("cref2", [-1] * m))
         cmask[i, :m] = False
-    out = dict(eid=eid, ef=ef, emask=emask, g=g, ctx=ctx, cf=cf, cref=cref, cref2=cref2, cmask=cmask, src=src)
+    out = dict(eid=eid, fid=fid, ef=ef, emask=emask, g=g, ctx=ctx, cf=cf, cref=cref, cref2=cref2, cmask=cmask, src=src)
     return {k: v.to(device) for k, v in out.items()}
 
 

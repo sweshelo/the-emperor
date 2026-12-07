@@ -3,7 +3,9 @@ import { describe, expect, test } from 'bun:test';
 import { runGame } from '../src/game';
 import { GreedyAgent, RandomAgent } from '../src/agents';
 import { generateDeckPool, loadDeckPool } from '../src/decks';
-import { DIMS } from '../src/encode';
+import { DIMS, VOCAB_SIZE } from '../src/encode';
+import { buildCardTable } from '../src/card-features';
+import { CARD_TEXT_DIM } from '../src/card-text';
 
 const pool = generateDeckPool(1);
 
@@ -41,6 +43,8 @@ describe('headless game', () => {
           req.obs.ef.forEach(f => expect(f.length).toBe(DIMS.entity));
           req.obs.cf.forEach(f => expect(f.length).toBe(DIMS.candidate));
           expect(req.obs.cref.length).toBe(req.n);
+          // v4: 特徴表の行（fid）は ID 埋め込み（eid）と同じ長さで、伏せ対象がなければ同じ値
+          expect(req.obs.fid).toEqual(req.obs.eid);
           checked = true;
           return { index: req.n - 1 };
         },
@@ -153,5 +157,20 @@ describe('knowledge and auxiliary labels (v3)', () => {
     };
     await runGame([a, b], [spy, spy]);
     expect(violated).toBe(false);
+  });
+});
+
+describe('card table (v4)', () => {
+  test('特徴表は語彙と同じ行数で、ほぼ全カードが LLM の構造化効果を持つ', () => {
+    const t = buildCardTable();
+    expect(t.struct.length).toBe(VOCAB_SIZE);
+    t.struct.forEach(r => expect(r.length).toBe(CARD_TEXT_DIM));
+    expect(DIMS.cardStruct).toBe(CARD_TEXT_DIM);
+    const llm = t.rows.filter(r => r.source === 'llm').length;
+    expect(llm).toBeGreaterThan(1600);
+    // テキストのあるカードの構造化効果はゼロではない
+    for (const r of t.rows) {
+      if (r.text.trim()) expect(t.struct[r.index]?.some(v => v !== 0)).toBe(true);
+    }
   });
 });

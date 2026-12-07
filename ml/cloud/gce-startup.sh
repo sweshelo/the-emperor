@@ -18,7 +18,9 @@ HOURS=${HOURS:-$(meta hours || echo 20)}
 BRANCH=$(meta branch || echo feat/ml-obs-v2)
 SHUTDOWN=$(meta shutdown-after || echo 1)
 # 観測フォーマットごとに出力先を分ける（v1 のチェックポイントからは再開できない）
-OUT=${OUT:-ml/runs/cloud-v2}
+OUT=${OUT:-ml/runs/cloud-v4}
+# テキスト埋め込み: st（事前学習済みモデル）/ hash（簡易版）/ none（使わない）
+TEXT_BACKEND=${TEXT_BACKEND:-$(meta text-backend || echo st)}
 WORK=/opt/coj
 LOG=/var/log/coj-train.log
 REPO=$WORK/the-emperor
@@ -42,6 +44,27 @@ fi
 
 cd "$REPO"
 export PATH=/usr/local/bin:$PATH
+# 既にセットアップ済みの VM でも最新のブランチで学習する
+if [ "$(git rev-parse --abbrev-ref HEAD)" != "$BRANCH" ]; then
+  git fetch --depth 1 origin "$BRANCH:$BRANCH" && git checkout -q "$BRANCH"
+fi
+git pull -q --ff-only origin "$BRANCH" || say "git pull failed (続行)"
+git submodule update --init --depth 1 suit the-fool >/dev/null 2>&1 || true
+
+# カードの特徴表（構造化効果）とテキスト埋め込み
+bun run ml/tools/export-cards.ts 2>&1 | tee -a "$LOG" > /dev/ttyS0
+TEXT_FLAG=""
+if [ "$TEXT_BACKEND" = "none" ]; then
+  TEXT_FLAG="--no-text"
+elif [ ! -f ml/cards/cards-emb.npy ]; then
+  if [ "$TEXT_BACKEND" = "st" ]; then
+    "$WORK/venv/bin/pip" install -q sentence-transformers >/dev/null 2>&1
+    "$WORK/venv/bin/python" ml/python/embed_cards.py --backend st 2>&1 | tail -3 | tee -a "$LOG" > /dev/ttyS0 \
+      || say "text embedding (st) failed"
+  fi
+  [ -f ml/cards/cards-emb.npy ] || "$WORK/venv/bin/python" ml/python/embed_cards.py --backend hash 2>&1 | tee -a "$LOG" > /dev/ttyS0
+fi
+
 DECKS_FROM=${DECKS_FROM:-}
 RANKING_FROM=${RANKING_FROM:-}
 if [ ! -f ml/data/pool.json ]; then
@@ -68,7 +91,7 @@ ${ML_DECKS:+export ML_DECKS="$ML_DECKS"}
 "$WORK/venv/bin/python" -u ml/python/train.py \\
   --iters 100000 --workers 0 --games 32 --concurrency 16 \\
   --opponent mix --eval-every 20 --eval-games 10 \\
-  --out $OUT --auto-resume --hours "$HOURS" 2>&1 | tee -a "$LOG" > /dev/ttyS0
+  --out $OUT --auto-resume --hours "$HOURS" $TEXT_FLAG 2>&1 | tee -a "$LOG" > /dev/ttyS0
 echo "[coj] train finished" | tee -a "$LOG" > /dev/ttyS0
 if [ "$SHUTDOWN" = "1" ]; then shutdown -h now; fi
 SCRIPT

@@ -44,16 +44,38 @@ drop role coj_ml_reader;
 作成すると数分でセットアップが終わり、学習が始まります。
 `hours` を過ぎると学習を終えて VM が自動停止します（停止後はディスク代のみ）。
 
+### 既存の VM で新しい観測（v4）の学習に切り替える
+
+起動スクリプトは毎回ブランチの最新を取り込みます。v1 の学習を止めて v4 を始めるには:
+
+```sh
+sudo pkill -f train.py          # 走っている学習を止める（latest.pt は残る）
+sudo google_metadata_script_runner startup   # 起動スクリプトをもう一度実行
+```
+
+v4 は出力先が `cloud-v4` に分かれるので、v1/v2 のチェックポイントは上書きされません。
+
+起動時に次を自動で行います（学習ログの先頭 `cards:` 行で確認できます）。
+
+1. `ml/tools/export-cards.ts` でカードの特徴表（構造化効果。Haiku の出力、なければルールベース）を書き出す
+2. `ml/python/embed_cards.py` でカードテキストの埋め込みを作る（初回のみ。多言語文章埋め込み
+   `intfloat/multilingual-e5-small` をダウンロード）
+
+メタデータ `text-backend` で埋め込みを選べます: `st`（既定）/ `hash`（ダウンロード不要の簡易版）/ `none`（使わない）。
+
+新カードへの汎化を測りたいときは、環境変数 `ML_HOLDOUT_CARDS=1-0-001,1-0-002,...` で指定したカードの
+ID 埋め込みを使わず（構造化効果とテキストだけで表す）に学習・評価できます。
+
 ## 3. 進捗を見る
 
 - **スマホから**: インスタンス詳細 → 「ログ」→ **シリアルポート 1（コンソール）** に `[iter ...]` 行が流れます
 - **SSH できるとき**: `sudo tail -f /var/log/coj-train.log`
-- 出力は VM の `/opt/coj/the-emperor/ml/runs/cloud-v2/`（`latest.pt`, `metrics.jsonl`）
+- 出力は VM の `/opt/coj/the-emperor/ml/runs/cloud-v4/`（`latest.pt`, `metrics.jsonl`）
 
 ## 4. 結果を取り出す（PC に戻ってから）
 
 ```sh
-gcloud compute scp --recurse <VM名>:/opt/coj/the-emperor/ml/runs/cloud-v2 ./runs-cloud --zone <ゾーン>
+gcloud compute scp --recurse <VM名>:/opt/coj/the-emperor/ml/runs/cloud-v4 ./runs-cloud --zone <ゾーン>
 ```
 
 VM が停止済みなら一度起動してから取り出してください（起動スクリプトは学習を再開しますが、

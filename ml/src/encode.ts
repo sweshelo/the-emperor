@@ -10,15 +10,31 @@ import { Card, Intercept, Unit } from '@/package/core/class/card';
 import type { KeywordEffect } from '@/submodule/suit/types';
 import { cardEvents, commonEvents, internalEvents } from '@/game-data/effects/schema/events';
 import type { Knowledge } from './knowledge';
+import { CARD_TEXT_DIM } from './card-text';
 
 /** 観測フォーマットのバージョン。入力の形を変えたら上げる（古いチェックポイントとの取り違え防止） */
-export const OBS_VERSION = 3;
+export const OBS_VERSION = 4;
 
 /** カードIDの語彙。0 はパディング、1 は「不明（伏せカード）」 */
-const vocabIds = [...catalog.keys()].sort();
-const vocab = new Map<string, number>(vocabIds.map((id, i) => [id, i + 2]));
-export const VOCAB_SIZE = vocabIds.length + 2;
+export const VOCAB_IDS = [...catalog.keys()].sort();
+const vocab = new Map<string, number>(VOCAB_IDS.map((id, i) => [id, i + 2]));
+export const VOCAB_SIZE = VOCAB_IDS.length + 2;
 export const UNKNOWN_CARD = 1;
+/** 語彙の指紋。カードが増減したらチェックポイントと取り違えないよう次元情報に含める */
+export const VOCAB_HASH = Bun.hash(VOCAB_IDS.join(',')).toString(16);
+
+/**
+ * v4: 「カードIDを伏せる」カード。新カードへの汎化を測るため、指定したカードはID埋め込みを使わず
+ * 構造化効果とテキストだけで表す（eid は不明扱い、fid は本来の行）。
+ * ML_HOLDOUT_CARDS にカンマ区切りの ID を指定する。
+ */
+const HOLDOUT = new Set(
+  (process.env.ML_HOLDOUT_CARDS ?? '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean)
+);
+export const holdoutCards = (): ReadonlySet<string> => HOLDOUT;
 
 export const ZONES = [
   'myHand',
@@ -95,7 +111,10 @@ export interface Observation {
   /** 盤面全体の特徴量 */
   g: number[];
   /** エンティティのカードID（語彙インデックス） */
+  /** ID 埋め込み用のインデックス（伏せ対象のカードは不明扱い） */
   eid: number[];
+  /** 特徴表（構造化効果・テキスト埋め込み）の行。伏せ対象でも本来のカードを指す */
+  fid: number[];
   /** エンティティの特徴量 */
   ef: number[][];
   /** 候補ごとの特徴量 */
@@ -168,6 +187,7 @@ const SOURCE_FLAG = ENTITY_DIM - 1;
 
 export class ObservationBuilder {
   private eid: number[] = [];
+  private fid: number[] = [];
   private ef: number[][] = [];
   private index = new Map<string, number>();
 
@@ -227,7 +247,9 @@ export class ObservationBuilder {
     if (existing !== undefined) return existing;
     if (this.eid.length >= MAX_ENTITIES) return -1;
     const i = this.eid.length;
-    this.eid.push(vocab.get(card.catalogId) ?? UNKNOWN_CARD);
+    const row = vocab.get(card.catalogId) ?? UNKNOWN_CARD;
+    this.eid.push(HOLDOUT.has(card.catalogId) ? UNKNOWN_CARD : row);
+    this.fid.push(row);
     this.ef.push(entityFeatures(card, zone, count));
     this.index.set(key, i);
     return i;
@@ -249,6 +271,7 @@ export class ObservationBuilder {
     if (this.eid.length >= MAX_ENTITIES) return;
     this.index.set(id, this.eid.length);
     this.eid.push(UNKNOWN_CARD);
+    this.fid.push(UNKNOWN_CARD);
     this.ef.push(entityFeatures(undefined, zone));
   }
 
@@ -320,6 +343,7 @@ export class ObservationBuilder {
       g: [...this.globals(), ...promptGlobals],
       src,
       eid: this.eid,
+      fid: this.fid,
       ef: this.ef,
       cf,
       cref,
@@ -331,6 +355,8 @@ export class ObservationBuilder {
 export const DIMS = {
   obsVersion: OBS_VERSION,
   vocab: VOCAB_SIZE,
+  vocabHash: VOCAB_HASH,
+  cardStruct: CARD_TEXT_DIM,
   entity: ENTITY_DIM,
   global: GLOBAL_DIM,
   candidate: CANDIDATE_DIM,
