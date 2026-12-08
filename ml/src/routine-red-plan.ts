@@ -11,7 +11,18 @@
  */
 import type { Player } from '@/package/core/class/Player';
 import { Card, Evolve, Unit } from '@/package/core/class/card';
-import { MAX_FIELD, MAX_TRIGGER, idOf, isUnitCard, simulateAttacks, units, type BattleUnit } from './routine-common';
+import {
+  MAX_FIELD,
+  MAX_HAND,
+  MAX_TRIGGER,
+  driveTriggerDraws,
+  idOf,
+  isUnitCard,
+  isVirus,
+  simulateAttacks,
+  units,
+  type BattleUnit,
+} from './routine-common';
 import { RED, absorbsDamage, isRed } from './red-cards';
 
 /** 見積もりの重み */
@@ -81,6 +92,11 @@ interface RState {
   redTrash: number;
   /** 相手のライフ */
   life: number;
+  /** このターンに引いた枚数（手札の上限を超えて引いた分は数えない） */
+  drawn: number;
+  /** 次にユニットが出た時に発動して引くトリガー（ゾーン ＋ 手札から置くもの）の枚数と、引く枚数 */
+  pendTrig: number;
+  pendDraw: number;
   score: number;
   seq: number;
 }
@@ -116,6 +132,14 @@ const blockers = (s: RState): ROpp[] => {
   const astaroth = s.field.some(u => u.id === RED.astaroth);
   return s.opp.filter(o => o.block && !o.virus && !(astaroth && o.bp >= 7000));
 };
+
+/** n 枚引く。手札の上限（7 枚）を超える分は引けずに無駄になる */
+function draw(s: RState, n: number, w: number): void {
+  const room = Math.max(0, MAX_HAND - s.hand.length - s.drawn);
+  const k = Math.min(n, room);
+  s.drawn += k;
+  s.score += k * w;
+}
 
 function cloneState(s: RState): RState {
   return { ...s, hand: [...s.hand], field: s.field.map(u => ({ ...u })), opp: s.opp.map(o => ({ ...o })) };
@@ -284,12 +308,12 @@ function playUnit(src: RState, move: Exclude<RedMove, { kind: 'attack' }>, ctx: 
       if (s.field.length <= 4) s.field.push({ ...me, uid: `p${s.seq++}`, copy: true });
       break;
     case RED.wiener:
-      if (ctx.deck > 0) s.score += RW.draw;
+      if (ctx.deck > 0) draw(s, 1, RW.draw);
       break;
     case RED.heatDragon: {
       const lilith = s.field.find(u => u.id === RED.lilith && u.lv < 3);
       levelUp(s, lilith ?? me, 1, ctx);
-      if (ctx.deck > 0) s.score += RW.draw * 0.8;
+      if (ctx.deck > 0) draw(s, 1, RW.draw * 0.8);
       break;
     }
     case RED.flamey:
@@ -311,7 +335,7 @@ function playUnit(src: RState, move: Exclude<RedMove, { kind: 'attack' }>, ctx: 
       break;
     }
     case RED.astaroth:
-      if (ctx.deck > 0) s.score += RW.draw;
+      if (ctx.deck > 0) draw(s, 1, RW.draw);
       astarothBuff(s);
       break;
     case RED.lilith: {
@@ -328,6 +352,15 @@ function playUnit(src: RState, move: Exclude<RedMove, { kind: 'attack' }>, ctx: 
   }
   // 場の効果：アスタロト（自分のユニットが出るたび +3000）、相手の場のウィルス・焔（捨札の赤 5 枚以上で 1000 ダメージ）
   if (astarothBefore) astarothBuff(s);
+  // 召喚に反応するトリガー（自身の効果の後）。発動したトリガーはゾーンから消える
+  if (s.pendTrig > 0) {
+    // 次のターンでも発動するので、今引ける分の価値は普通のドローより小さく見る
+    if (ctx.deck > 0) draw(s, s.pendDraw, RW.draw * 0.6);
+    s.trig = Math.max(0, s.trig - s.pendTrig);
+    s.zoneMit = Math.min(s.zoneMit, s.trig);
+    s.pendTrig = 0;
+    s.pendDraw = 0;
+  }
   if (s.redTrash >= 5 && s.opp.some(o => o.virus)) simDamage(s, 1000);
   return s;
 }
@@ -456,7 +489,7 @@ export function planRedTurn(me: Player, opts: RedPlanOptions): RedPlan {
     cost: u.catalog.cost,
     lv: u.lv,
     block: u.active && !u.hasKeyword('防御禁止'),
-    virus: u.catalog.species?.includes('ウィルス') ?? false,
+    virus: isVirus(u),
     blessed: u.hasKeyword('加護'),
     immortal: u.hasKeyword('不滅'),
     shield: u.hasKeyword('秩序の盾'),
@@ -464,15 +497,23 @@ export function planRedTurn(me: Player, opts: RedPlanOptions): RedPlan {
     absorb: absorbsDamage(u),
     damaged: u.bp > u.currentBP,
   }));
+  // 召喚に反応して引くトリガー：ゾーンにあるもの ＋ 手札から出す前に置くもの（ルーチンは出す前に置く）
+  const hand = [...(opts.hand ?? me.hand)];
+  const zoneTrig = me.trigger.filter(c => driveTriggerDraws(c) > 0);
+  const free = MAX_TRIGGER - me.trigger.length;
+  const handTrig = hand.filter(c => driveTriggerDraws(c) > 0).slice(0, Math.max(free, 0));
   const start: RState = {
     cp: me.cp.current,
-    hand: [...(opts.hand ?? me.hand)],
+    hand: hand.filter(c => !handTrig.includes(c)),
     field,
     opp,
     zoneMit: me.trigger.filter(c => isRed(c) && isUnitCard(c)).length,
-    trig: me.trigger.length,
+    trig: me.trigger.length + handTrig.length,
     redTrash: me.trash.filter(isRed).length,
     life: me.opponent.life.current,
+    drawn: 0,
+    pendTrig: zoneTrig.length + handTrig.length,
+    pendDraw: [...zoneTrig, ...handTrig].reduce((n, c) => n + driveTriggerDraws(c), 0),
     score: 0,
     seq: 0,
   };

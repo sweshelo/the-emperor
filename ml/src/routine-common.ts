@@ -9,6 +9,7 @@
 import type { Player } from '@/package/core/class/Player';
 import { Card, Evolve, Unit } from '@/package/core/class/card';
 import type { DecisionRequest } from './agents';
+import { parseCardText, type AbilityFeatures } from './card-text';
 
 export const MAX_FIELD = 5;
 export const MAX_TRIGGER = 4;
@@ -22,13 +23,183 @@ export const canAttackNow = (u: Unit): boolean =>
 export const units = (cs: Card[]): Unit[] => cs.flatMap(c => (c instanceof Unit ? [c] : []));
 
 
-/** ダメージ対象の選び方：倒せる中で BP 最大、倒せなければ BP 最大 */
+// ---------------- 効果の対象（ダメージが通らない相手・ウィルスを選ばない） ----------------
+
+/**
+ * ウィルス（相手の効果で場に置かれた、持ち主にとって不利なユニット）。
+ * 【攻撃禁止】【防御禁止】で場の枠を埋め、置いた側に得をさせる。相手の場のウィルスを除去すると相手が得をするので、
+ * 効果の対象にしない。自分の場のウィルスは、失ってよいユニットの第一候補
+ */
+export const isVirus = (u: Unit): boolean => u.catalog.species?.includes('ウィルス') ?? false;
+
+/** 効果ダメージの実際の量（【オーバーヒート】は 2 倍受ける。damage.ts と同じ） */
+export const effectiveDamage = (u: Unit, dmg: number): number => (u.hasKeyword('オーバーヒート') ? dmg * 2 : dmg);
+
+/** 効果ダメージを受けず、その分 BP が上がるユニット（戦女神ジャンヌダルク。【沈黙】中は除く）。焼くと強くなるので狙わない */
+export const absorbsDamage = (u: Unit): boolean =>
+  !u.hasKeyword('沈黙') && u.catalog.ability.includes('効果によるダメージを受けず');
+
+/**
+ * 自分の効果ダメージ dmg が効かない相手（エンジンの damage.ts と同じ判定）。
+ * 【不滅】、【秩序の盾】（相手の効果ダメージ）、【王の治癒力】（BP がダメージより大きい）、ジャンヌダルク（吸収）
+ */
+export const ignoresDamage = (u: Unit, dmg: number): boolean =>
+  u.hasKeyword('不滅') ||
+  u.hasKeyword('秩序の盾') ||
+  (u.hasKeyword('王の治癒力') && u.currentBP > effectiveDamage(u, dmg)) ||
+  absorbsDamage(u);
+
+/**
+ * 効果ダメージの対象候補。ウィルスと、効かない相手を除く。
+ * それしかいない時（対象を選ぶのが強制の時）は、吸収して強くなる相手だけは避け、ウィルス以外を優先する
+ */
+export const damageTargets = (targets: Unit[], dmg: number): Unit[] => {
+  const real = targets.filter(u => !isVirus(u));
+  const ok = real.filter(u => !ignoresDamage(u, dmg));
+  if (ok.length) return ok;
+  const harmless = real.filter(u => !absorbsDamage(u));
+  if (harmless.length) return harmless;
+  const nonAbsorb = targets.filter(u => !absorbsDamage(u));
+  return nonAbsorb.length ? nonAbsorb : targets;
+};
+
+/** 効果ダメージの対象：倒せる中で BP 最大、倒せなければ BP 最大（ウィルス・効かない相手は除く） */
 export function pickDamageTarget(targets: Unit[], dmg: number): Unit | undefined {
-  const usable = targets.filter(u => !u.hasKeyword('不滅'));
-  const pool = usable.length ? usable : targets;
-  const killable = pool.filter(u => u.currentBP <= dmg);
+  const pool = damageTargets(targets, dmg);
+  const killable = pool.filter(u => !ignoresDamage(u, dmg) && u.currentBP <= effectiveDamage(u, dmg));
   const byBP = (a: Unit, b: Unit): number => b.currentBP - a.currentBP;
   return (killable.length ? killable : pool).sort(byBP)[0];
+}
+
+/**
+ * 基本 BP を下げる効果の対象（ダメージではないので【秩序の盾】・ジャンヌの吸収は効かない）。
+ * ウィルスと【不滅】（BP が 0 以下でも破壊されない）を除き、倒せる中で BP 最大、倒せなければ BP 最大
+ */
+export function pickReduceTarget(targets: Unit[], amount: number): Unit | undefined {
+  const real = targets.filter(u => !isVirus(u));
+  const usable = real.filter(u => !u.hasKeyword('不滅'));
+  const pool = usable.length ? usable : real.length ? real : targets;
+  const killable = pool.filter(u => u.currentBP <= amount);
+  const byBP = (a: Unit, b: Unit): number => b.currentBP - a.currentBP;
+  return (killable.length ? killable : pool).sort(byBP)[0];
+}
+
+/** 破壊・消滅などで相手を除去する効果の対象：ウィルス以外で、value（大きいほど先に除去）が最大 */
+export function pickRemovalTarget(targets: Unit[], value: (u: Unit) => number = u => u.currentBP): Unit | undefined {
+  const real = targets.filter(u => !isVirus(u));
+  return [...(real.length ? real : targets)].sort((a, b) => value(b) - value(a))[0];
+}
+
+/** 相手の効果で自分のユニットを選ばされる時：ウィルス（自分にとって不利）＞ keep の小さいもの ＞ コストの低いもの */
+export function pickOwnLoss(own: Unit[], keep: (u: Unit) => number = () => 0): Unit | undefined {
+  const score = (u: Unit): number => (isVirus(u) ? -1e6 : keep(u) * 100 + u.catalog.cost * 10 + u.currentBP / 1000);
+  return [...own].sort((a, b) => score(a) - score(b))[0];
+}
+
+/** 盤面の強さを比べる時に数える、ウィルス以外のユニット */
+export const realUnits = (cs: Card[]): Unit[] => units(cs).filter(u => !isVirus(u));
+
+// ---------------- 召喚に反応するドロー（トリガーゾーンの準備・手札の空き） ----------------
+
+const abilityCache = new Map<string, AbilityFeatures[]>();
+function abilitiesOf(c: Card): AbilityFeatures[] {
+  const key = c.catalog.id;
+  let a = abilityCache.get(key);
+  if (!a) {
+    a = parseCardText(c.catalog.ability ?? '', { type: c.catalog.type }).abilities;
+    abilityCache.set(key, a);
+  }
+  return a;
+}
+const drawsOf = (a: AbilityFeatures): number =>
+  a.effects.some(e => e === 'draw' || e === 'search') ? Math.max(a.count, 1) : 0;
+
+/**
+ * トリガーカードが「自分のユニットが出た時」に引く枚数（カードテキストから読む。デッキに依らない）。
+ * トリガーは条件を満たせば必ず発動するので、手札が一杯だと引けずに消える。インターセプトは使うかを選べるので数えない
+ */
+export function driveTriggerDraws(c: Card): number {
+  if (c.catalog.type !== 'trigger') return 0;
+  return abilitiesOf(c)
+    .filter(a => a.timings.includes('drive') && (a.subject === 'ally' || a.subject === 'any'))
+    .reduce((n, a) => n + drawsOf(a), 0);
+}
+
+/** ユニット自身が出た時に引く枚数（条件付きは数えない）。カードの読み違いがあるので、ルーチン側で上書きできる */
+export function selfDriveDraws(c: Card): number {
+  if (!isUnitCard(c)) return 0;
+  return abilitiesOf(c)
+    .filter(a => a.timings.includes('drive') && a.subject === 'self' && !a.conditional)
+    .reduce((n, a) => n + drawsOf(a), 0);
+}
+
+/** トリガーゾーンにあって、次に自分のユニットが出た時に必ず引く枚数。dead は発動しても何も引けないトリガー */
+export const zoneDriveDraws = (me: Player, dead?: (c: Card) => boolean): number =>
+  me.trigger.reduce((n, c) => n + (dead?.(c) ? 0 : driveTriggerDraws(c)), 0);
+
+/**
+ * card を出した時に、引けずに無駄になる枚数（手札の上限 7 枚を超える分）。
+ * selfDraws は出したユニット自身が引く枚数、extra はこれからトリガーゾーンに置くカードの分
+ */
+export function handOverflow(
+  me: Player,
+  card: Card | undefined,
+  selfDraws: number,
+  extra = 0,
+  dead?: (c: Card) => boolean
+): number {
+  const inHand = card && me.hand.some(c => c.id === card.id) ? 1 : 0;
+  return Math.max(0, me.hand.length - inHand + zoneDriveDraws(me, dead) + selfDraws + extra - MAX_HAND);
+}
+
+export interface DrivePrepOptions {
+  /** 出すユニット（手札のカード）。undefined はこれから何かを出す前の準備 */
+  card: Card | undefined;
+  /** 出したユニット自身が引く枚数 */
+  selfDraws: number;
+  /** 残しておくトリガーゾーンの枠（軽減など） */
+  reserve: number;
+  /** トリガーゾーンに置いても引けない（デッキに対象が無い等）トリガー。置かない */
+  dead?: (c: Card) => boolean;
+  /** 手札の空きを作るために手放してよいカードの優先度（大きいほど先。0 以下は手放さない） */
+  fodder?: (c: Card) => number;
+}
+
+/**
+ * ユニットを出す前の準備（デッキに依らない部分）。行動したら候補の番号、することが無ければ -1。
+ * 1. 召喚に反応してカードを引くトリガーが手札にあれば、先にトリガーゾーンに置く（置けば手札も 1 枚空く）。
+ *    ただし、引いた分が手札の上限を超えて無駄になるなら置かない
+ * 2. それでも引く分が手札の上限を超えるなら、手放してよいカードをトリガーゾーンに置くか捨てて、手札に空きを作る
+ */
+export function prepareDrive(req: DecisionRequest, me: Player, opts: DrivePrepOptions): number {
+  const free = MAX_TRIGGER - me.trigger.length - opts.reserve;
+  const sets = req.specs.flatMap((s, i) => (s.kind === 'triggerSet' && s.card && s.card.id !== opts.card?.id ? [{ i, c: s.card }] : []));
+  if (free > 0) {
+    const draw = sets
+      .filter(x => driveTriggerDraws(x.c) > 0 && !(opts.dead?.(x.c) ?? false))
+      .filter(x => handOverflow(me, opts.card, opts.selfDraws, driveTriggerDraws(x.c) - 1, opts.dead) === 0)
+      .sort((a, b) => driveTriggerDraws(b.c) - driveTriggerDraws(a.c))[0];
+    if (draw) return draw.i;
+  }
+  if (!opts.fodder || handOverflow(me, opts.card, opts.selfDraws, 0, opts.dead) === 0) return -1;
+  const fodder = opts.fodder;
+  const pick = (kind: 'triggerSet' | 'discard'): number => {
+    const cands = req.specs.flatMap((s, i) =>
+      s.kind === kind &&
+      s.card &&
+      s.card.id !== opts.card?.id &&
+      (driveTriggerDraws(s.card) === 0 || (opts.dead?.(s.card) ?? false)) &&
+      fodder(s.card) > 0
+        ? [{ i, v: fodder(s.card) }]
+        : []
+    );
+    return cands.sort((a, b) => b.v - a.v)[0]?.i ?? -1;
+  };
+  if (free > 0) {
+    const i = pick('triggerSet');
+    if (i >= 0) return i;
+  }
+  return pick('discard');
 }
 
 /** ブロックの評価に使うユニットの要約 */
@@ -121,11 +292,23 @@ export function counterHp(me: Player, exhausted: Set<string>): number {
   return simulateAttacks(attackers, blockers, me.life.current).hp;
 }
 
-/** このターンのアタックで相手のライフを削り切れる見込み（ブロッカーがおらず、アタッカー数がライフ以上） */
+/**
+ * このターンのアタックで相手のライフを削り切れる見込み。相手は勝てるブロックだけをし、ライフが尽きる時だけ受け止める
+ * （simulateAttacks）。アタックは BP の高い順に行う前提（lethalAttacker）
+ */
 export function lethalNow(me: Player): boolean {
-  const oppBlockers = units(me.opponent.field).filter(canBlock).length;
-  const attackers = units(me.field).filter(canAttackNow).length;
-  return oppBlockers === 0 && attackers >= me.opponent.life.current;
+  const attackers = units(me.field).filter(canAttackNow);
+  if (attackers.length < me.opponent.life.current) return false;
+  const blockers = units(me.opponent.field).filter(canBlock).map(toBattle);
+  return simulateAttacks(attackers.map(toBattle), blockers, me.opponent.life.current).hp <= 0;
+}
+
+/** リーサルの時に次にアタックするユニット（BP の高い順。ブロックで勝てる相手を先に使わせる） */
+export function lethalAttacker(me: Player): Unit | undefined {
+  if (!lethalNow(me)) return undefined;
+  return units(me.field)
+    .filter(canAttackNow)
+    .sort((a, b) => b.currentBP - a.currentBP)[0];
 }
 
 /**

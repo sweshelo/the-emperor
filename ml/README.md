@@ -130,7 +130,7 @@ python3 ml/python/analyze.py --ckpt ml/runs/exp1/latest.pt --games 4 --opponent 
 | `src/agents.ts` | `RandomAgent` と `GreedyAgent`（評価用ベースライン） |
 | `src/routine.ts` | `RoutineAgent`：規定のデッキ（赤単ラー）を規定のルーチンで回すルール型の相手。回し方は [docs/red-mono-routine.md](docs/red-mono-routine.md) |
 | `src/routine-green.ts` | `GreenRoutineAgent`：規定のデッキ（緑単・神風テトラかぐや）を規定のルーチンで回すルール型の相手。回し方は [docs/green-mono-routine.md](docs/green-mono-routine.md) |
-| `src/routine-common.ts` | ルーチンのデッキに依らない部分（ブロック・アタックの判断など）。赤単・緑単の両方から使う |
+| `src/routine-common.ts` | ルーチンのデッキに依らない部分（ブロック・アタック・リーサルの判断、ユニットを出す前のトリガーのセットと手札の空き、ダメージが通らない相手・ウィルスを対象にしない）。赤単・緑単の両方から使う。説明は [docs/routine-common.md](docs/routine-common.md) |
 | `src/routine-bench.ts` | ルーチンと greedy を、デッキを固定したまま席を入れ替えて対戦させ、勝率を測る |
 | `src/worker.ts` | Python と JSONL で通信する自己対戦ワーカー。複数試合の推論要求をまとめてバッチ送信。`demo` コマンドでルーチン同士の手本を返す |
 | `src/named-decks.ts` | 名前で指定できる規定のデッキと、それを回すルーチンの対応。**新しい色のデッキとルーチンはここに足す** |
