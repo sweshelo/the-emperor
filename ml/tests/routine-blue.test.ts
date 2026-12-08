@@ -10,7 +10,11 @@ import type { CandidateSpec } from '../src/encode';
 import {
   BLUE,
   BLUE_MONO_DECK,
+  MULLIGAN_MAX,
+  blueMulliganScore,
+  blueMulliganThreshold,
   BlueRoutineAgent,
+  blueChainDraws,
   blueCost,
   blueRoleOf,
   countBlue,
@@ -187,7 +191,7 @@ describe('マリガン', () => {
     expect(await mull([BLUE.levi, BLUE.rhada, BLUE.tsuku, BLUE.aion])).toBe('mulliganRetry');
   });
 
-  test('次点の手札は、ベストが来ないまま 7 回引き直すまでは引き直す。引き直せなくなればキープ', async () => {
+  test('初回はベストを求め、引き直すごとに妥協する。オーディン入りは最後まで返す。引き直せなくなればキープ', async () => {
     await withBoard(async (req, me) => {
       const agent = new BlueRoutineAgent();
       const both: CandidateSpec[] = [{ kind: 'mulliganKeep' }, { kind: 'mulliganRetry' }];
@@ -196,13 +200,26 @@ describe('マリガン', () => {
         const r: DecisionRequest = { ...req, ctx: 'mulligan', specs, n: specs.length, kinds: specs.map(s => s.kind) };
         return specs[(await agent.decide(r)).index]?.kind;
       };
-      // 次点（求愛 ＋ マキガイさん）
-      const second = [BLUE.dance, BLUE.makigai, BLUE.levi, BLUE.rhada];
-      for (let i = 0; i < 7; i++) expect(await ask(second)).toBe('mulliganRetry');
-      expect(await ask(second)).toBe('mulliganKeep');
-      // 引き直せない時は何でもキープ
-      expect(await ask([BLUE.odin, BLUE.levi, BLUE.rhada, BLUE.aion], [{ kind: 'mulliganKeep' }])).toBe('mulliganKeep');
-      expect(agent.stats.mulligan).toBe(7);
+      // 求愛 ＋ マキガイさん：初回は引き直し、1 回引き直した後はキープ
+      const dance = [BLUE.dance, BLUE.makigai, BLUE.levi, BLUE.rhada];
+      expect(await ask(dance)).toBe('mulliganRetry');
+      expect(await ask(dance)).toBe('mulliganKeep');
+      // テトラ ＋ マキガイさん（求愛なし）：5 回引き直すまでは引き直す
+      const agent2 = new BlueRoutineAgent();
+      const ask2 = async (ids: string[], specs: CandidateSpec[] = both): Promise<string | undefined> => {
+        me.hand = ids.map(id => make(me, id));
+        const r: DecisionRequest = { ...req, ctx: 'mulligan', specs, n: specs.length, kinds: specs.map(s => s.kind) };
+        return specs[(await agent2.decide(r)).index]?.kind;
+      };
+      const weak = [BLUE.tetra, BLUE.makigai, BLUE.levi, BLUE.rhada];
+      for (let i = 0; i < 5; i++) expect(await ask2(weak)).toBe('mulliganRetry');
+      expect(await ask2(weak)).toBe('mulliganKeep');
+      // 求愛は他より重い
+      expect(blueMulliganScore(dance.map(id => make(me, id)))).toBeGreaterThan(blueMulliganScore(weak.map(id => make(me, id))));
+      // オーディン入りの悪い手札は 10 回目でも返す。引き直せない時はキープ
+      const odin = [BLUE.odin, BLUE.levi, BLUE.rhada, BLUE.aion];
+      expect(blueMulliganScore(odin.map(id => make(me, id)))).toBeLessThan(blueMulliganThreshold(MULLIGAN_MAX));
+      expect(await ask(odin, [{ kind: 'mulliganKeep' }])).toBe('mulliganKeep');
     });
   });
 
@@ -281,6 +298,34 @@ describe('ターン内の展開の探索', () => {
 });
 
 describe('メインフェイズの判断', () => {
+  test('一連の効果で引く枚数：自身＋テトラ＋楽園＋求愛（デッキの残りまで）', async () => {
+    await withBoard((_req, me) => {
+      const stella = make(me, BLUE.stella);
+      me.trigger = [make(me, BLUE.tetra), make(me, BLUE.dance)];
+      const dc = countBlue(me);
+      // ステラ 1 ＋ テトラ 2 ＋ 求愛 1。楽園を置けばさらに 2
+      expect(blueChainDraws(me, dc, stella)).toBe(1 + Math.min(2, dc.bigDeck) + 1);
+      expect(blueChainDraws(me, dc, stella, make(me, BLUE.paradise))).toBe(1 + Math.min(2, dc.bigDeck) + 1 + 2);
+      expect(blueChainDraws(me, { ...dc, deck: 2 }, stella)).toBe(2);
+    });
+  });
+
+  test('出す前に、一連の効果で引く分の手札の空きを作る', async () => {
+    await withBoard(async (req, me) => {
+      // ゾーン：テトラ・求愛。ステラを出すと 1 ＋ 2 ＋ 1 = 4 枚。手札 7 → 出して 6 → 10 枚になるので空ける
+      me.trigger = [make(me, BLUE.tetra), make(me, BLUE.dance)];
+      me.field = [];
+      me.cp.current = 1;
+      const stella = make(me, BLUE.stella);
+      me.hand = [stella, make(me, BLUE.levi), make(me, BLUE.odin), make(me, BLUE.aion), make(me, BLUE.yayoi), make(me, BLUE.tsuku), make(me, BLUE.rhada)];
+      expect(countBlue(me).bigDeck).toBeGreaterThan(1);
+      const spec = await decideMain(new BlueRoutineAgent(), req, me);
+      // ステラを出す前に、まずレヴィアタン（捨てる用）を手放す
+      expect(spec?.kind === 'triggerSet' || spec?.kind === 'discard').toBe(true);
+      expect(spec?.card?.catalog.name).toBe('レヴィアタン');
+    });
+  });
+
   test('CP 0 で、使える手札を軽減に置いてまで 1CP のユニットは出さない', async () => {
     await withBoard(async (req, me) => {
       me.hand = [make(me, BLUE.makigai), make(me, BLUE.yayoi), make(me, BLUE.stella), make(me, BLUE.haniwa)];

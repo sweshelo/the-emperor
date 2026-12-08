@@ -36,8 +36,11 @@ const BLUE_COLOR = 3;
 export const LEVI_TRASH = 20;
 /** オーディン・マスティマ以外のオーバーライドをする、デッキの残りの下限 */
 const OVERRIDE_DECK_GUARD = 12;
-/** マリガンでベストの手札が来ない時に、次点で妥協するまでの引き直しの回数 */
-const MULLIGAN_SETTLE = 7;
+/** マリガンの引き直しの上限（ML の試合の maxMulligans と同じ） */
+export const MULLIGAN_MAX = 10;
+/** 初回に求める手札の点数（ベストの組み合わせ）。引き直すごとに MULLIGAN_STEP ずつ妥協する */
+const MULLIGAN_PERFECT = 5;
+const MULLIGAN_STEP = 0.55;
 
 /** カードID */
 export const BLUE = {
@@ -467,6 +470,82 @@ function baseScoreOf(role: BlueRole | undefined, evolve: boolean): number {
   }
 }
 
+/**
+ * マリガンの手札の点数（§1）。ベスト（求愛＋はにわ・トリガー＋ステラ or ヴォジャノーイ）で 5 以上。
+ * 求愛はデッキのトリガーをサーチしてデッキを圧縮できるので、一番重く見る。オーディン・マスティマは返したいので大きく引く
+ */
+export function blueMulliganScore(hand: Card[]): number {
+  const n = (r: BlueRole): number => hand.filter(c => blueRoleOf(c) === r).length;
+  const dance = n('dance');
+  const trigger = n('tetra') + n('paradise');
+  const haniwa = n('haniwa');
+  const ocean = n('stella') + n('vody');
+  let v = 0;
+  if (dance > 0) v += 4 + (dance - 1) * 0.3;
+  if (trigger > 0) v += 2 + (trigger - 1) * 0.3;
+  if (haniwa > 0) v += 1 + (dance > 0 ? 1.5 : 0);
+  if (ocean > 0) v += 1 + (trigger > 0 ? 2.3 : 0);
+  if (n('makigai') > 0) v += 0.8;
+  if (n('yayoi') > 0) v += 0.4;
+  if (n('aion') > 0) v += 0.3;
+  if (n('tsuku') + n('rhada') > 0) v += 0.2;
+  v -= n('levi') * 0.4;
+  v -= (n('odin') + n('mastima')) * 3;
+  // 序盤に出せるユニットが無い
+  const early: (BlueRole | undefined)[] = ['vody', 'makigai', 'haniwa', 'yayoi', 'stella'];
+  if (!hand.some(c => early.includes(blueRoleOf(c)))) v -= 1;
+  return v;
+}
+
+/**
+ * tries 回引き直した後にキープする点数の下限。初回は完璧（ベスト）を求め、残りの回数が減るほど妥協する。
+ * 最後（上限の回数を引き直した後）は引き直せないのでキープになる
+ */
+export function blueMulliganThreshold(tries: number): number {
+  return MULLIGAN_PERFECT - Math.min(tries, MULLIGAN_MAX) * MULLIGAN_STEP;
+}
+
+/** 出したユニット自身が引く枚数（サーチ。ラダマンティスは Lv3 で出した時の OC ②） */
+function blueSelfDraws(me: Player, dc: BlueCount, card: Card): number {
+  switch (blueRoleOf(card)) {
+    case 'makigai':
+      return dc.blueUnitDeck > 0 ? 1 : 0;
+    case 'stella':
+      return dc.oceanDeck > 0 ? 1 : 0;
+    case 'haniwa':
+      return me.opponent.hand.length === 0 && dc.makigaiDeck > 0 ? 1 : 0;
+    case 'rhada':
+      return card.lv >= 3 && dc.interceptDeck > 0 ? 1 : 0;
+    default:
+      return 0;
+  }
+}
+
+/**
+ * card を出して、一連の効果を解決した時に手札に入る枚数。set はこれからトリガーゾーンに置くカード。
+ * - 自身の効果（マキガイさん・ステラ・はにわ②・ラダマンティス OC）
+ * - テトラ（ユニットが出た時。デッキのコスト 7 以上から 1 枚につき 2 枚）
+ * - 楽園（海洋が出た時。1 枚につき 2 枚）
+ * - 求愛（青ユニットが出た時。デッキのトリガーから 1 枚。インターセプトだが、ルーチンは必ず使う）
+ * デッキの残りを超えては引けない
+ */
+export function blueChainDraws(me: Player, dc: BlueCount, card: Card, set?: Card): number {
+  const zone = set ? [...me.trigger, set] : me.trigger;
+  const n = (r: BlueRole): number => zone.filter(c => blueRoleOf(c) === r).length;
+  let deck = dc.deck;
+  let total = 0;
+  const take = (k: number): void => {
+    const t = Math.max(0, Math.min(k, deck));
+    deck -= t;
+    total += t;
+  };
+  take(blueSelfDraws(me, dc, card));
+  if (isUnitCard(card)) take(Math.min(n('tetra') * 2, dc.bigDeck));
+  if (isOcean(card) && isUnitCard(card)) take(n('paradise') * 2);
+  if (isBlue(card) && isUnitCard(card) && n('dance') > 0) take(Math.min(1, dc.triggerDeck));
+  return total;
+}
+
 /** 軽減に回してよい手札（青のユニット。大事なカードは後回し） */
 export function pickBlueSpare(hand: Card[], exclude: Card | undefined, me: Player, dc: BlueCount): Card | undefined {
   return hand
@@ -799,19 +878,7 @@ export class BlueRoutineAgent implements Agent {
     if (retry < 0) return keep;
     const tries = this.mulligans;
     this.mulligans++;
-    const has = (r: BlueRole): boolean => me.hand.some(c => blueRoleOf(c) === r);
-    // オーディン・マスティマは返す
-    if (has('odin') || has('mastima')) {
-      this.stats.mulligan++;
-      return retry;
-    }
-    // ベスト：求愛＋はにわ、トリガー＋（ステラ or ヴォジャノーイ）
-    const trigger = has('tetra') || has('paradise');
-    if ((has('dance') && has('haniwa')) || (trigger && (has('stella') || has('vody')))) return keep;
-    // 次点：求愛・トリガーのどれか ＋ コスト 2 以下の青ユニット。ベストが来ないまま何度も引き直した時だけ妥協する
-    // （ベストは 1 回あたり約 18%。7 回引き直せば 8 回の手札のうち 1 回は来る見込みが約 79%）
-    const cheap = me.hand.some(c => isBlue(c) && isUnitCard(c) && !(c instanceof Evolve) && c.catalog.cost <= 2);
-    if (tries >= MULLIGAN_SETTLE && (trigger || has('dance')) && cheap) return keep;
+    if (blueMulliganScore(me.hand) >= blueMulliganThreshold(tries)) return keep;
     this.stats.mulligan++;
     return retry;
   }
@@ -1057,6 +1124,18 @@ export class BlueRoutineAgent implements Agent {
     const find = (r: BlueRole): number => req.specs.findIndex(s => s.kind === 'triggerSet' && blueRoleOf(s.card) === r);
     const inZone = (r: BlueRole): number => me.trigger.filter(c => blueRoleOf(c) === r).length;
     const reserve = req.core.room.rule.system.draw.top;
+    // 置いた後に next を出して一連の効果を解決した時、引いた分が手札に収まるか（捨てる用のカードで空きを作れる分は良い）
+    const fits = (i: number): number => {
+      const set = req.specs[i]?.card;
+      if (!next || i < 0 || !set) return i;
+      const inHand = me.hand.some(c => c.id === next.id) ? 1 : 0;
+      const over = me.hand.length - inHand - 1 + blueChainDraws(me, dc, next, set) - MAX_HAND;
+      if (over <= 0) return i;
+      const room = me.hand.filter(
+        c => c.id !== next.id && c.id !== set.id && c.id !== planned?.id && fodderScore(c, me, dc) >= 40
+      ).length;
+      return over <= room ? i : -1;
+    };
 
     // 求愛：サーチしてからドローする
     if (dc.triggerDeck > 0 && dc.deck > reserve && inZone('dance') < 1 && (!next || isBlue(next))) {
@@ -1065,13 +1144,13 @@ export class BlueRoutineAgent implements Agent {
     }
     // テトラ：デッキにオーディン・マスティマが残っている
     if (dc.bigDeck > 0 && dc.deck > reserve + 1 && inZone('tetra') < 2) {
-      const i = find('tetra');
+      const i = fits(find('tetra'));
       if (i >= 0) return i;
     }
     // 楽園：海洋を出す（出す予定がある）
     const oceanSoon = next ? isOcean(next) : me.hand.some(c => isOcean(c) && isUnitCard(c) && blueRoleOf(c) !== 'levi');
     if (oceanSoon && dc.deck > reserve + 1 && inZone('paradise') < 1) {
-      const i = find('paradise');
+      const i = fits(find('paradise'));
       if (i >= 0) return i;
     }
     // 軽減：出したいユニットが、軽減があれば出せる時
@@ -1088,20 +1167,6 @@ export class BlueRoutineAgent implements Agent {
     return -1;
   }
 
-  /** 出したユニット自身が引く枚数（サーチ） */
-  private selfDraws(me: Player, dc: BlueCount, card: Card): number {
-    switch (blueRoleOf(card)) {
-      case 'makigai':
-        return dc.blueUnitDeck > 0 ? 1 : 0;
-      case 'stella':
-        return dc.oceanDeck > 0 ? 1 : 0;
-      case 'haniwa':
-        return me.opponent.hand.length === 0 && dc.makigaiDeck > 0 ? 1 : 0;
-      default:
-        return 0;
-    }
-  }
-
   /**
    * 出す前に、引く分の手札の空きを作る（routine-common の prepareDrive）。
    * テトラ・楽園は条件を満たせば必ず発動するので、引く分が手札の上限を超えるなら、捨てる用のカードを手放す。
@@ -1116,7 +1181,8 @@ export class BlueRoutineAgent implements Agent {
     const tetras = me.trigger.filter(c => blueRoleOf(c) === 'tetra').length;
     return prepareDrive(req, me, {
       card,
-      selfDraws: this.selfDraws(me, dc, card),
+      selfDraws: 0,
+      drawsAfter: set => blueChainDraws(me, dc, card, set),
       reserve: needMit ? 1 : 0,
       dead: c => {
         const r = blueRoleOf(c);

@@ -163,6 +163,11 @@ export interface DrivePrepOptions {
   dead?: (c: Card) => boolean;
   /** 手札の空きを作るために手放してよいカードの優先度（大きいほど先。0 以下は手放さない） */
   fodder?: (c: Card) => number;
+  /**
+   * card を出して一連の効果（自身・ゾーンのトリガー・インターセプトなど）を解決した時に引く枚数。
+   * set はこれからトリガーゾーンに置くカード。与えると selfDraws・ゾーンのトリガーの数え方の代わりに使う（デッキの残りも考えられる）
+   */
+  drawsAfter?: (set: Card | undefined) => number;
 }
 
 /**
@@ -174,14 +179,20 @@ export interface DrivePrepOptions {
 export function prepareDrive(req: DecisionRequest, me: Player, opts: DrivePrepOptions): number {
   const free = MAX_TRIGGER - me.trigger.length - opts.reserve;
   const sets = req.specs.flatMap((s, i) => (s.kind === 'triggerSet' && s.card && s.card.id !== opts.card?.id ? [{ i, c: s.card }] : []));
+  const drawsAfter = opts.drawsAfter;
+  const inHand = opts.card && me.hand.some(c => c.id === opts.card?.id) ? 1 : 0;
+  const overflow = (set: Card | undefined): number =>
+    drawsAfter
+      ? Math.max(0, me.hand.length - inHand - (set ? 1 : 0) + drawsAfter(set) - MAX_HAND)
+      : handOverflow(me, opts.card, opts.selfDraws, set ? driveTriggerDraws(set) - 1 : 0, opts.dead);
   if (free > 0) {
     const draw = sets
       .filter(x => driveTriggerDraws(x.c) > 0 && !(opts.dead?.(x.c) ?? false))
-      .filter(x => handOverflow(me, opts.card, opts.selfDraws, driveTriggerDraws(x.c) - 1, opts.dead) === 0)
+      .filter(x => overflow(x.c) === 0)
       .sort((a, b) => driveTriggerDraws(b.c) - driveTriggerDraws(a.c))[0];
     if (draw) return draw.i;
   }
-  if (!opts.fodder || handOverflow(me, opts.card, opts.selfDraws, 0, opts.dead) === 0) return -1;
+  if (!opts.fodder || overflow(undefined) === 0) return -1;
   const fodder = opts.fodder;
   const pick = (kind: 'triggerSet' | 'discard'): number => {
     const cands = req.specs.flatMap((s, i) =>
