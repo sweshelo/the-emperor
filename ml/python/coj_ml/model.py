@@ -145,8 +145,9 @@ def collate(obs_list: list[dict[str, Any]], device: str | torch.device = "cpu") 
     B = len(obs_list)
     E = max(1, max(len(o["eid"]) for o in obs_list))
     C = max(1, max(len(o["cf"]) for o in obs_list))
-    fe = next((len(o["ef"][0]) for o in obs_list if o["ef"]), 1)
-    fc = next((len(o["cf"][0]) for o in obs_list if o["cf"]), 1)
+    # len() で判定する（観測はリストでも numpy 配列でもよい。配列の真偽値は使えない）
+    fe = next((len(o["ef"][0]) for o in obs_list if len(o["ef"])), 1)
+    fc = next((len(o["cf"][0]) for o in obs_list if len(o["cf"])), 1)
     fg = len(obs_list[0]["g"])
 
     eid = np.zeros((B, E), dtype=np.int64)
