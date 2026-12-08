@@ -14,11 +14,18 @@ import {
   countDeck,
   fodderScore,
   kaguyaReach,
+  planTurn,
   roleOf,
   sampleGreenPersonality,
 } from '../src/routine-green';
 
 const pool = generateDeckPool(1);
+const strict = {
+  riskyAttack: 0,
+  kaguyaBias: 0,
+  leafConserve: 0.5,
+  doverConserve: 1,
+};
 
 /**
  * 実際の試合の最初のメインフェイズで盤面を借りて check を実行する（盤面は check の後に元に戻す）。
@@ -183,6 +190,40 @@ describe('メインフェイズの判断', () => {
       expect(second?.kind).toBe('drive');
       expect(roleOf(second?.card)).toBe('kaguya');
       expect(agent.stats.kaguya).toBe(1);
+    });
+  });
+});
+
+describe('ターン内の展開の探索', () => {
+  test('4CP でも、軽減と神風でドーバー → アトゥムまで届く', async () => {
+    await withBoard((req, me) => {
+      me.hand = [make(me, GREEN.dover), make(me, GREEN.atum), make(me, GREEN.knight)];
+      me.trigger = [new Intercept(me, GREEN.kamikaze), make(me, GREEN.beetle)];
+      me.trash = [...Array(10)].map(() => make(me, GREEN.proud));
+      me.field = [];
+      me.opponent.field = [make(me.opponent, GREEN.proud), make(me.opponent, GREEN.proud)].filter(
+        (u): u is Unit => u instanceof Unit
+      );
+      me.cp.current = 4;
+      const plan = planTurn(req.core, me, strict);
+      expect(roleOf(plan.moves[0]?.card)).toBe('dover');
+      expect(plan.moves.map(m => roleOf(m.card))).toContain('atum');
+      expect(plan.ramp).toBeGreaterThan(0);
+    });
+  });
+
+  test('相手にユニットがいる時は、ブリギッドを先に出しておしおきと連撃で倒す', async () => {
+    await withBoard((req, me) => {
+      me.hand = [make(me, GREEN.proud), make(me, GREEN.brigid), make(me, GREEN.dover)];
+      me.trigger = [];
+      me.field = [];
+      me.opponent.field = [make(me.opponent, GREEN.knight), make(me.opponent, GREEN.knight)].filter(
+        (u): u is Unit => u instanceof Unit
+      );
+      me.cp.current = 5;
+      const plan = planTurn(req.core, me, strict);
+      expect(roleOf(plan.moves[0]?.card)).toBe('brigid');
+      expect(plan.moves.map(m => roleOf(m.card))).toContain('proud');
     });
   });
 });

@@ -3,7 +3,9 @@
  * 回し方は ml/docs/green-mono-routine.md のフローチャートに従う。
  *
  * 赤単（routine.ts）と同じく、メインフェイズは上から順に判定し、行動したら最初に戻る。
- * ターンの最初に「かぐや OC」「7CP テトラ」の方針（行動指針ブロック）を決め、その手順を優先する。
+ * ユニットを出す順番は、ターン内の展開を探索して決める（planTurn）。神風 → 軽減 → アトゥムで CP がどこまで増えるか、
+ * ブリギッドのおしおき・連撃・ジャンヌでどれだけ盤面を取れるかを、手札・捨札・相手の盤面から見積もる。
+ * かぐや OC は、その最善の展開と「OC 後の CP と 7 枚の手札」を比べて、上回る時だけ方針にする。
  */
 import type { Player } from '@/package/core/class/Player';
 import { Card, Evolve, Unit } from '@/package/core/class/card';
@@ -102,10 +104,8 @@ const isBig = (c: Card): boolean => c instanceof Unit && c.catalog.cost >= 7;
 export interface GreenPersonality {
   /** 負ける可能性のあるアタックをする確率 */
   riskyAttack: number;
-  /** 使える手札がこの枚数以下なら「困った時」としてかぐや OC を投げる */
-  kaguyaHandMax: number;
-  /** デッキ残りがこの枚数以下ならかぐや OC を投げる（ボトムで詰まらないように） */
-  kaguyaDeckMax: number;
+  /** かぐや OC の評価に足す値（正ならリセットを好む） */
+  kaguyaBias: number;
   /** デッキが 2 枚以上ある時に、一葉を使わずに温存する確率 */
   leafConserve: number;
   /** 連撃の起点にならない時に、ドーバーデーモンを出さない確率 */
@@ -114,8 +114,7 @@ export interface GreenPersonality {
 
 export const STRICT_GREEN_PERSONALITY: GreenPersonality = {
   riskyAttack: 0,
-  kaguyaHandMax: 2,
-  kaguyaDeckMax: 7,
+  kaguyaBias: 0,
   leafConserve: 0.5,
   doverConserve: 1,
 };
@@ -123,8 +122,7 @@ export const STRICT_GREEN_PERSONALITY: GreenPersonality = {
 export function sampleGreenPersonality(rng: () => number = Math.random): GreenPersonality {
   return {
     riskyAttack: 0.05 + rng() * 0.3,
-    kaguyaHandMax: 1 + Math.floor(rng() * 3),
-    kaguyaDeckMax: 5 + Math.floor(rng() * 6),
+    kaguyaBias: (rng() - 0.5) * 1.5,
     leafConserve: 0.3 + rng() * 0.6,
     doverConserve: 0.5 + rng() * 0.5,
   };
@@ -134,8 +132,8 @@ export interface GreenRoutineStats {
   games: number;
   /** Lv3 のかぐやを出した回数 */
   kaguya: number;
-  /** 7CP テトラの方針にしたターン */
-  tetraTurns: number;
+  /** 神風で CP を増やしてアトゥムを出す展開を選んだターン */
+  rampTurns: number;
   override: number;
   kamikaze: number;
   leaf: number;
@@ -155,7 +153,7 @@ export interface GreenRoutineStats {
 export const emptyGreenStats = (): GreenRoutineStats => ({
   games: 0,
   kaguya: 0,
-  tetraTurns: 0,
+  rampTurns: 0,
   override: 0,
   kamikaze: 0,
   leaf: 0,
@@ -286,7 +284,419 @@ function jeanneBaseScore(u: Unit): number {
   }
 }
 
-type Mode = 'none' | 'kaguya' | 'tetra';
+// ---------------- ターン内の展開の探索（§3.1） ----------------
+
+/** 見積もりの重み */
+const W = {
+  /** 場に残るユニットの BP 1000 あたり */
+  body: 0.15,
+  /** 1 枚引く */
+  draw: 0.5,
+  /** ブリギッドで 1 枚捨てる */
+  discard: 0.25,
+  /** 攻撃禁止 1 体 */
+  attackBan: 0.25,
+  /** 沈黙 1 体 */
+  silence: 0.3,
+  /** 基本 BP を削ったが倒せなかった時の 1000 あたり */
+  chip: 0.04,
+} as const;
+
+/** 手札に残しておく価値（使うとその分を引く）。ギルガメッシュは相手が並んだ時のために温存する */
+const KEEP: Partial<Record<Role, number>> = {
+  gilgamesh: 1.0,
+  atum: 0.3,
+  jeanne: 0.3,
+  percival: 0.3,
+  brigid: 0.3,
+  proud: 0.25,
+};
+
+interface SimOpp {
+  bp: number;
+  cost: number;
+  lv: number;
+}
+
+interface SimMine {
+  role: Role | undefined;
+  bp: number;
+  evolve: boolean;
+}
+
+interface SimState {
+  cp: number;
+  hand: Card[];
+  field: SimMine[];
+  opp: SimOpp[];
+  /** 連撃の条件（このターンにコスト 2 以上の緑を使った） */
+  combo: boolean;
+  /** トリガーゾーンに軽減（緑のユニット）がある：次の緑のユニットが −1 */
+  zoneMit: boolean;
+  /** 使える神風（ゾーン ＋ 手札） */
+  kamikaze: number;
+  greenTrash: number;
+  jeanneDeck: number;
+  /** テトラ（ゾーン ＋ 手札）でまだ 7CP を引いていない */
+  tetra: boolean;
+  /** 起点にしたドーバーの後に、連撃を使うユニットが続いていない */
+  doverPending: boolean;
+  score: number;
+  /** 神風で CP を増やした回数 */
+  ramp: number;
+}
+
+export type PlanMove = { kind: 'drive'; card: Card } | { kind: 'evolve'; card: Card; base: number };
+
+export interface TurnPlan {
+  score: number;
+  moves: PlanMove[];
+  /** 神風で CP を増やした回数 */
+  ramp: number;
+  cpEnd: number;
+}
+
+interface PlanCtx {
+  lifeDamage: number;
+  greenUnitDeck: number;
+  doverPenalty: number;
+  handLow: boolean;
+}
+
+const baseBP = (c: Card): number => c.catalog.bp?.[Math.min(Math.max(c.lv, 1), 3) - 1] ?? 0;
+const killValue = (o: SimOpp): number => 1 + Math.min(o.cost, 7) * 0.15 + (o.lv >= 3 ? 0.3 : 0);
+const bodyValue = (field: SimMine[]): number => field.reduce((a, u) => a + (Math.max(u.bp, 0) / 1000) * W.body, 0);
+
+function cloneSim(s: SimState): SimState {
+  return {
+    ...s,
+    hand: [...s.hand],
+    field: s.field.map(u => ({ ...u })),
+    opp: s.opp.map(o => ({ ...o })),
+  };
+}
+
+/** 相手ユニットの基本 BP を amount 減らす。倒せる中で一番価値の高いもの、倒せなければ一番大きいもの */
+function simReduce(s: SimState, amount: number): void {
+  if (s.opp.length === 0 || amount <= 0) return;
+  let idx = -1;
+  s.opp.forEach((o, i) => {
+    const cur = s.opp[idx];
+    if (o.bp <= amount && (!cur || cur.bp > amount || killValue(o) > killValue(cur))) idx = i;
+  });
+  if (idx < 0) {
+    s.opp.forEach((o, i) => {
+      const cur = s.opp[idx];
+      if (!cur || o.bp > cur.bp) idx = i;
+    });
+  }
+  const o = s.opp[idx];
+  if (!o) return;
+  if (o.bp <= amount) {
+    s.score += killValue(o);
+    s.opp.splice(idx, 1);
+  } else {
+    o.bp -= amount;
+    s.score += (amount / 1000) * W.chip;
+  }
+}
+
+/** ブリギッドの風のおしおき：出たユニットと相手 1 体が、お互いの BP 分のダメージを与えあう（§7.1 と同じ選び方） */
+function simOshioki(s: SimState, me: SimMine): void {
+  if (s.opp.length === 0) return;
+  const x = me.bp;
+  if (me.role === 'jeanne') {
+    // ジャンヌは効果ダメージを受けず、その分 BP が上がる
+    let idx = 0;
+    s.opp.forEach((o, i) => {
+      if (o.bp > (s.opp[idx]?.bp ?? 0)) idx = i;
+    });
+    const o = s.opp[idx];
+    if (!o) return;
+    const hit = o.bp;
+    if (o.bp <= x) {
+      s.score += killValue(o);
+      s.opp.splice(idx, 1);
+    } else o.bp -= x;
+    me.bp += hit;
+    return;
+  }
+  const byBP = [...s.opp.keys()].sort((a, b) => (s.opp[b]?.bp ?? 0) - (s.opp[a]?.bp ?? 0));
+  const survive = byBP.find(i => (s.opp[i]?.bp ?? Infinity) < x);
+  const trade = me.role === 'kaguya' ? undefined : byBP.find(i => s.opp[i]?.bp === x);
+  const idx = survive ?? trade ?? byBP.at(-1);
+  if (idx === undefined) return;
+  const o = s.opp[idx];
+  if (!o) return;
+  const hit = o.bp;
+  if (o.bp <= x) {
+    s.score += killValue(o);
+    s.opp.splice(idx, 1);
+  } else o.bp -= x;
+  me.bp -= hit;
+  if (me.bp <= 0) s.field = s.field.filter(u => u !== me);
+}
+
+/** 軽減に回してよい手札（spareMitigation と同じ順）。exclude は今から出すカード */
+function simSpare(hand: Card[], exclude: Card): Card | undefined {
+  const order: Role[] = ['knight', 'beetle', 'dover', 'proud', 'atum', 'jeanne', 'percival', 'brigid'];
+  const keepOne: Role[] = ['atum', 'jeanne', 'percival', 'brigid'];
+  const cands = hand
+    .filter(c => c !== exclude && isGreen(c) && isUnitCard(c) && roleOf(c) !== 'kaguya')
+    .filter(c => {
+      const r = roleOf(c);
+      return !(r && keepOne.includes(r)) || hand.filter(h => h !== exclude && roleOf(h) === r).length >= 2;
+    });
+  const rank = (c: Card): number => {
+    const r = roleOf(c);
+    return r ? order.indexOf(r) : 0;
+  };
+  return cands.sort((a, b) => rank(a) - rank(b))[0];
+}
+
+/**
+ * 1 手を進める。出せなければ undefined。
+ * 解決順はエンジンと同じ：自身の効果 → ブリギッドのおしおき → テトラ → 神風（インターセプト）
+ */
+function simPlay(src: SimState, move: PlanMove, ctx: PlanCtx): SimState | undefined {
+  const card = move.card;
+  const role = roleOf(card);
+  if (move.kind === 'drive' && src.field.length >= MAX_FIELD) return undefined;
+  const s = cloneSim(src);
+  // コストと軽減
+  let cost = card.catalog.cost;
+  if (isGreen(card) && s.zoneMit) {
+    cost = Math.max(cost - 1, 0);
+    s.zoneMit = false;
+  } else if (isGreen(card) && cost > s.cp && cost - 1 <= s.cp) {
+    const spare = simSpare(s.hand, card);
+    if (!spare) return undefined;
+    s.hand = s.hand.filter(c => c !== spare);
+    cost -= 1;
+  }
+  if (cost > s.cp) return undefined;
+  s.cp -= cost;
+  s.hand = s.hand.filter(c => c !== card);
+  s.score -= role ? (KEEP[role] ?? 0.1) : 0.1;
+
+  const comboBefore = s.combo;
+  const brigidOut = s.field.some(u => u.role === 'brigid');
+  const heroes = (): number => s.field.filter(u => u.role === 'jeanne' || u.role === 'percival').length;
+  let me: SimMine;
+  if (move.kind === 'evolve') {
+    const base = s.field[move.base];
+    if (!base) return undefined;
+    me = { role, bp: baseBP(card) + ctx.lifeDamage * 1000, evolve: true };
+    s.field[move.base] = me;
+  } else {
+    me = { role, bp: baseBP(card), evolve: false };
+    s.field.push(me);
+  }
+  const big = card.catalog.cost >= 2;
+
+  // 自身の効果
+  switch (role) {
+    case 'dover':
+      s.cp += 1;
+      s.score += W.draw;
+      if (!comboBefore) s.doverPending = true;
+      break;
+    case 'beetle':
+      s.cp += 2;
+      if (comboBefore) s.score += W.draw;
+      break;
+    case 'knight':
+      if (ctx.greenUnitDeck > 0) s.score += W.draw;
+      break;
+    case 'proud':
+      if (comboBefore) simReduce(s, 5000);
+      break;
+    case 'brigid':
+      s.score += W.draw * 0.8 - W.discard;
+      break;
+    case 'jeanne':
+      simReduce(s, me.bp);
+      break;
+    case 'atum': {
+      const costs = s.opp.map(o => Math.min(o.cost, 7));
+      const n = Math.min(2, costs.length);
+      const mean = costs.length ? costs.reduce((a, b) => a + b, 0) / costs.length : 0;
+      s.cp += mean * n;
+      s.score += n * W.attackBan;
+      break;
+    }
+    case 'gilgamesh': {
+      const lv3 = s.opp.filter(o => o.lv >= 3);
+      if (lv3.length > 0 && lv3.length * 2 >= s.opp.length) {
+        for (const o of lv3) s.score += killValue(o);
+        s.opp = s.opp.filter(o => o.lv < 3);
+      } else s.score += s.opp.length * W.silence;
+      break;
+    }
+    case 'percival':
+      if (s.jeanneDeck <= 0) simReduce(s, heroes() * 2000);
+      break;
+    default:
+      break;
+  }
+  if (brigidOut && big && role !== 'brigid') simOshioki(s, me);
+
+  // パーシヴァル ① ：デッキのジャンヌに進化（もう一度「出た時」が起きる）
+  if (role === 'percival' && s.jeanneDeck > 0 && s.field.includes(me)) {
+    s.jeanneDeck--;
+    const jeanne: SimMine = { role: 'jeanne', bp: 4000 + ctx.lifeDamage * 1000, evolve: true };
+    s.field = s.field.map(u => (u === me ? jeanne : u));
+    simReduce(s, jeanne.bp);
+    if (brigidOut) simOshioki(s, jeanne);
+  }
+  // テトラ：最初に出したユニットで、コスト 7 を 2 枚引く
+  if (s.tetra) {
+    s.tetra = false;
+    s.score += W.draw * 1.6;
+  }
+  // 神風（3CP 払って +5）
+  while (s.kamikaze > 0 && s.greenTrash >= 10 && s.cp >= 3 && s.cp <= 10) {
+    s.cp = Math.min(12, s.cp + 2);
+    s.kamikaze--;
+    s.greenTrash++;
+    s.combo = true;
+    s.ramp++;
+  }
+  s.cp = Math.min(12, s.cp);
+  if (isGreen(card) && big) {
+    s.combo = true;
+    if (role !== 'dover') s.doverPending = false;
+  }
+  return s;
+}
+
+/** ジャンヌの進化元に一番よい場のユニット（jeanneBaseScore と同じ順） */
+function simJeanneBase(field: SimMine[]): number {
+  const score = (u: SimMine): number => {
+    if (u.evolve) return -1;
+    const order: Partial<Record<Role, number>> = { kaguya: 7, knight: 6, dover: 5, beetle: 4, percival: 3.5, proud: 3 };
+    if (u.role === 'brigid' || u.role === 'atum' || u.role === 'jeanne') return -1;
+    return u.role ? (order[u.role] ?? 1) : 1;
+  };
+  let best = -1;
+  let bestScore = -1;
+  field.forEach((u, i) => {
+    const sc = score(u);
+    if (sc >= 0 && sc > bestScore) {
+      bestScore = sc;
+      best = i;
+    }
+  });
+  return best;
+}
+
+function simMoves(s: SimState): PlanMove[] {
+  const seen = new Set<string>();
+  const moves: PlanMove[] = [];
+  // 同名は Lv の高いものを出す
+  for (const c of [...s.hand].sort((a, b) => b.lv - a.lv)) {
+    if (!(c instanceof Unit) || seen.has(c.catalog.name)) continue;
+    const r = roleOf(c);
+    if (r === 'kaguya') continue;
+    seen.add(c.catalog.name);
+    if (c instanceof Evolve) {
+      const base = simJeanneBase(s.field);
+      if (base >= 0) moves.push({ kind: 'evolve', card: c, base });
+    } else moves.push({ kind: 'drive', card: c });
+  }
+  return moves;
+}
+
+function simTerminal(s: SimState, start: SimState, ctx: PlanCtx): number {
+  let v = s.score + bodyValue(s.field) - bodyValue(start.field);
+  if (s.doverPending && !ctx.handLow) v -= ctx.doverPenalty;
+  return v;
+}
+
+function simSearch(s: SimState, start: SimState, ctx: PlanCtx, depth: number): { score: number; moves: PlanMove[]; end: SimState } {
+  const none: PlanMove[] = [];
+  let best = { score: simTerminal(s, start, ctx), moves: none, end: s };
+  if (depth <= 0) return best;
+  for (const m of simMoves(s)) {
+    const next = simPlay(s, m, ctx);
+    if (!next) continue;
+    const r = simSearch(next, start, ctx, depth - 1);
+    if (r.score > best.score + 1e-9) best = { score: r.score, moves: [m, ...r.moves], end: r.end };
+  }
+  return best;
+}
+
+/**
+ * このターンの展開を探索する（§3.1）。手札のユニットを出す順番を、最大 depth 手まで全部試し、
+ * 倒せる相手・場に残る BP・引ける枚数・神風とアトゥムで増える CP を合わせた評価が一番高い順番を返す。
+ * 相手の盤面と、捨札の緑の枚数（神風の条件）は実際の値を使う。デッキから引くカードは見積もりだけ
+ */
+export function planTurn(
+  core: Core,
+  me: Player,
+  personality: GreenPersonality,
+  depth = 5,
+  hand: Card[] = me.hand
+): TurnPlan {
+  const dc = countDeck(me);
+  const zoneOrHand = (r: Role): number => [...me.hand, ...me.trigger].filter(c => roleOf(c) === r).length;
+  const start: SimState = {
+    cp: me.cp.current,
+    hand: [...hand],
+    field: units(me.field).map(u => ({ role: roleOf(u), bp: u.currentBP, evolve: u instanceof Evolve })),
+    opp: units(me.opponent.field).map(u => ({ bp: u.currentBP, cost: u.catalog.cost, lv: u.lv })),
+    combo: comboActive(core, me),
+    zoneMit: me.trigger.some(c => isGreen(c) && isUnitCard(c)),
+    kamikaze: zoneOrHand('kamikaze'),
+    greenTrash: dc.greenTrash,
+    jeanneDeck: dc.jeanneDeck,
+    tetra: zoneOrHand('tetra') > 0 && dc.big > 0 && me.hand.length < MAX_HAND,
+    doverPending: false,
+    score: 0,
+    ramp: 0,
+  };
+  const ctx: PlanCtx = {
+    lifeDamage: Math.max(me.life.max - me.life.current, 0),
+    greenUnitDeck: dc.greenUnitDeck,
+    doverPenalty: 0.8 * personality.doverConserve,
+    handLow: me.hand.length <= 2 || units(me.field).length === 0,
+  };
+  const r = simSearch(start, start, ctx, depth);
+  return { score: r.score, moves: r.moves, ramp: r.end.ramp, cpEnd: r.end.cp };
+}
+
+/**
+ * かぐや OC の見積もり（§4）。目的は 2 つ：
+ *  - 大量に引いてデッキを回し、使い切ったジャンヌ・ブリギッド・パーシヴァルを引き直す
+ *  - 相手のユニットが少ない時に、OC 後の CP と手札で Lv3 のユニットやプラウドドラゴンを連打して盤面を取る
+ * 失うもの（自分の場・手札）を引いて、planTurn の最善と比べる
+ */
+export function kaguyaValue(me: Player, personality: GreenPersonality, kaguyaCost: number): number {
+  const dc = countDeck(me);
+  const kamikaze =
+    dc.greenTrash >= 10 &&
+    [...me.hand, ...me.trigger].some(c => roleOf(c) === 'kamikaze') &&
+    me.cp.current - kaguyaCost >= 3;
+  const cpAfter = Math.min(12, me.cp.current - kaguyaCost + (kamikaze ? 2 : 0) + 7);
+  // 引く 7 枚に入る主力の見込み（デッキが 7 枚未満なら、残りは新しい 40 枚から）
+  const keyRoles: Role[] = ['jeanne', 'brigid', 'percival'];
+  const keyDeck = me.deck.filter(c => {
+    const r = roleOf(c);
+    return r !== undefined && keyRoles.includes(r);
+  }).length;
+  const keyDraw =
+    dc.deck >= 7 ? (7 * keyDeck) / Math.max(dc.deck, 1) : keyDeck + ((7 - dc.deck) * 9) / 40;
+  const draws = 7 * W.draw * 0.6 + keyDraw * 0.6;
+  const handLoss = me.hand
+    .filter(c => roleOf(c) !== 'kaguya')
+    .reduce((a, c) => a + (fodderScore(c, me, dc) >= 40 ? 0.05 : 0.35), 0);
+  const fieldLoss = units(me.field).reduce((a, u) => a + (u.currentBP / 1000) * W.body * 2 + 0.3, 0);
+  const opp = units(me.opponent.field).length;
+  const oppFew = opp <= 1 ? 1.0 : opp === 2 ? 0.4 : 0;
+  return cpAfter * 0.3 + draws - handLoss - fieldLoss + oppFew + personality.kaguyaBias;
+}
+
+type Mode = 'none' | 'kaguya';
 
 export class GreenRoutineAgent implements Agent {
   readonly name = 'routine-green';
@@ -366,12 +776,13 @@ export class GreenRoutineAgent implements Agent {
     const dc = countDeck(me);
     const key = `${req.gameId}:${core.turn}`;
     // 方針はターンの最初に決めるが、方針なしのまま途中で条件がそろったら（オーバーライドで Lv3 になった等）切り替える
+    const plan = planTurn(core, me, this.personality);
     if (this.turnKey !== key || this.mode === 'none') {
-      const fresh = this.turnKey !== key;
+      if (this.turnKey !== key && plan.ramp > 0 && plan.moves.some(m => roleOf(m.card) === 'atum')) {
+        this.stats.rampTurns++;
+      }
       this.turnKey = key;
-      this.mode = this.chooseMode(me, dc);
-      if (this.mode === 'tetra' && fresh) this.stats.tetraTurns++;
-      if (!fresh && this.mode === 'tetra') this.mode = 'none';
+      this.mode = this.chooseMode(me, plan);
     }
     const find = (pred: (s: CandidateSpec) => boolean): number => specs.findIndex(pred);
 
@@ -382,7 +793,7 @@ export class GreenRoutineAgent implements Agent {
     }
 
     // ② オーバーライド（§4.1）
-    const ov = this.overrideStep(req, me, dc);
+    const ov = this.overrideStep(req, me, dc, plan);
     if (ov >= 0) {
       this.stats.override++;
       return ov;
@@ -399,12 +810,16 @@ export class GreenRoutineAgent implements Agent {
     if (ruin >= 0) return ruin;
 
     // ⑤ ユニットを出す（出す前にトリガーゾーンを準備する）
-    const drive = this.pickDrive(req, me, dc);
-    if (drive >= 0) {
-      const t = this.prepareTrigger(req, me, dc, specs[drive]?.card);
+    // 軽減が要る手は、軽減を置くまで候補に出ないので、先にトリガーゾーンを準備する
+    const move = plan.moves[0];
+    if (move) {
+      const t = this.prepareTrigger(req, me, dc, move.card);
       if (t >= 0) return t;
-      this.countDrive(specs[drive]);
-      return drive;
+      const drive = this.planIndex(specs, move);
+      if (drive >= 0) {
+        this.countDrive(specs[drive]);
+        return drive;
+      }
     }
 
     // ⑥ アタック（負けないアタックだけ）
@@ -423,26 +838,36 @@ export class GreenRoutineAgent implements Agent {
     return find(s => s.kind === 'turnEnd');
   }
 
-  /** ターン最初の判断：かぐや OC か、7CP テトラか */
-  private chooseMode(me: Player, dc: DeckCount): Mode {
-    const hand = me.hand;
-    // 盤面が強い時は OC で場を消さない（かぐやは「困った時」に使う）
-    if (kaguyaReach(hand) >= 3 && !this.boardStrong(me)) {
-      const cost = this.kaguyaCost(me);
-      if (me.cp.current >= cost) {
-        const useful = hand.filter(c => roleOf(c) !== 'kaguya' && fodderScore(c, me, dc) < 40).length;
-        const kamikaze =
-          dc.greenTrash >= 10 &&
-          [...hand, ...me.trigger].some(c => roleOf(c) === 'kamikaze') &&
-          me.cp.current >= cost + 3;
-        if (useful <= this.personality.kaguyaHandMax || dc.deck <= this.personality.kaguyaDeckMax || kamikaze) {
-          return 'kaguya';
-        }
-      }
+  /**
+   * ターン最初の判断：かぐや OC にするか。
+   * このターンの最善の展開（planTurn）と、OC 後の CP と 7 枚の手札（kaguyaValue）を比べる。デッキ枚数は条件にしない
+   */
+  private chooseMode(me: Player, plan: TurnPlan): Mode {
+    if (kaguyaReach(me.hand) < 3 || this.boardStrong(me)) return 'none';
+    const cost = this.kaguyaCost(me);
+    if (me.cp.current < cost) return 'none';
+    return kaguyaValue(me, this.personality, cost) > plan.score ? 'kaguya' : 'none';
+  }
+
+  /** 探索の 1 手目に当たる候補 */
+  private planIndex(specs: CandidateSpec[], move: PlanMove | undefined): number {
+    if (!move) return -1;
+    if (move.kind === 'drive') {
+      const exact = specs.findIndex(s => s.kind === 'drive' && s.card?.id === move.card.id);
+      if (exact >= 0) return exact;
+      return specs.findIndex(s => s.kind === 'drive' && s.card?.catalog.name === move.card.catalog.name);
     }
-    const tetra = [...hand, ...me.trigger].some(c => roleOf(c) === 'tetra');
-    if (tetra && dc.big > 0 && !hand.some(isBig) && me.cp.current >= 7) return 'tetra';
-    return 'none';
+    let best = -1;
+    let bestScore = -Infinity;
+    specs.forEach((s, i) => {
+      if (s.kind !== 'evolve' || s.card?.catalog.name !== move.card.catalog.name || !(s.card2 instanceof Unit)) return;
+      const sc = jeanneBaseScore(s.card2);
+      if (sc >= 0 && sc > bestScore) {
+        bestScore = sc;
+        best = i;
+      }
+    });
+    return best;
   }
 
   /**
@@ -506,7 +931,7 @@ export class GreenRoutineAgent implements Agent {
 
   // ---------------- オーバーライド（§4.1） ----------------
 
-  private overrideStep(req: DecisionRequest, me: Player, dc: DeckCount): number {
+  private overrideStep(req: DecisionRequest, me: Player, dc: DeckCount, plan: TurnPlan): number {
     const kamikazeLive = dc.greenTrash >= 10 && me.trigger.some(c => roleOf(c) === 'kamikaze');
     const free = MAX_TRIGGER - me.trigger.length;
     const inZone = (r: Role): number => me.trigger.filter(c => roleOf(c) === r).length;
@@ -522,7 +947,12 @@ export class GreenRoutineAgent implements Agent {
         const tetras = me.hand.filter(c => roleOf(c) === 'tetra').length + inZone('tetra');
         score = dc.big === 0 || tetras >= 3 ? 3 : 0;
       } else if (r === 'leaf' || r === 'kamikaze' || r === 'trick') score = free < 2 ? 2 : 0;
-      else if (s.card instanceof Unit) score = 5;
+      else if (s.card instanceof Unit) {
+        // 重ねると 1 枚減る。このターンの展開（2 枚目を軽減に使う等）が崩れるなら、先に展開する
+        const target = s.card2;
+        const without = planTurn(req.core, me, this.personality, 5, me.hand.filter(c => c.id !== target?.id));
+        score = without.score >= plan.score - 0.05 ? 5 : 0;
+      }
       // デッキが 0 枚だと、引いた時に 40 枚に戻って捨札が消える（神風の条件がなくなる）
       if (dc.deck === 0 && kamikazeLive && r !== 'kaguya') score = 0;
       if (score > bestScore) {
@@ -638,122 +1068,6 @@ export class GreenRoutineAgent implements Agent {
       return d;
     }
     this.mode = 'none';
-    return -1;
-  }
-
-  // ---------------- ユニットを出す（§3 / §7） ----------------
-
-  private pickDrive(req: DecisionRequest, me: Player, dc: DeckCount): number {
-    const { specs, core } = req;
-    const oppField = units(me.opponent.field);
-    const field = units(me.field);
-    const cp = me.cp.current;
-    const driveOf = (r: Role): number =>
-      specs.findIndex(s => s.kind === 'drive' && roleOf(s.card) === r && !(roleOf(s.card) === 'kaguya'));
-    const onField = (r: Role): boolean => field.some(u => roleOf(u) === r);
-    const combo = comboActive(core, me);
-
-    // 7CP テトラ：まず安いユニットでテトラを踏む（7CP を引いた後の CP を残す）
-    const tetraReady = me.trigger.some(c => roleOf(c) === 'tetra') || me.hand.some(c => roleOf(c) === 'tetra');
-    if (this.mode === 'tetra' && tetraReady && !me.hand.some(isBig)) {
-      for (const r of ['dover', 'knight', 'brigid', 'beetle', 'proud'] as const) {
-        const i = driveOf(r);
-        if (i >= 0) return i;
-      }
-    }
-
-    // ブリギッド（場にいなければ。以後のコスト 2 以上のユニットでおしおき）
-    if (!onField('brigid')) {
-      const i = driveOf('brigid');
-      if (i >= 0) return i;
-    }
-
-    // パーシヴァル（デッキにジャンヌがあれば進化、なければ BP 減少）
-    if (oppField.length > 0 || dc.jeanneDeck > 0) {
-      const i = driveOf('percival');
-      if (i >= 0) return i;
-    }
-
-    // ジャンヌ（進化元：ブロックナイト ＞ ドーバー ＞ …。ブリギッドは残す）
-    let jeanne = -1;
-    let jeanneScore = -Infinity;
-    specs.forEach((s, i) => {
-      if (s.kind !== 'evolve' || roleOf(s.card) !== 'jeanne' || !(s.card2 instanceof Unit)) return;
-      const sc = jeanneBaseScore(s.card2);
-      if (sc >= 0 && sc > jeanneScore) {
-        jeanneScore = sc;
-        jeanne = i;
-      }
-    });
-    if (jeanne >= 0) return jeanne;
-
-    // アトゥム（相手にユニットがいれば CP が戻る）
-    if (oppField.length > 0) {
-      const i = driveOf('atum');
-      if (i >= 0) return i;
-    }
-
-    // ギルガメッシュ（相手が 2 体以上、または Lv3 以上がいる）
-    if (oppField.length >= 2 || oppField.some(u => u.lv >= 3)) {
-      const i = driveOf('gilgamesh');
-      if (i >= 0) return i;
-    }
-
-    // ドーバーデーモン：連撃の起点として、後に出すコスト 3 以上のユニットがある時
-    const dover = driveOf('dover');
-    if (dover >= 0 && !combo) {
-      const card = specs[dover]?.card;
-      const after = cp - (card ? this.costFor(me, card) : 2) + 1;
-      const follower = me.hand.some(c => {
-        const r = roleOf(c);
-        return (r === 'proud' || r === 'beetle' || r === 'percival' || r === 'jeanne') && c.catalog.cost <= after;
-      });
-      if (follower) return dover;
-    }
-
-    // プラウドドラゴン（連撃で BP −5000）
-    if (combo && oppField.length > 0) {
-      const i = driveOf('proud');
-      if (i >= 0) return i;
-    }
-
-    // グラインドビートル（CP+2、連撃なら 1 枚引く）
-    {
-      const i = driveOf('beetle');
-      if (i >= 0) return i;
-    }
-
-    // 相手の場が空でも、CP が余るならアトゥム（アタッカー）
-    {
-      const i = driveOf('atum');
-      if (i >= 0) return i;
-    }
-
-    // ブロックナイト（デッキに緑のユニットが残っている時の置き役）
-    if (dc.greenUnitDeck > 0 && me.hand.length < MAX_HAND) {
-      const i = driveOf('knight');
-      if (i >= 0) return i;
-    }
-
-    // ドーバーデーモン（起点にならない時は温存。ドロー源が多い・手札が少ない時は出す）
-    if (
-      dover >= 0 &&
-      (combo || me.hand.length <= 2 || field.length === 0 || this.rng() >= this.personality.doverConserve)
-    ) {
-      return dover;
-    }
-
-    // CP が余った：次のターンのアタッカー・壁を出す（パーシヴァル ＞ プラウドドラゴン ＞ ギルガメッシュ）
-    if (field.length < 4) {
-      for (const r of ['percival', 'proud'] as const) {
-        const i = driveOf(r);
-        if (i >= 0) return i;
-      }
-      if (field.length <= 1) {
-        const i = driveOf('gilgamesh');
-        if (i >= 0) return i;
-      }
-    }
     return -1;
   }
 
