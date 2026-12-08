@@ -24,7 +24,10 @@ import {
   canBlock,
   chooseBlock,
   isUnitCard,
-  lethalNow,
+  lethalAttacker,
+  pickOwnLoss,
+  pickRemovalTarget,
+  prepareDrive,
   units,
 } from './routine-common';
 
@@ -774,9 +777,10 @@ export class BlueRoutineAgent implements Agent {
     const find = (pred: (s: CandidateSpec) => boolean): number => specs.findIndex(pred);
     const plan = planBlueTurn(core, me);
 
-    // ① リーサル
-    if (lethalNow(me)) {
-      const i = find(s => s.kind === 'attack');
+    // ① リーサル（BP の高い順にアタック）
+    const lethal = lethalAttacker(me);
+    if (lethal) {
+      const i = find(s => s.kind === 'attack' && s.card?.id === lethal.id);
       if (i >= 0) return i;
     }
 
@@ -800,6 +804,8 @@ export class BlueRoutineAgent implements Agent {
     if (move) {
       const t = this.prepareTrigger(req, me, dc, move.card, move.spare);
       if (t >= 0) return t;
+      const room = this.handRoomStep(req, me, dc, move.card, move.spare);
+      if (room >= 0) return room;
       const drive = this.planIndex(specs, move);
       if (drive >= 0) {
         this.countDrive(specs[drive]);
@@ -1033,6 +1039,46 @@ export class BlueRoutineAgent implements Agent {
       }
     }
     return -1;
+  }
+
+  /** 出したユニット自身が引く枚数（サーチ） */
+  private selfDraws(me: Player, dc: BlueCount, card: Card): number {
+    switch (blueRoleOf(card)) {
+      case 'makigai':
+        return dc.blueUnitDeck > 0 ? 1 : 0;
+      case 'stella':
+        return dc.oceanDeck > 0 ? 1 : 0;
+      case 'haniwa':
+        return me.opponent.hand.length === 0 && dc.makigaiDeck > 0 ? 1 : 0;
+      default:
+        return 0;
+    }
+  }
+
+  /**
+   * 出す前に、引く分の手札の空きを作る（routine-common の prepareDrive）。
+   * テトラ・楽園は条件を満たせば必ず発動するので、引く分が手札の上限を超えるなら、捨てる用のカードを手放す。
+   * 軽減が要る時は、その 1 枠を残す。デッキが少ない時はテトラ・楽園を置かない（引き切らない）
+   */
+  private handRoomStep(req: DecisionRequest, me: Player, dc: BlueCount, card: Card, planned?: Card): number {
+    const silenced = units(me.opponent.field).filter(u => u.hasKeyword('沈黙')).length;
+    const cost = blueCost(card, dc.blueTrash, silenced, req.core.round);
+    const needMit =
+      isBlue(card) && !me.trigger.some(c => isBlue(c) && isUnitCard(c)) && cost > me.cp.current && cost - 1 <= me.cp.current;
+    const low = dc.deck <= req.core.room.rule.system.draw.top + 1;
+    const tetras = me.trigger.filter(c => blueRoleOf(c) === 'tetra').length;
+    return prepareDrive(req, me, {
+      card,
+      selfDraws: this.selfDraws(me, dc, card),
+      reserve: needMit ? 1 : 0,
+      dead: c => {
+        const r = blueRoleOf(c);
+        if (r === 'tetra') return low || dc.bigDeck === 0 || tetras >= 2;
+        if (r === 'paradise') return low || !isOcean(card);
+        return false;
+      },
+      fodder: c => (c.id === planned?.id ? 0 : Math.max(0, fodderScore(c, me, dc) - 39)),
+    });
   }
 
   // ---------------- ターン終了の準備（§6） ----------------
@@ -1277,7 +1323,7 @@ export class BlueRoutineAgent implements Agent {
     if (theirs.length > 0 && mine.length === 0) {
       const targets = theirs.map(c => c.u);
       const byValue = [...targets].sort((a, b) => value(b) - value(a));
-      if (r === 'rhada') return indexOf(byValue[0]);
+      if (r === 'rhada') return indexOf(pickRemovalTarget(targets, value));
       if (r === 'yayoi') {
         // ラダマンティス・オーディンが続くなら倒したい相手、続かなければ価値の低い相手を Lv3 に
         const follow = me.hand.some(c => blueRoleOf(c) === 'rhada' || (blueRoleOf(c) === 'odin' && c.lv >= 3));
@@ -1302,7 +1348,7 @@ export class BlueRoutineAgent implements Agent {
           if (ro === 'levi') return -3;
           return ro === 'odin' || ro === 'mastima' ? 10 : 0;
         };
-        return indexOf([...own].sort((a, b) => keep(a) - keep(b) || a.catalog.cost - b.catalog.cost)[0]);
+        return indexOf(pickOwnLoss(own, keep));
       }
       return indexOf([...own].sort((a, b) => b.currentBP - a.currentBP)[0]);
     }

@@ -3,9 +3,10 @@
  * stdin/stdout で JSON Lines をやり取りする。
  *
  * Python → Worker
- *   {"cmd":"play","games":N,"concurrency":C,"opponent":"self"|"random"|"greedy"|"routine"|"routine-strict"|"routine-green"|"routine-green-strict"|"routine-blue"|"routine-blue-strict","greedy":false,"modelDecks":["red"]}
+ *   {"cmd":"play","games":N,"concurrency":C,"opponent":"self"|"random"|"greedy"|"routine"|"routine-strict"|"routine-green"|"routine-green-strict"|"routine-hitomi"|"routine-hitomi-strict"|"routine-blue"|"routine-blue-strict","greedy":false,"modelDecks":["red"]}
  *   routine は規定の赤単を規定のルーチンで回す相手（試合ごとに性格を抽選）。routine-strict は性格を固定（評価用）
  *   routine-green / routine-green-strict は同じく規定の緑単（神風テトラかぐや）
+ *   routine-hitomi / routine-hitomi-strict は規定のヒトミデメテル（赤緑のアグロ）
  *   routine-blue / routine-blue-strict は同じく規定の青単（テトラ海洋）
  *   modelDecks: モデルの席のデッキを、この名前（named-decks.ts）から試合ごとに抽選する。省略・空ならプールから
  *   {"cmd":"demo","games":N,"concurrency":C,"pilots":["routine","routine-green"],"strict":false}
