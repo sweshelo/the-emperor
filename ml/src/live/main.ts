@@ -2,13 +2,14 @@
  * 対戦サーバ（the-fool）に 1 プレイヤーとして接続し、1 試合を行う。
  *
  *   bun run ml/src/live/main.ts --room <ルームID> [--server ws://localhost:5000] [--deck ml/data/pool.json --deck-name user-12]
- *   --deck-name red / green は規定のデッキ（ml/src/named-decks.ts）を使う
+ *   --deck-name red / green / hitomi は規定のデッキ（ml/src/named-decks.ts）を使う
  *
  * --policy model（既定）は、Python の play_live.py から起動されたときに標準入出力で推論を受ける
  * （stdout はプロトコル専用。ログは stderr）。--policy greedy / random はモデルなしで接続を試すためのもの。
  * --policy routine は規定の赤単を規定のルーチンで回す（--deck を省略すると規定の赤単を使う）。
  * routine-noise は試合ごとに性格（調整値）を抽選する。
  * --policy routine-green / routine-green-noise は規定の緑単（神風テトラかぐや）を規定のルーチンで回す。
+ * --policy routine-hitomi / routine-hitomi-noise は規定のヒトミデメテルを規定のルーチンで回す。
  * --room を省略すると、既定のルールでルームを作って ID を表示し、相手の参加を待つ。
  */
 import { ENV, log } from '../env';
@@ -22,6 +23,12 @@ import {
   STRICT_GREEN_PERSONALITY,
   sampleGreenPersonality,
 } from '../routine-green';
+import {
+  HITOMI_DEMETER_DECK,
+  HitomiRoutineAgent,
+  STRICT_HITOMI_PERSONALITY,
+  sampleHitomiPersonality,
+} from '../routine-hitomi';
 import { connectStdioModel } from '../stdio-model';
 import { NAMED_DECKS, namedDeck } from '../named-decks';
 import { deckProblems, generateDeckPool, loadDeckPool, type DeckList } from '../decks';
@@ -51,6 +58,8 @@ async function makeAgent(): Promise<Agent> {
   if (args.policy === 'routine-noise') return new RoutineAgent(samplePersonality());
   if (args.policy === 'routine-green') return new GreenRoutineAgent(STRICT_GREEN_PERSONALITY);
   if (args.policy === 'routine-green-noise') return new GreenRoutineAgent(sampleGreenPersonality());
+  if (args.policy === 'routine-hitomi') return new HitomiRoutineAgent(STRICT_HITOMI_PERSONALITY);
+  if (args.policy === 'routine-hitomi-noise') return new HitomiRoutineAgent(sampleHitomiPersonality());
   return connectStdioModel();
 }
 
@@ -58,6 +67,7 @@ async function makeAgent(): Promise<Agent> {
 
 async function pickDeck(): Promise<DeckList> {
   if (args.policy?.startsWith('routine-green') && !args.deck) return GREEN_MONO_DECK;
+  if (args.policy?.startsWith('routine-hitomi') && !args.deck) return HITOMI_DEMETER_DECK;
   if (args.policy?.startsWith('routine') && !args.deck) return RED_MONO_DECK;
   // 規定のデッキ（red / green など）は名前だけで選べる
   const named = args['deck-name'];
