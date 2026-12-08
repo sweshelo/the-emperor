@@ -10,6 +10,7 @@
  * routine-noise は試合ごとに性格（調整値）を抽選する。
  * --policy routine-green / routine-green-noise は規定の緑単（神風テトラかぐや）を規定のルーチンで回す。
  * --policy routine-hitomi / routine-hitomi-noise は規定のヒトミデメテルを規定のルーチンで回す。
+ * --policy routine-blue / routine-blue-noise は規定の青単（テトラ海洋）を規定のルーチンで回す。
  * --room を省略すると、既定のルールでルームを作って ID を表示し、相手の参加を待つ。
  */
 import { ENV, log } from '../env';
@@ -29,6 +30,7 @@ import {
   STRICT_HITOMI_PERSONALITY,
   sampleHitomiPersonality,
 } from '../routine-hitomi';
+import { BLUE_MONO_DECK, BlueRoutineAgent, STRICT_BLUE_PERSONALITY, sampleBluePersonality } from '../routine-blue';
 import { connectStdioModel } from '../stdio-model';
 import { NAMED_DECKS, namedDeck } from '../named-decks';
 import { deckProblems, generateDeckPool, loadDeckPool, type DeckList } from '../decks';
@@ -60,6 +62,8 @@ async function makeAgent(): Promise<Agent> {
   if (args.policy === 'routine-green-noise') return new GreenRoutineAgent(sampleGreenPersonality());
   if (args.policy === 'routine-hitomi') return new HitomiRoutineAgent(STRICT_HITOMI_PERSONALITY);
   if (args.policy === 'routine-hitomi-noise') return new HitomiRoutineAgent(sampleHitomiPersonality());
+  if (args.policy === 'routine-blue') return new BlueRoutineAgent(STRICT_BLUE_PERSONALITY);
+  if (args.policy === 'routine-blue-noise') return new BlueRoutineAgent(sampleBluePersonality());
   return connectStdioModel();
 }
 
@@ -68,6 +72,7 @@ async function makeAgent(): Promise<Agent> {
 async function pickDeck(): Promise<DeckList> {
   if (args.policy?.startsWith('routine-green') && !args.deck) return GREEN_MONO_DECK;
   if (args.policy?.startsWith('routine-hitomi') && !args.deck) return HITOMI_DEMETER_DECK;
+  if (args.policy?.startsWith('routine-blue') && !args.deck) return BLUE_MONO_DECK;
   if (args.policy?.startsWith('routine') && !args.deck) return RED_MONO_DECK;
   // 規定のデッキ（red / green など）は名前だけで選べる
   const named = args['deck-name'];

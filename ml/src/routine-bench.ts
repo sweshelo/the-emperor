@@ -5,8 +5,8 @@
  *
  * デッキはエージェントに付いて回る（席を入れ替えてもデッキはそのエージェントのまま）。
  * 同じデッキの組み合わせで A と B の席を入れ替えて 2 試合ずつ行い、先攻・後攻の差を打ち消す。
- * --a-deck / --b-deck: red（規定の赤単）・green（規定の緑単）・hitomi（ヒトミデメテル）・pool（ML_DECKS か自動生成の単色デッキからランダム）
- * --a / --b: routine（赤単のルーチン）・routine-green（緑単のルーチン）・routine-hitomi（ヒトミデメテルのルーチン）・greedy・random
+ * --a-deck / --b-deck: red（規定の赤単）・green（規定の緑単）・hitomi（ヒトミデメテル）・blue（規定の青単）・pool（ML_DECKS か自動生成の単色デッキからランダム）
+ * --a / --b: routine（赤単のルーチン）・routine-green（緑単のルーチン）・routine-hitomi（ヒトミデメテルのルーチン）・routine-blue（青単のルーチン）・greedy・random
  */
 import { ENV, log, resolveFromCwd } from './env';
 import { parseArgs } from 'node:util';
@@ -37,6 +37,14 @@ import {
   sampleHitomiPersonality,
   type HitomiRoutineStats,
 } from './routine-hitomi';
+import {
+  BLUE_MONO_DECK,
+  BlueRoutineAgent,
+  STRICT_BLUE_PERSONALITY,
+  emptyBlueStats,
+  sampleBluePersonality,
+  type BlueRoutineStats,
+} from './routine-blue';
 
 const { values: args } = parseArgs({
   options: {
@@ -61,13 +69,16 @@ function makeAgent(kind: string): Agent {
   if (kind === 'routine-hitomi') {
     return new HitomiRoutineAgent(args.noise ? sampleHitomiPersonality() : STRICT_HITOMI_PERSONALITY);
   }
+  if (kind === 'routine-blue') {
+    return new BlueRoutineAgent(args.noise ? sampleBluePersonality() : STRICT_BLUE_PERSONALITY);
+  }
   if (kind === 'random') return new RandomAgent();
   if (kind === 'greedy') return new GreedyAgent();
-  throw new Error(`--a / --b は routine / routine-green / routine-hitomi / greedy / random のどれか: ${kind}`);
+  throw new Error(`--a / --b は routine / routine-green / routine-hitomi / routine-blue / greedy / random のどれか: ${kind}`);
 }
 
 async function main(): Promise<void> {
-  for (const deck of [RED_MONO_DECK, GREEN_MONO_DECK, HITOMI_DEMETER_DECK]) {
+  for (const deck of [RED_MONO_DECK, GREEN_MONO_DECK, HITOMI_DEMETER_DECK, BLUE_MONO_DECK]) {
     const problems = deckProblems(deck);
     if (problems.length) throw new Error(`規定のデッキ ${deck.name} が使えない: ${problems.join(' / ')}`);
   }
@@ -76,6 +87,7 @@ async function main(): Promise<void> {
     if (kind === 'red') return RED_MONO_DECK;
     if (kind === 'green') return GREEN_MONO_DECK;
     if (kind === 'hitomi') return HITOMI_DEMETER_DECK;
+    if (kind === 'blue') return BLUE_MONO_DECK;
     const d = pool[Math.floor(Math.random() * pool.length)];
     if (!d) throw new Error('deck pool is empty');
     return d;
@@ -96,6 +108,8 @@ async function main(): Promise<void> {
   const greenKeys = Object.keys(greenStats).filter((k): k is keyof GreenRoutineStats => k in greenStats);
   const hitomiStats: HitomiRoutineStats = emptyHitomiStats();
   const hitomiKeys = Object.keys(hitomiStats).filter((k): k is keyof HitomiRoutineStats => k in hitomiStats);
+  const blueStats: BlueRoutineStats = emptyBlueStats();
+  const blueKeys = Object.keys(blueStats).filter((k): k is keyof BlueRoutineStats => k in blueStats);
   const started = Date.now();
 
   for (let p = 0; p < pairs; p++) {
@@ -111,6 +125,7 @@ async function main(): Promise<void> {
         if (ag instanceof RoutineAgent) for (const key of STAT_KEYS) stats[key] += ag.stats[key];
         if (ag instanceof GreenRoutineAgent) for (const key of greenKeys) greenStats[key] += ag.stats[key];
         if (ag instanceof HitomiRoutineAgent) for (const key of hitomiKeys) hitomiStats[key] += ag.stats[key];
+        if (ag instanceof BlueRoutineAgent) for (const key of blueKeys) blueStats[key] += ag.stats[key];
       }
       if (rec.error || rec.winner === null) {
         errors++;
@@ -160,6 +175,14 @@ async function main(): Promise<void> {
             Object.entries(hitomiStats)
               .filter(([k]) => k !== 'games')
               .map(([k, v]) => [k, Number((v / hitomiStats.games).toFixed(2))])
+          )
+        : undefined,
+    bluePerGame:
+      blueStats.games > 0
+        ? Object.fromEntries(
+            Object.entries(blueStats)
+              .filter(([k]) => k !== 'games')
+              .map(([k, v]) => [k, Number((v / blueStats.games).toFixed(2))])
           )
         : undefined,
     seconds: Math.round((Date.now() - started) / 1000),
