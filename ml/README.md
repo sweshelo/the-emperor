@@ -46,6 +46,12 @@ bun run ml:bench 200 16 greedy random      # [試合数] [同時試合数] [A] [
 # 学習（ワーカー数 ≒ CPU コア数）
 python3 ml/python/train.py --iters 100 --workers 4 --games 32 --opponent mix --out ml/runs/exp1
 
+# ルーチン（規定の赤単を規定の回し方で使う、greedy より強い相手）を混ぜる
+python3 ml/python/train.py --opponent mix --mix self,self,greedy,routine --out ml/runs/exp2
+# 規定の緑単（神風テトラかぐや）のルーチンは routine-green
+python3 ml/python/train.py --opponent mix --mix self,self,greedy,routine,routine-green --out ml/runs/exp3
+# 定期評価の相手は --eval-opponents（既定 random,greedy,routine。routine / routine-green の評価は性格を固定）
+
 # ワーカー数・推論デバイス・PyTorch スレッド数の比較（学習を止めて CPU が空いている状態で）
 python3 ml/python/bench.py --workers 4,8,12 --infer-device cpu,cuda --torch-threads 0,2,4 --ckpt ml/runs/exp1/latest.pt
 
@@ -72,6 +78,10 @@ python3 ml/python/analyze.py --ckpt ml/runs/exp1/latest.pt --games 4 --opponent 
 | `src/game.ts` | 1試合を最後まで進めるドライバ。メイン行動・効果の選択・ブロック・インターセプト・マリガンをすべて `Agent.decide()` へ |
 | `src/encode.ts` | 手番側から見える情報だけを特徴量化（相手の手札・伏せトリガーは枚数のみ） |
 | `src/agents.ts` | `RandomAgent` と `GreedyAgent`（評価用ベースライン） |
+| `src/routine.ts` | `RoutineAgent`：規定のデッキ（赤単ラー）を規定のルーチンで回すルール型の相手。回し方は [docs/red-mono-routine.md](docs/red-mono-routine.md) |
+| `src/routine-green.ts` | `GreenRoutineAgent`：規定のデッキ（緑単・神風テトラかぐや）を規定のルーチンで回すルール型の相手。回し方は [docs/green-mono-routine.md](docs/green-mono-routine.md) |
+| `src/routine-common.ts` | ルーチンのデッキに依らない部分（ブロック・アタックの判断など）。赤単・緑単の両方から使う |
+| `src/routine-bench.ts` | ルーチンと greedy を、デッキを固定したまま席を入れ替えて対戦させ、勝率を測る |
 | `src/worker.ts` | Python と JSONL で通信する自己対戦ワーカー。複数試合の推論要求をまとめてバッチ送信 |
 | `python/coj_ml/model.py` | 共有 Transformer エンコーダ＋文脈トークン＋ポインタ型候補スコア＋価値ヘッド |
 | `python/coj_ml/ppo.py` | GAE による信用割当と PPO 更新 |
@@ -188,6 +198,22 @@ PowerShell では `$env:ML_DECKS="ml/data/pool.json"` を先に実行してく�
 
 選んだ手・評価値（V(s)、-1〜+1 の勝率見込み）・上位候補の確率がターミナルに表示されます。
 モデルを使わずに接続だけ試すときは `bun run ml/src/live/main.ts --room <ID> --policy greedy` です。
+
+### ルーチン（赤単ラー）と対戦する
+
+`--policy routine` で、規定の赤単を規定のルーチン（[docs/red-mono-routine.md](docs/red-mono-routine.md)）で回す相手が参加します。
+`--deck` を省略すると規定の赤単を使います（`ML_DECKS` が設定されていると、そちらのデッキになるので注意）。
+`--policy routine-noise` は、試合ごとに性格（調整値）を抽選します。
+
+```sh
+bun run ml/src/live/main.ts --policy routine --name ルーチン --room <ルームID>
+```
+
+`--policy routine-green`（`routine-green-noise`）で、規定の緑単（[docs/green-mono-routine.md](docs/green-mono-routine.md)）を回す相手になります。
+サーバからは効果の起点イベントが届かないため、インターセプト（神風・一葉・トリトリ）は「自分のターンに出たユニットへの反応」とみなして判断します。
+
+`--room` を省略すると、ルームを作って ID を表示し、参加を待ちます。
+サーバ（the-fool）を手元で動かす場合は、`PORT=5000 bun run src/index.ts` のようにポートを指定してください（指定しないと Bun の既定の 3000 番で起動します）。
 
 対戦時の観測は学習時と同じものを目指していますが、サーバから届く情報の都合で次の点だけ異なります。
 

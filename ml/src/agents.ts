@@ -42,6 +42,8 @@ export interface Agent {
   readonly record: boolean;
   /** true の場合、補助課題の正解ラベル（aux）を受け取る */
   readonly wantsAux?: boolean;
+  /** true の場合、メインの候補に「手札を捨てる」を含める（観測には含まれない種類なので、モデルには使わない） */
+  readonly wantsDiscard?: boolean;
   decide(req: DecisionRequest): Promise<DecisionResult>;
 }
 

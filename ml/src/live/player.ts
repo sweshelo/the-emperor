@@ -232,7 +232,7 @@ export class LivePlayer {
       log(`--- ラウンド ${body.game.round} ターン ${body.game.turn}（自分の手番）`);
     }
     const shadow = this.tracker.shadow();
-    let candidates = enumerateMainActions(shadow.core, shadow.me);
+    let candidates = enumerateMainActions(shadow.core, shadow.me, { discard: this.agent.wantsDiscard === true });
     if (this.actionsThisTurn >= this.opts.maxActionsPerTurn) candidates = candidates.filter(c => c.spec.kind === 'turnEnd');
     const i = await this.decide(
       'main',

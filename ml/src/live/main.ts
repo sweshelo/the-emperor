@@ -5,12 +5,22 @@
  *
  * --policy model（既定）は、Python の play_live.py から起動されたときに標準入出力で推論を受ける
  * （stdout はプロトコル専用。ログは stderr）。--policy greedy / random はモデルなしで接続を試すためのもの。
+ * --policy routine は規定の赤単を規定のルーチンで回す（--deck を省略すると規定の赤単を使う）。
+ * routine-noise は試合ごとに性格（調整値）を抽選する。
+ * --policy routine-green / routine-green-noise は規定の緑単（神風テトラかぐや）を規定のルーチンで回す。
  * --room を省略すると、既定のルールでルームを作って ID を表示し、相手の参加を待つ。
  */
 import { ENV, log } from '../env';
 import { parseArgs } from 'node:util';
 import { config } from '@/config';
 import { GreedyAgent, RandomAgent, type Agent } from '../agents';
+import { RED_MONO_DECK, RoutineAgent, STRICT_PERSONALITY, samplePersonality } from '../routine';
+import {
+  GREEN_MONO_DECK,
+  GreenRoutineAgent,
+  STRICT_GREEN_PERSONALITY,
+  sampleGreenPersonality,
+} from '../routine-green';
 import { connectStdioModel } from '../stdio-model';
 import { deckProblems, generateDeckPool, loadDeckPool, type DeckList } from '../decks';
 import { LivePlayer, type OutMessage } from './player';
@@ -35,12 +45,18 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'obj
 async function makeAgent(): Promise<Agent> {
   if (args.policy === 'greedy') return new GreedyAgent();
   if (args.policy === 'random') return new RandomAgent();
+  if (args.policy === 'routine') return new RoutineAgent(STRICT_PERSONALITY);
+  if (args.policy === 'routine-noise') return new RoutineAgent(samplePersonality());
+  if (args.policy === 'routine-green') return new GreenRoutineAgent(STRICT_GREEN_PERSONALITY);
+  if (args.policy === 'routine-green-noise') return new GreenRoutineAgent(sampleGreenPersonality());
   return connectStdioModel();
 }
 
 // ---- デッキ ----
 
 async function pickDeck(): Promise<DeckList> {
+  if (args.policy?.startsWith('routine-green') && !args.deck) return GREEN_MONO_DECK;
+  if (args.policy?.startsWith('routine') && !args.deck) return RED_MONO_DECK;
   const pool = args.deck ? await loadDeckPool(args.deck) : generateDeckPool(Date.now() % 100000);
   const wanted = args['deck-name'];
   const deck = wanted ? pool.find(d => d.name === wanted) : pool[Math.floor(Math.random() * pool.length)];

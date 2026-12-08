@@ -38,7 +38,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--games", type=int, default=4)
-    ap.add_argument("--opponent", default="greedy", choices=["random", "greedy", "self"])
+    ap.add_argument("--opponent", default="greedy", choices=["random", "greedy", "routine", "self"])
     ap.add_argument("--top", type=int, default=5)
     ap.add_argument("--out", default=None, help="勝率推移を JSON で保存するパス")
     args = ap.parse_args()
