@@ -55,7 +55,12 @@ function canJoker(core: Core, player: Player, joker: Joker): boolean {
   }
 }
 
-export function enumerateMainActions(core: Core, player: Player): MainAction[] {
+export interface EnumerateOptions {
+  /** 手札を捨てる候補も出す（ルール型の相手用。モデルの観測には含めない） */
+  discard?: boolean;
+}
+
+export function enumerateMainActions(core: Core, player: Player, opts: EnumerateOptions = {}): MainAction[] {
   const rule = core.room.rule;
   const actions: MainAction[] = [];
   const pid = player.id;
@@ -148,6 +153,17 @@ export function enumerateMainActions(core: Core, player: Player): MainAction[] {
       spec: { kind: 'joker', card: joker },
       message: toMessage({ type: 'JokerDrive', player: pid, target: joker }),
     });
+  }
+
+  // 手札を捨てる（ジョーカー以外）
+  if (opts.discard) {
+    for (const card of player.hand) {
+      if (card instanceof Joker) continue;
+      actions.push({
+        spec: { kind: 'discard', card },
+        message: toMessage({ type: 'Discard', player: pid, target: card }),
+      });
+    }
   }
 
   // ターン終了（常に合法）。ジョーカーゲージは残り時間比で増えるため中間値を渡す

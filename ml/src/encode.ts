@@ -126,6 +126,12 @@ export const ACTION_KINDS = [
   'mulliganKeep',
 ] as const;
 export type ActionKind = (typeof ACTION_KINDS)[number];
+/**
+ * 観測（モデルの入力）に含めない候補の種類。ルール型の相手だけが使う（wantsDiscard）。
+ * ACTION_KINDS に足すと候補の次元が変わり、既存のチェックポイントが読めなくなるため分けている。
+ */
+export type ExtraActionKind = 'discard';
+export type CandidateKind = ActionKind | ExtraActionKind;
 export const MAX_OPTION_INDEX = 4;
 export const CANDIDATE_DIM = ACTION_KINDS.length + MAX_OPTION_INDEX + 1;
 
@@ -165,7 +171,7 @@ export interface PromptContext {
 }
 
 export interface CandidateSpec {
-  kind: ActionKind;
+  kind: CandidateKind;
   /** 参照するカード（エンティティとして登録されていなければ追加される） */
   card?: Card;
   /** 2つ目に参照するカード（進化元など） */
@@ -367,7 +373,7 @@ export class ObservationBuilder {
     const cref: number[] = [];
     const cref2: number[] = [];
     for (const c of candidates) {
-      const kind = oneHot(ACTION_KINDS.length, ACTION_KINDS.indexOf(c.kind));
+      const kind = oneHot(ACTION_KINDS.length, ACTION_KINDS.findIndex(k => k === c.kind));
       const opt = oneHot(MAX_OPTION_INDEX, c.optionIndex ?? -1);
       const isOpp = c.card && c.card.owner.id !== this.me.id ? 1 : 0;
       cf.push([...kind, ...opt, isOpp]);

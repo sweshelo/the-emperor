@@ -34,7 +34,7 @@ const { values: args } = parseArgs({
   },
 });
 
-const STAT_KEYS: (keyof RoutineStats)[] = ['games', 'combos', 'lilith', 'ra', 'tower', 'sacrifice', 'asmodeus'];
+const STAT_KEYS: (keyof RoutineStats)[] = ['games', 'combos', 'lilith', 'ra', 'tower', 'sacrifice', 'asmodeus', 'discard', 'withdraw'];
 
 function makeAgent(kind: string): Agent {
   if (kind === 'routine') return new RoutineAgent(args.noise ? samplePersonality() : STRICT_PERSONALITY);

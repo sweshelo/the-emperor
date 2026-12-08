@@ -52,15 +52,18 @@ export interface RoutinePersonality {
   raConserve: number;
   /** リーサルでなくても、この点数以上取れるならコンボを実行する */
   comboMinDamage: number;
-  /** 人身御供を使う基準：相手の上位 2 体の BP 合計 ÷ 自分の場の BP 合計 がこれ以上 */
-  sacrificeRatio: number;
+  /** 人身御供の後、相手の次のアタックで受けてよいダメージ（ライフ許容度） */
+  sacrificeMaxDamage: number;
+  /** アスモデウスの火力を上げるために捨ててよい手札の枚数 */
+  asmoMaxDiscards: number;
 }
 
 export const STRICT_PERSONALITY: RoutinePersonality = {
   riskyAttack: 0,
   raConserve: 0.8,
   comboMinDamage: 4,
-  sacrificeRatio: 1.5,
+  sacrificeMaxDamage: 2,
+  asmoMaxDiscards: 4,
 };
 
 export function samplePersonality(rng: () => number = Math.random): RoutinePersonality {
@@ -68,7 +71,8 @@ export function samplePersonality(rng: () => number = Math.random): RoutinePerso
     riskyAttack: 0.05 + rng() * 0.3,
     raConserve: rng() * 0.6,
     comboMinDamage: 4 + Math.floor(rng() * 4),
-    sacrificeRatio: 1 + rng() * 1.5,
+    sacrificeMaxDamage: rng() < 0.5 ? 1 : 2,
+    asmoMaxDiscards: 2 + Math.floor(rng() * 4),
   };
 }
 
@@ -80,6 +84,8 @@ export interface RoutineStats {
   tower: number;
   sacrifice: number;
   asmodeus: number;
+  discard: number;
+  withdraw: number;
 }
 
 export const emptyRoutineStats = (): RoutineStats => ({
@@ -90,6 +96,8 @@ export const emptyRoutineStats = (): RoutineStats => ({
   tower: 0,
   sacrifice: 0,
   asmodeus: 0,
+  discard: 0,
+  withdraw: 0,
 });
 
 const MAX_FIELD = 5;
@@ -132,10 +140,17 @@ function pickDamageTarget(targets: Unit[], dmg: number): Unit | undefined {
 export class RoutineAgent implements Agent {
   readonly name = 'routine';
   readonly record = false;
+  readonly wantsDiscard = true;
   readonly stats: RoutineStats = emptyRoutineStats();
   private readonly personality: RoutinePersonality;
   /** コンボ中の試合とターン（`${gameId}:${turn}`） */
   private comboKey = '';
+  /** 人身御供の準備をしているターン（`${gameId}:${turn}`） */
+  private sacrificeKey = '';
+  /** 人身御供を発動する予定の試合（相手ターン開始時に使う） */
+  private sacrificeArmed = '';
+  /** アスモデウスで焼き払うと決めたターン */
+  private asmoKey = '';
   private lastGame = '';
 
   constructor(
@@ -242,6 +257,26 @@ export class RoutineAgent implements Agent {
       if (i >= 0) return i;
     }
 
+    // ①' アスモデウスで相手の場を焼き払う（必要なら手札を捨てて火力を上げる）
+    const committed = this.asmoKey === key;
+    const plan = this.asmoPlan(me, committed);
+    if (plan) {
+      if (!committed) {
+        this.asmoKey = key;
+        this.stats.asmodeus++;
+      }
+      const i = this.asmoStep(req, me, plan);
+      if (i >= 0) return i;
+    }
+
+    // ①'' 人身御供の準備（1 体だけ残して撤退し、1CP 残してターンを終える）
+    if (this.sacrificeKey === key || this.sacrificeReady(me)) {
+      this.sacrificeKey = key;
+      const i = this.sacrificeStep(req, me);
+      if (i >= 0) return i;
+      this.sacrificeKey = '';
+    }
+
     // ② 進化元が足りない：カブト姫（なければ安いユニット）
     const hasEvolveCard = inHand(RED.lilith) || inHand(RED.ra);
     const hasBase = field.some(u => baseScore(u) >= 0);
@@ -317,18 +352,6 @@ export class RoutineAgent implements Agent {
       if (i >= 0) return i;
     }
 
-    // ⑧ アスモデウス：焼いた数が得になる時
-    const asmo = driveOf(RED.asmodeus);
-    if (asmo >= 0) {
-      const dmg = me.trash.filter(isRed).length * 500;
-      const killed = oppField.filter(u => u.currentBP <= dmg).length;
-      const lost = field.filter(u => u.currentBP <= dmg).length;
-      if (killed >= 2 || (killed >= 1 && killed > lost) || (oppField.length === 0 && me.trash.length >= 10)) {
-        this.stats.asmodeus++;
-        return asmo;
-      }
-    }
-
     // ⑨ 安いユニットを並べる（フェリア・カーリーはコンボ用に温存）
     if (field.length < MAX_FIELD) {
       for (const id of [RED.heatDragon, RED.kabuto, RED.wiener, RED.flamey]) {
@@ -366,11 +389,6 @@ export class RoutineAgent implements Agent {
     }
 
     // ⑫ トリガーゾーン
-    // 人身御供は自分の場も消えるので、ターンの最後にセットする（発動するかは相手ターンの開始時に決める）
-    if (oppField.some(isProblem) || walls.some(u => !u.hasKeyword('加護'))) {
-      const sacrificeSet = find('triggerSet', s => idOf(s.card) === RED.sacrifice);
-      if (sacrificeSet >= 0 && this.sacrificeWorth(me, oppField)) return sacrificeSet;
-    }
     const reserve = inHand(RED.lilith) && !onField(RED.lilith) ? 2 : 0;
     if (triggerFree > reserve) {
       for (const id of [RED.visitor, RED.grimoire, RED.journey]) {
@@ -392,8 +410,9 @@ export class RoutineAgent implements Agent {
     const counts = new Map<string, number>();
     for (const c of me.hand) counts.set(idOf(c), (counts.get(idOf(c)) ?? 0) + 1);
     const order: string[] = [];
-    if (cp < 6) order.push(RED.asmodeus);
+    // アスモデウスはフィニッシャーなので、2 枚以上ある時だけ軽減に回す
     order.push(RED.flamey);
+    if ((counts.get(RED.asmodeus) ?? 0) >= 2) order.push(RED.asmodeus);
     if ((counts.get(RED.astaroth) ?? 0) >= 2 || cp < 4) order.push(RED.astaroth);
     if ((counts.get(RED.kali) ?? 0) >= 2) order.push(RED.kali);
     if ((counts.get(RED.heatDragon) ?? 0) >= 2) order.push(RED.heatDragon);
@@ -439,15 +458,202 @@ export class RoutineAgent implements Agent {
     return this.rng() < this.personality.riskyAttack;
   }
 
-  /** 人身御供（自分の場も消える）を使う価値があるか */
-  private sacrificeWorth(me: Player, oppField: Unit[]): boolean {
-    const mine = units(me.field).reduce((a, u) => a + u.currentBP, 0);
-    const top2 = [...oppField]
-      .filter(u => !u.hasKeyword('加護'))
-      .sort((a, b) => b.currentBP - a.currentBP)
-      .slice(0, 2)
-      .reduce((a, u) => a + u.currentBP + (isProblem(u) ? 5000 : 0), 0);
-    return mine === 0 || top2 >= mine * this.personality.sacrificeRatio;
+  // ---------------- 人身御供 ----------------
+
+  /**
+   * 人身御供を使うべきか。
+   * - 人身御供でしか倒せない相手（【秩序の盾】【王の治癒力】【不滅】、ジャンヌダルク）がいて、消滅させられる
+   * - 自分の場が全て消えるので、次の相手のアタックで受けるダメージがライフ許容度以下、かつライフ未満
+   * - 発動の 1CP と、残す 1 体を用意できる
+   */
+  private sacrificeReady(me: Player): boolean {
+    const inTrigger = me.trigger.find(c => idOf(c) === RED.sacrifice);
+    const inHand = me.hand.find(c => idOf(c) === RED.sacrifice);
+    const card = inTrigger ?? inHand;
+    if (!card) return false;
+    if (!inTrigger && me.trigger.length >= MAX_TRIGGER) return false;
+
+    const oppField = units(me.opponent.field);
+    const removable = (u: Unit): boolean => !u.hasKeyword('加護') && !u.hasKeyword('消滅効果耐性');
+    const targets = oppField.filter(u => isProblem(u) && removable(u));
+    if (targets.length === 0) return false;
+
+    // 相手の次のターンにアタックできるユニット（【攻撃禁止】【呪縛】・ウィルスは除く）
+    const canAttackNext = (u: Unit): boolean =>
+      !u.hasKeyword('攻撃禁止') && !u.hasKeyword('呪縛') && !(u.catalog.species?.includes('ウィルス') ?? false);
+    const slots = card.lv >= 3 ? 3 : 2;
+    const rest = oppField
+      .filter(u => !targets.includes(u) && removable(u) && canAttackNext(u))
+      .sort((a, b) => b.currentBP - a.currentBP);
+    const removed = [...targets, ...rest].slice(0, slots);
+    const remaining = oppField.filter(u => !removed.includes(u) && canAttackNext(u)).length;
+    if (remaining > this.personality.sacrificeMaxDamage || remaining >= me.life.current) return false;
+
+    // 1CP を残せるか。場が空なら、残す 1 体を出す CP も要る
+    const field = units(me.field);
+    if (field.length > 0) return me.cp.current >= 1;
+    return this.keeperDrive(me) !== undefined;
+  }
+
+  /** 場が空の時に、人身御供のために出すユニット（1CP を残して出せるもの） */
+  private keeperDrive(me: Player): string | undefined {
+    const mit = me.trigger.some(c => isRed(c) && isUnitCard(c)) ? 1 : 0;
+    for (const id of [RED.kabuto, RED.wiener, RED.heatDragon, RED.flamey]) {
+      const card = me.hand.find(c => idOf(c) === id);
+      if (card && me.cp.current - Math.max(card.catalog.cost - mit, 0) >= 1) return id;
+    }
+    return undefined;
+  }
+
+  /**
+   * 人身御供で消える 1 体。消滅したカードは捨札に行かず、アスモデウスの火力にならないので、
+   * 失ってよいものを残し、他は撤退で捨札に送る。【複製】は場を離れると消えるので第一候補
+   */
+  private keeper(field: Unit[]): Unit | undefined {
+    const score = (u: Unit): number => {
+      const id = idOf(u);
+      if (id === RED.kabuto && u.isCopy) return 100;
+      if (u.isCopy) return 90;
+      if (id === RED.astaroth) return 50;
+      if (id === RED.flamey) return 40;
+      if (id === RED.heatDragon) return 30;
+      return 10 - u.catalog.cost;
+    };
+    return [...field].sort((a, b) => score(b) - score(a))[0];
+  }
+
+  private sacrificeStep(req: DecisionRequest, me: Player): number {
+    const { specs } = req;
+    const find = (pred: (s: CandidateSpec) => boolean): number => specs.findIndex(pred);
+    // 1. 人身御供をセット
+    if (!me.trigger.some(c => idOf(c) === RED.sacrifice)) {
+      return find(s => s.kind === 'triggerSet' && idOf(s.card) === RED.sacrifice);
+    }
+    let field = units(me.field);
+    // 2. 場が空なら、残す 1 体を出す
+    if (field.length === 0) {
+      const id = this.keeperDrive(me);
+      return id ? find(s => s.kind === 'drive' && idOf(s.card) === id) : -1;
+    }
+    const keep = this.keeper(field);
+    field = field.filter(u => u.id !== keep?.id);
+    // 3. どうせ消えるユニットでアタック
+    for (const u of field.filter(canAttackNow)) {
+      const i = find(s => s.kind === 'attack' && s.card?.id === u.id);
+      if (i >= 0) return i;
+    }
+    // 4. 残す 1 体以外は撤退して捨札へ
+    for (const u of field) {
+      const i = find(s => s.kind === 'withdraw' && s.card?.id === u.id);
+      if (i >= 0) {
+        this.stats.withdraw++;
+        return i;
+      }
+    }
+    // 5. 1CP 残してターン終了
+    if (me.cp.current < 1) return -1;
+    this.sacrificeArmed = req.gameId;
+    return find(s => s.kind === 'turnEnd');
+  }
+
+  // ---------------- アスモデウス ----------------
+
+  /**
+   * アスモデウスで相手の場を全て焼き払う計画。
+   * 火力は召喚時点の捨札の赤 × 500。軽減に使ったカードは召喚と同時に捨札に行くので数に入る。
+   * 足りなければ赤のカードを捨てて火力を上げる。コスト 1 のカブト姫・デビルウィンナーを先に出して
+   * 焼かれるようにすると、アスモデウスが【スピードムーブ】を得てそのままアタックできる。
+   * committed は、このターンにすでに計画を始めた（判断基準を満たさなくなっても続ける）こと。
+   */
+  private asmoPlan(me: Player, committed: boolean): { discards: Card[]; booster?: string } | undefined {
+    const asmo = me.hand.find(c => idOf(c) === RED.asmodeus);
+    if (!asmo) return undefined;
+    const opp = me.opponent;
+    const field = units(me.field);
+    const targets = units(opp.field).filter(u => !u.hasKeyword('不滅'));
+    if (targets.length === 0) return undefined;
+    const needUnits = Math.ceil(Math.max(...targets.map(u => u.currentBP)) / 500);
+    const redTrash = me.trash.filter(isRed).length;
+    const mits = me.trigger.filter(c => isRed(c) && isUnitCard(c)).length;
+
+    type Plan = { discards: Card[]; booster?: string; speed: boolean; lethal: boolean; loss: number };
+    let best: Plan | undefined;
+    for (const booster of [RED.kabuto, RED.wiener, undefined]) {
+      const boosterCard = booster ? me.hand.find(c => idOf(c) === booster) : undefined;
+      if (booster && !boosterCard) continue;
+      let m = mits;
+      let consumed = 0;
+      let cost = 0;
+      const pay = (c: number): void => {
+        if (m > 0 && c > 0) {
+          m--;
+          consumed++;
+          cost += c - 1;
+        } else cost += c;
+      };
+      if (boosterCard) pay(boosterCard.catalog.cost);
+      pay(asmo.catalog.cost);
+      if (cost > me.cp.current) continue;
+      const bodies = booster === RED.kabuto ? 2 : booster ? 1 : 0;
+      if (field.length + Math.min(bodies, 1) + 1 > MAX_FIELD) continue;
+
+      // 捨てる候補：赤のカードを、要らない順に（出すアスモデウスとブースターは除く）
+      const order: string[] = [RED.ra, RED.flamey, RED.astaroth, RED.lilith, RED.heatDragon, RED.wiener, RED.kabuto, RED.kali, RED.feria, RED.asmodeus];
+      const discardable = me.hand
+        .filter(c => c.id !== asmo.id && c.id !== boosterCard?.id && isRed(c))
+        .sort((a, b) => order.indexOf(idOf(a)) - order.indexOf(idOf(b)));
+      const k = Math.max(0, needUnits - redTrash - consumed);
+      if (k > discardable.length || (!committed && k > this.personality.asmoMaxDiscards)) continue;
+      const dmg = (redTrash + consumed + k) * 500;
+
+      // 自分の場の被害と、焼いた後のアタッカー
+      const boosterBP = booster === RED.kabuto ? 3000 : booster === RED.wiener ? 1000 : Infinity;
+      const dying = field.filter(u => u.currentBP <= dmg);
+      const speed = boosterBP <= dmg || dying.length > 0;
+      const loss = dying.filter(u => !u.isCopy).reduce((a, u) => a + u.catalog.cost + (u instanceof Evolve ? 3 : 0), 0);
+      const attackers = (speed ? 1 : 0) + field.filter(u => u.currentBP > dmg && canAttackNow(u)).length;
+      const lethal = attackers >= opp.life.current;
+      const plan: Plan = { discards: discardable.slice(0, k), booster: boosterBP <= dmg ? booster : undefined, speed, lethal, loss };
+      if (!best || score(plan) > score(best)) best = plan;
+    }
+    function score(p: Plan): number {
+      return (p.lethal ? 1000 : 0) + (p.speed ? 100 : 0) - p.discards.length * 10 - p.loss;
+    }
+    if (!best) return undefined;
+    if (committed) return best;
+
+    // 判断基準：決着するなら実行。そうでなければ 2 体以上焼けて、被害が小さい時。
+    // 手札を捨てる場合は、ティンクル×リンクで数ターン以内に手札を戻せることも条件にする
+    if (best.lethal) return best;
+    if (targets.length < 2 || best.loss > 4) return undefined;
+    if (best.discards.length > 0 && !this.twinkleSoon(me)) return undefined;
+    return best;
+  }
+
+  /** ティンクル×リンクを数ターン（2 ターン程度）以内に使えそうか */
+  private twinkleSoon(me: Player): boolean {
+    const twinkle = [...me.joker.card, ...me.hand].find(c => c.catalog.id === RED.twinkle);
+    if (!twinkle) return false;
+    if (me.hand.some(c => c.id === twinkle.id)) return true;
+    // ゲージ「中」は 53.5。ターン終了とライフダメージで 1 ターンに 10 前後たまる
+    return me.joker.gauge + 20 >= 53.5;
+  }
+
+  private asmoStep(req: DecisionRequest, me: Player, plan: { discards: Card[]; booster?: string }): number {
+    const { specs } = req;
+    const first = plan.discards[0];
+    if (first) {
+      const i = specs.findIndex(s => s.kind === 'discard' && s.card?.id === first.id);
+      if (i >= 0) {
+        this.stats.discard++;
+        return i;
+      }
+    }
+    if (plan.booster) {
+      const i = specs.findIndex(s => s.kind === 'drive' && idOf(s.card) === plan.booster);
+      if (i >= 0) return i;
+    }
+    return specs.findIndex(s => s.kind === 'drive' && idOf(s.card) === RED.asmodeus);
   }
 
   // ---------------- キルコンボ ----------------
@@ -553,7 +759,9 @@ export class RoutineAgent implements Agent {
   private intercept(req: DecisionRequest, me: Player): number {
     const pass = req.specs.findIndex(s => s.kind === 'pass');
     const sacrifice = req.specs.findIndex(s => idOf(s.card) === RED.sacrifice);
-    if (sacrifice >= 0 && this.sacrificeWorth(me, units(me.opponent.field))) {
+    // 自分のターンに準備した時だけ発動する
+    if (sacrifice >= 0 && this.sacrificeArmed === req.gameId && units(me.field).length > 0) {
+      this.sacrificeArmed = '';
       this.stats.sacrifice++;
       return sacrifice;
     }

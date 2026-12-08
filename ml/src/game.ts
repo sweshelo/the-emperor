@@ -294,7 +294,7 @@ async function runGameUnsafe(
         actionsThisTurn = 0;
       }
       const player = core.getTurnPlayer();
-      let candidates = enumerateMainActions(core, player);
+      let candidates = enumerateMainActions(core, player, { discard: agents[seatOf(player.id)].wantsDiscard === true });
       if (actionsThisTurn >= maxActionsPerTurn) candidates = candidates.filter(c => c.spec.kind === 'turnEnd');
       const i = await decide(
         player.id,
