@@ -34,8 +34,17 @@ import {
 const BLUE_COLOR = 3;
 /** レヴィアタンが湧く条件（捨札の青の枚数） */
 export const LEVI_TRASH = 20;
-/** オーディン・マスティマ以外のオーバーライドをする、デッキの残りの下限 */
+/** オーディン・マスティマ以外のオーバーライドをする、デッキの残りの下限（デッキのガードが効いている時だけ） */
 const OVERRIDE_DECK_GUARD = 12;
+
+/**
+ * デッキを 1 周させないガード（デッキが 0 枚で引くと捨札が消え、レヴィアタン・オーディンの条件がリセットされる）。
+ * このデッキは大量に引いて強みを出すので、ガードは自分の場にブロックできるユニットがいない時だけ効かせる
+ * （その時は捨札から湧くレヴィアタンが唯一の守りになる）。それ以外は引ける所で引く（ユーザー指定）
+ */
+export function deckGuard(me: Player): boolean {
+  return !units(me.field).some(canBlock);
+}
 /** マリガンの引き直しの上限（ML の試合の maxMulligans と同じ） */
 export const MULLIGAN_MAX = 10;
 /** 初回に求める手札の点数（ベストの組み合わせ）。引き直すごとに MULLIGAN_STEP ずつ妥協する */
@@ -761,8 +770,10 @@ export function planBlueTurn(
   };
   const inZone = (r: BlueRole): number => me.trigger.filter(c => blueRoleOf(c) === r).length;
   const dance = inZone('dance') + (dc.triggerDeck > 0 ? take('dance', 1) : 0);
-  const tetra = inZone('tetra') + (dc.bigDeck > 0 && dc.deck > 3 ? take('tetra', 2) : 0);
-  const paradise = inZone('paradise') + (dc.deck > 3 && hand.some(c => isOcean(c) && isUnitCard(c)) ? take('paradise', 1) : 0);
+  const guard = deckGuard(me);
+  const deckOk = guard ? dc.deck > 3 : dc.deck > 0;
+  const tetra = inZone('tetra') + (dc.bigDeck > 0 && deckOk ? take('tetra', 2) : 0);
+  const paradise = inZone('paradise') + (deckOk && hand.some(c => isOcean(c) && isUnitCard(c)) ? take('paradise', 1) : 0);
   const start: SimState = {
     cp: me.cp.current + cpDelta,
     hand: [...hand],
@@ -793,7 +804,7 @@ export function planBlueTurn(
     leviTrash: dc.leviTrash,
     paradiseDeck: dc.paradiseDeck,
     canOverride: dc.deck > 0,
-    reserve: core.room.rule.system.draw.top,
+    reserve: guard ? core.room.rule.system.draw.top : 0,
   };
   const r = simSearch(start, start, ctx, me, dc, depth);
   return { score: r.score, moves: r.moves };
@@ -1009,7 +1020,8 @@ export class BlueRoutineAgent implements Agent {
 
   private overrideStep(req: DecisionRequest, me: Player, dc: BlueCount, plan: BlueTurnPlan): number {
     // デッキが 0 枚だと、引いた時に 40 枚に戻って捨札が消える（レヴィアタン・オーディンの条件がなくなる）
-    if (dc.deck === 0) return -1;
+    const guard = deckGuard(me);
+    if (guard && dc.deck === 0) return -1;
     const free = MAX_TRIGGER - me.trigger.length;
     let best = -1;
     let bestScore = 0;
@@ -1028,7 +1040,9 @@ export class BlueRoutineAgent implements Agent {
         if (r === 'levi') score = 4;
       }
       // デッキを引き切らない（40 枚に戻ると捨札が消える）。オーディン・マスティマ以外は、デッキに余裕がある時だけ
-      if (r === 'odin' || r === 'mastima') {
+      if (!guard) {
+        // ブロックできるユニットがいる：デッキを気にせず重ねて引く
+      } else if (r === 'odin' || r === 'mastima') {
         if (dc.deck <= 2) score = 0;
       } else if (dc.deck <= OVERRIDE_DECK_GUARD) score = 0;
       if (score > bestScore) {
@@ -1043,7 +1057,7 @@ export class BlueRoutineAgent implements Agent {
 
   private jokerStep(req: DecisionRequest, me: Player, dc: BlueCount, plan: BlueTurnPlan): number {
     const ruin = req.specs.findIndex(s => s.kind === 'joker' && s.card?.catalog.id === BLUE.ruin);
-    if (ruin >= 0 && dc.deck >= 3 + req.core.room.rule.system.draw.top) {
+    if (ruin >= 0 && (!deckGuard(me) || dc.deck >= 3 + req.core.room.rule.system.draw.top)) {
       const fodder = me.hand.filter(c => fodderScore(c, me, dc) >= 40).length;
       if (fodder >= 2) {
         this.stats.ruin++;
@@ -1090,7 +1104,7 @@ export class BlueRoutineAgent implements Agent {
   // ---------------- 起動（§7.2 / §7.3） ----------------
 
   private stellaBootStep(req: DecisionRequest, me: Player, dc: BlueCount): number {
-    if (dc.deck <= req.core.room.rule.system.draw.top + 1) return -1;
+    if (deckGuard(me) && dc.deck <= req.core.room.rule.system.draw.top + 1) return -1;
     const fodder = me.hand.some(c => fodderScore(c, me, dc) >= 40);
     if (!fodder) return -1;
     const i = req.specs.findIndex(s => s.kind === 'boot' && blueRoleOf(s.card) === 'stella');
@@ -1123,7 +1137,9 @@ export class BlueRoutineAgent implements Agent {
     if (me.trigger.length >= MAX_TRIGGER) return -1;
     const find = (r: BlueRole): number => req.specs.findIndex(s => s.kind === 'triggerSet' && blueRoleOf(s.card) === r);
     const inZone = (r: BlueRole): number => me.trigger.filter(c => blueRoleOf(c) === r).length;
-    const reserve = req.core.room.rule.system.draw.top;
+    // デッキのガードが効いている時は、次のターンに引く分を残す
+    const reserve = deckGuard(me) ? req.core.room.rule.system.draw.top : 0;
+    const margin = reserve > 0 ? reserve + 1 : 0;
     // 置いた後に next を出して一連の効果を解決した時、引いた分が手札に収まるか（捨てる用のカードで空きを作れる分は良い）
     const fits = (i: number): number => {
       const set = req.specs[i]?.card;
@@ -1143,13 +1159,13 @@ export class BlueRoutineAgent implements Agent {
       if (i >= 0) return i;
     }
     // テトラ：デッキにオーディン・マスティマが残っている
-    if (dc.bigDeck > 0 && dc.deck > reserve + 1 && inZone('tetra') < 2) {
+    if (dc.bigDeck > 0 && dc.deck > margin && inZone('tetra') < 2) {
       const i = fits(find('tetra'));
       if (i >= 0) return i;
     }
     // 楽園：海洋を出す（出す予定がある）
     const oceanSoon = next ? isOcean(next) : me.hand.some(c => isOcean(c) && isUnitCard(c) && blueRoleOf(c) !== 'levi');
-    if (oceanSoon && dc.deck > reserve + 1 && inZone('paradise') < 1) {
+    if (oceanSoon && dc.deck > margin && inZone('paradise') < 1) {
       const i = fits(find('paradise'));
       if (i >= 0) return i;
     }
@@ -1177,7 +1193,7 @@ export class BlueRoutineAgent implements Agent {
     const cost = blueCost(card, dc.blueTrash, silenced, req.core.round);
     const needMit =
       isBlue(card) && !me.trigger.some(c => isBlue(c) && isUnitCard(c)) && cost > me.cp.current && cost - 1 <= me.cp.current;
-    const low = dc.deck <= req.core.room.rule.system.draw.top + 1;
+    const low = deckGuard(me) && dc.deck <= req.core.room.rule.system.draw.top + 1;
     const tetras = me.trigger.filter(c => blueRoleOf(c) === 'tetra').length;
     return prepareDrive(req, me, {
       card,

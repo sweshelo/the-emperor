@@ -18,6 +18,7 @@ import {
   blueCost,
   blueRoleOf,
   countBlue,
+  deckGuard,
   fodderScore,
   levelReach,
   planBlueTurn,
@@ -298,6 +299,27 @@ describe('ターン内の展開の探索', () => {
 });
 
 describe('メインフェイズの判断', () => {
+  test('デッキを 1 周させないガードは、自分の場にブロックできるユニットがいない時だけ効く', async () => {
+    await withBoard((req, me) => {
+      me.hand = [make(me, BLUE.makigai)];
+      me.trigger = [make(me, BLUE.tetra)];
+      me.cp.current = 3;
+      me.deck = me.deck.filter(c => blueRoleOf(c) === 'odin').slice(0, 2);
+      // ブロッカーなし：残り 2 枚を引き切ると捨札が消えるので、テトラが反応する召喚は控える
+      me.field = [];
+      expect(deckGuard(me)).toBe(true);
+      const guarded = planBlueTurn(req.core, me);
+      // ブロッカーあり：引ける所で引く
+      const wall = unit(me, BLUE.yayoi);
+      wall.active = true;
+      me.field = [wall];
+      expect(deckGuard(me)).toBe(false);
+      const open = planBlueTurn(req.core, me);
+      expect(open.moves.some(m => blueRoleOf(m.card) === 'makigai')).toBe(true);
+      expect(open.score).toBeGreaterThan(guarded.score);
+    });
+  });
+
   test('一連の効果で引く枚数：自身＋テトラ＋楽園＋求愛（デッキの残りまで）', async () => {
     await withBoard((_req, me) => {
       const stella = make(me, BLUE.stella);
