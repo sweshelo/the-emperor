@@ -1,7 +1,7 @@
 import '../src/env';
 import { describe, expect, test } from 'bun:test';
 import type { Player } from '@/package/core/class/Player';
-import { Card, Intercept, Trigger, Unit } from '@/package/core/class/card';
+import { Card, Evolve, Intercept, Trigger, Unit } from '@/package/core/class/card';
 import { runGame } from '../src/game';
 import { GreedyAgent, type Agent, type DecisionRequest, type DecisionResult } from '../src/agents';
 import { deckProblems, generateDeckPool } from '../src/decks';
@@ -224,6 +224,71 @@ describe('ターン内の展開の探索', () => {
       const plan = planTurn(req.core, me, strict);
       expect(roleOf(plan.moves[0]?.card)).toBe('brigid');
       expect(plan.moves.map(m => roleOf(m.card))).toContain('proud');
+    });
+  });
+});
+
+describe('対人戦で見つかった問題', () => {
+  const opp3 = (me: Player): Unit[] =>
+    [make(me.opponent, GREEN.proud), make(me.opponent, GREEN.beetle), make(me.opponent, GREEN.knight)].filter(
+      (u): u is Unit => u instanceof Unit
+    );
+
+  test('ブリギッドが場にいて CP 6：2 体目のブリギッドを軽減にして Lv3 のアトゥムを先に出し、戻った CP でジャンヌ', async () => {
+    await withBoard((req, me) => {
+      me.hand = [make(me, GREEN.atum, 3), new Evolve(me, GREEN.jeanne), make(me, GREEN.brigid)];
+      me.trigger = [];
+      me.field = [make(me, GREEN.brigid), make(me, GREEN.dover)].filter((u): u is Unit => u instanceof Unit);
+      me.opponent.field = opp3(me);
+      me.cp.current = 6;
+      const plan = planTurn(req.core, me, strict);
+      expect(plan.moves.map(m => roleOf(m.card))).toEqual(['atum', 'jeanne']);
+      expect(roleOf(plan.moves[0]?.spare)).toBe('brigid');
+    });
+  });
+
+  test('ブリギッドが場にいれば、2 体目は出さない', async () => {
+    await withBoard((req, me) => {
+      me.hand = [make(me, GREEN.brigid)];
+      me.trigger = [];
+      me.field = [make(me, GREEN.brigid)].filter((u): u is Unit => u instanceof Unit);
+      me.opponent.field = opp3(me);
+      me.cp.current = 5;
+      expect(planTurn(req.core, me, strict).moves).toEqual([]);
+    });
+  });
+
+  test('効果元が届かない（対戦サーバ経由）パーシヴァルの選択でも、デッキにジャンヌがいれば進化を選ぶ', async () => {
+    await withBoard(async (req, me) => {
+      me.field = [make(me, GREEN.percival)].filter((u): u is Unit => u instanceof Unit);
+      me.deck = [new Evolve(me, GREEN.jeanne), ...me.deck];
+      const specs: CandidateSpec[] = [
+        { kind: 'pick', optionIndex: 0 },
+        { kind: 'pick', optionIndex: 1 },
+      ];
+      const r: DecisionRequest = { ...req, ctx: 'option', specs, n: 2, kinds: ['pick', 'pick'], prompt: {} };
+      const res = await new GreenRoutineAgent().decide(r);
+      expect(res.index).toBe(0);
+    });
+  });
+
+  test('ターンの終わり：テトラがあれば次のターンに 4 枚引けるので、手札を 4 枚まで空ける', async () => {
+    await withBoard(async (req, me) => {
+      me.hand = [
+        make(me, GREEN.knight),
+        make(me, GREEN.dover),
+        make(me, GREEN.beetle),
+        make(me, GREEN.proud),
+        make(me, GREEN.atum),
+      ];
+      me.trigger = [make(me, GREEN.tetra)];
+      me.field = [];
+      me.opponent.field = [];
+      me.cp.current = 0;
+      expect(countDeck(me).big).toBeGreaterThan(0);
+      const spec = await decideMain(new GreenRoutineAgent(undefined, () => 0.99), req, me);
+      expect(spec?.kind).toBe('triggerSet');
+      expect(['knight', 'dover', 'beetle', 'proud']).toContain(roleOf(spec?.card) ?? '');
     });
   });
 });

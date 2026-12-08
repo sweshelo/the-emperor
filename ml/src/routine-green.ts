@@ -252,7 +252,8 @@ export function fodderScore(card: Card, me: Player, dc: DeckCount): number {
     case 'gilgamesh':
       return 2;
     case 'brigid':
-      return same >= 2 ? 41 + green : 0;
+      // 場にいれば 2 体目は要らない
+      return same >= 2 || units(me.field).some(u => roleOf(u) === 'brigid') ? 41 + green : 0;
     default:
       return 10;
   }
@@ -346,7 +347,8 @@ interface SimState {
   ramp: number;
 }
 
-export type PlanMove = { kind: 'drive'; card: Card } | { kind: 'evolve'; card: Card; base: number };
+/** spare は 1CP 足りない時に軽減としてトリガーゾーンに置くカード */
+export type PlanMove = { kind: 'drive'; card: Card; spare?: Card } | { kind: 'evolve'; card: Card; base: number; spare?: Card };
 
 export interface TurnPlan {
   score: number;
@@ -437,21 +439,28 @@ function simOshioki(s: SimState, me: SimMine): void {
   if (me.bp <= 0) s.field = s.field.filter(u => u !== me);
 }
 
-/** 軽減に回してよい手札（spareMitigation と同じ順）。exclude は今から出すカード */
-function simSpare(hand: Card[], exclude: Card): Card | undefined {
+/**
+ * 軽減に回してよい手札（spareMitigation と同じ）。exclude は今から出すカード。
+ * アトゥム・ジャンヌ・パーシヴァル・ブリギッドは 2 枚以上ある時（ブリギッドは場にいる時も）だけ。
+ * lastResort なら、1 枚しかないそれらも最後の候補にする（探索で、温存価値を払ってでも出したい手を試すため）
+ */
+export function pickSpare(hand: Card[], exclude: Card | undefined, fieldRoles: (Role | undefined)[], lastResort = false): Card | undefined {
   const order: Role[] = ['knight', 'beetle', 'dover', 'proud', 'atum', 'jeanne', 'percival', 'brigid'];
   const keepOne: Role[] = ['atum', 'jeanne', 'percival', 'brigid'];
-  const cands = hand
-    .filter(c => c !== exclude && isGreen(c) && isUnitCard(c) && roleOf(c) !== 'kaguya')
-    .filter(c => {
-      const r = roleOf(c);
-      return !(r && keepOne.includes(r)) || hand.filter(h => h !== exclude && roleOf(h) === r).length >= 2;
-    });
+  const precious = (c: Card): boolean => {
+    const r = roleOf(c);
+    if (!r || !keepOne.includes(r)) return false;
+    if (r === 'brigid' && fieldRoles.includes('brigid')) return false;
+    return hand.filter(h => h !== exclude && roleOf(h) === r).length < 2;
+  };
   const rank = (c: Card): number => {
     const r = roleOf(c);
-    return r ? order.indexOf(r) : 0;
+    return (r ? order.indexOf(r) : 0) + (precious(c) ? 100 : 0);
   };
-  return cands.sort((a, b) => rank(a) - rank(b))[0];
+  return hand
+    .filter(c => c !== exclude && isGreen(c) && isUnitCard(c) && roleOf(c) !== 'kaguya')
+    .filter(c => lastResort || !precious(c))
+    .sort((a, b) => rank(a) - rank(b))[0];
 }
 
 /**
@@ -469,9 +478,13 @@ function simPlay(src: SimState, move: PlanMove, ctx: PlanCtx): SimState | undefi
     cost = Math.max(cost - 1, 0);
     s.zoneMit = false;
   } else if (isGreen(card) && cost > s.cp && cost - 1 <= s.cp) {
-    const spare = simSpare(s.hand, card);
-    if (!spare) return undefined;
+    const spare = move.spare;
+    if (!spare || !s.hand.includes(spare)) return undefined;
     s.hand = s.hand.filter(c => c !== spare);
+    // 軽減に回したカードの温存価値（1 枚しかない主力は、さらに重く）
+    const sr = roleOf(spare);
+    const precious = pickSpare(s.hand.concat(spare), card, s.field.map(u => u.role)) === undefined;
+    s.score -= (sr ? (KEEP[sr] ?? 0.1) : 0.1) + (precious ? 0.4 : 0);
     cost -= 1;
   }
   if (cost > s.cp) return undefined;
@@ -492,6 +505,10 @@ function simPlay(src: SimState, move: PlanMove, ctx: PlanCtx): SimState | undefi
     me = { role, bp: baseBP(card), evolve: false };
     s.field.push(me);
   }
+  // アトゥムは場のユニット数 × 500 の BP を得る（ブリギッドのおしおきで当てる BP にも乗る）
+  if (role === 'atum') me.bp += s.field.length * 500;
+  // ブリギッドは 1 体で足りる。2 体目は軽減か温存に回す
+  if (role === 'brigid' && brigidOut) s.score -= 0.8;
   const big = card.catalog.cost >= 2;
 
   // 自身の効果
@@ -599,10 +616,17 @@ function simMoves(s: SimState): PlanMove[] {
     const r = roleOf(c);
     if (r === 'kaguya') continue;
     seen.add(c.catalog.name);
+    // 1CP 足りない時に軽減に置くカード（ふつうの候補が無ければ、1 枚しかない主力も試す）
+    const cost = c.catalog.cost;
+    const roles = s.field.map(u => u.role);
+    const spare =
+      !s.zoneMit && isGreen(c) && cost > s.cp && cost - 1 <= s.cp
+        ? (pickSpare(s.hand, c, roles) ?? pickSpare(s.hand, c, roles, true))
+        : undefined;
     if (c instanceof Evolve) {
       const base = simJeanneBase(s.field);
-      if (base >= 0) moves.push({ kind: 'evolve', card: c, base });
-    } else moves.push({ kind: 'drive', card: c });
+      if (base >= 0) moves.push({ kind: 'evolve', card: c, base, spare });
+    } else moves.push({ kind: 'drive', card: c, spare });
   }
   return moves;
 }
@@ -813,7 +837,7 @@ export class GreenRoutineAgent implements Agent {
     // 軽減が要る手は、軽減を置くまで候補に出ないので、先にトリガーゾーンを準備する
     const move = plan.moves[0];
     if (move) {
-      const t = this.prepareTrigger(req, me, dc, move.card);
+      const t = this.prepareTrigger(req, me, dc, move.card, move.spare);
       if (t >= 0) return t;
       const drive = this.planIndex(specs, move);
       if (drive >= 0) {
@@ -910,7 +934,8 @@ export class GreenRoutineAgent implements Agent {
     // アトゥム・ジャンヌ・パーシヴァル・ブリギッドは 2 枚以上ある時だけ
     const r = roleOf(pick);
     const keepOne: (Role | undefined)[] = ['atum', 'jeanne', 'percival', 'brigid'];
-    if (keepOne.includes(r) && me.hand.filter(c => roleOf(c) === r).length < 2) return undefined;
+    const brigidOnField = r === 'brigid' && units(me.field).some(u => roleOf(u) === 'brigid');
+    if (keepOne.includes(r) && !brigidOnField && me.hand.filter(c => roleOf(c) === r).length < 2) return undefined;
     return pick;
   }
 
@@ -1074,7 +1099,7 @@ export class GreenRoutineAgent implements Agent {
   // ---------------- トリガーゾーンの準備（§6） ----------------
 
   /** これから出すカード（next）の前に置くもの。next が無い時は、次のターンに備えて置く */
-  private prepareTrigger(req: DecisionRequest, me: Player, dc: DeckCount, next: Card | undefined): number {
+  private prepareTrigger(req: DecisionRequest, me: Player, dc: DeckCount, next: Card | undefined, planned?: Card): number {
     if (me.trigger.length >= MAX_TRIGGER) return -1;
     const find = (r: Role): number => req.specs.findIndex(s => s.kind === 'triggerSet' && roleOf(s.card) === r);
     const inZone = (r: Role): number => me.trigger.filter(c => roleOf(c) === r).length;
@@ -1095,11 +1120,15 @@ export class GreenRoutineAgent implements Agent {
       const i = find('leaf');
       if (i >= 0) return i;
     }
+    // 引く枚数の見込みに合わせて手札を空ける（あふれたドローは捨てられて損をする）
+    const room = this.makeRoom(req, me, dc, next, planned);
+    if (room >= 0) return room;
     // 軽減：出したいユニットが、軽減があれば出せる時
     if (next && !this.hasMitigation(me) && isGreen(next)) {
       const cost = next.catalog.cost;
       if (cost > me.cp.current && cost - 1 <= me.cp.current) {
-        const spare = this.spareMitigation(me, next);
+        // 探索が選んだカード（1 枚しかない主力を払ってでも出す手もある）。無ければふつうの選び方
+        const spare = planned ?? this.spareMitigation(me, next);
         if (spare) {
           const i = req.specs.findIndex(s => s.kind === 'triggerSet' && s.card?.id === spare.id);
           if (i >= 0) return i;
@@ -1119,6 +1148,36 @@ export class GreenRoutineAgent implements Agent {
           if (i >= 0) return i;
         }
       }
+    }
+    return -1;
+  }
+
+  /**
+   * ドローがあふれないように、要らないカードをトリガーゾーンに置いて手札を空ける（§6.3）。
+   * - ターンの終わり：次のターンの開始時に 2 枚引く。テトラが効くなら、最初のユニットを出した時にさらに 2 枚
+   *   （手札 ＋ 2 − 1 ＋ 2 ≤ 7）
+   * - ユニットを出す直前：ゾーンのテトラが効くなら、出した後に 2 枚引ける空きを作る（手札 − 1 ＋ 2 ≤ 7）
+   * 置くのは捨てる用のカード（fodderScore 6 以上の高い順。アトゥム・ジャンヌ等の主力は置かない）。かぐやと、今から出す・軽減に使うカードは置かない
+   */
+  private makeRoom(req: DecisionRequest, me: Player, dc: DeckCount, next: Card | undefined, planned?: Card): number {
+    const tetraZone = dc.big > 0 && me.trigger.some(c => roleOf(c) === 'tetra');
+    const tetraNext = tetraZone || (dc.big > 0 && me.hand.some(c => roleOf(c) === 'tetra'));
+    let limit: number;
+    if (next) {
+      if (!tetraZone) return -1;
+      limit = MAX_HAND - 1;
+    } else {
+      limit = MAX_HAND - req.core.room.rule.system.draw.top - (tetraNext ? 1 : 0);
+    }
+    if (me.hand.length <= limit) return -1;
+    const cands = me.hand
+      .filter(c => c.id !== next?.id && c.id !== planned?.id && roleOf(c) !== 'kaguya')
+      .map(c => ({ c, score: fodderScore(c, me, dc) }))
+      .filter(x => x.score >= 6)
+      .sort((a, b) => b.score - a.score);
+    for (const { c } of cands) {
+      const i = req.specs.findIndex(s => s.kind === 'triggerSet' && s.card?.id === c.id);
+      if (i >= 0) return i;
     }
     return -1;
   }
@@ -1233,7 +1292,8 @@ export class GreenRoutineAgent implements Agent {
 
   /** 選略：ギルガメッシュ（沈黙優先、Lv3 以上が半分以上なら破壊）・パーシヴァル（ジャンヌがデッキにあれば進化） */
   private pickOption(req: DecisionRequest, me: Player): number {
-    const r = roleOf(req.prompt.source);
+    // 対戦サーバ経由（live）では効果元が届かないことがある。自分の場に最後に出たユニットで代用する
+    const r = roleOf(req.prompt.source ?? this.enteringUnit(req.core, me));
     const opts = req.specs.flatMap((s, i) => (s.kind === 'pick' ? [{ i, opt: s.optionIndex ?? i }] : []));
     const at = (opt: number): number => opts.find(o => o.opt === opt)?.i ?? opts[0]?.i ?? 0;
     if (r === 'gilgamesh') {
