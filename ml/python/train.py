@@ -54,7 +54,7 @@ def main() -> None:
     ap.add_argument(
         "--opponent",
         default="self",
-        help="self / random / greedy / mix、またはルーチンの名前（ml/src/named-decks.ts）。routine は規定の赤単、routine-green は規定の緑単を規定のルーチンで回す相手（試合ごとに性格を抽選）。mix は --mix の順に回す",
+        help="self / random / greedy / mix、またはルーチンの名前（ml/src/named-decks.ts）。routine は規定の赤単、routine-green は規定の緑単、routine-blue は規定の青単を規定のルーチンで回す相手（試合ごとに性格を抽選）。mix は --mix の順に回す",
     )
     ap.add_argument(
         "--mix",
