@@ -4,7 +4,7 @@ import { runGame } from '../src/game';
 import { GreedyAgent } from '../src/agents';
 import { deckProblems, generateDeckPool } from '../src/decks';
 import type { Player } from '@/package/core/class/Player';
-import { Unit } from '@/package/core/class/card';
+import { Evolve, Unit } from '@/package/core/class/card';
 import { enumerateMainActions } from '../src/actions';
 import type { Agent, DecisionRequest, DecisionResult } from '../src/agents';
 import type { CandidateSpec } from '../src/encode';
@@ -185,6 +185,52 @@ describe('メインフェイズの判断（赤単）', () => {
       const spec = await decideMain(new RoutineAgent(), req, me);
       expect(spec?.kind).toBe('drive');
       expect(spec?.card?.catalog.id).toBe(RED.kali);
+    });
+  });
+});
+
+describe('ターン内の展開の探索（赤単）', () => {
+  test('進化元がいなければ、カブト姫を出してからリリスに進化する（進化は行動制限を受けず、そのターンにアタックできる）', async () => {
+    await withBoard(async (_req, me) => {
+      me.hand = [unit(me, RED.kabuto), new Evolve(me, RED.lilith)];
+      me.trigger = [];
+      me.field = [];
+      me.opponent.field = [];
+      me.cp.current = 5;
+      const plan = new RoutineAgent().planTurn(me);
+      expect(plan.moves.map(m => (m.kind === 'attack' ? m.kind : `${m.kind}:${m.card.catalog.id}`))).toEqual([
+        `drive:${RED.kabuto}`,
+        `evolve:${RED.lilith}`,
+      ]);
+    });
+  });
+
+  test('1CP 足りないリリスは、要らない赤ユニット（フレイミー）を軽減に置いてから出す', async () => {
+    await withBoard(async (req, me) => {
+      me.hand = [new Evolve(me, RED.lilith), unit(me, RED.flamey)];
+      me.trigger = [];
+      me.field = [unit(me, RED.wiener)];
+      me.opponent.field = [];
+      me.cp.current = 3;
+      const agent = new RoutineAgent();
+      const first = agent.planTurn(me).moves[0];
+      expect(first?.kind).toBe('evolve');
+      expect(first?.kind !== 'attack' ? first?.spare?.catalog.id : undefined).toBe(RED.flamey);
+      const spec = await decideMain(agent, req, me);
+      expect(spec?.kind).toBe('triggerSet');
+      expect(spec?.card?.catalog.id).toBe(RED.flamey);
+    });
+  });
+
+  test('相手が 2 体なら、ラーの 4000 ダメージで倒せる相手がいるので進化する', async () => {
+    await withBoard(async (_req, me) => {
+      me.hand = [new Evolve(me, RED.ra)];
+      me.trigger = [];
+      me.field = [unit(me, RED.wiener)];
+      me.opponent.field = [unit(me.opponent, GREEN.brigid), unit(me.opponent, GREEN.knight)];
+      me.cp.current = 1;
+      const plan = new RoutineAgent().planTurn(me);
+      expect(plan.moves[0]?.kind).toBe('evolve');
     });
   });
 });

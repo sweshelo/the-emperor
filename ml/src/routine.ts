@@ -28,27 +28,11 @@ import {
   type BattleUnit,
 } from './routine-common';
 
-export { evaluateBlock, simulateAttacks, type BattleUnit } from './routine-common';
+import { planRedTurn, type RedMove, type RedPlan } from './routine-red-plan';
+import { RED, absorbsDamage, baseScore, damageTargets, ignoresDamage, isProblem, isRed } from './red-cards';
 
-/** カードID */
-export const RED = {
-  feria: '1-2-011', // 献身のフェリア
-  flamey: '1-4-103', // 火精フレイミー
-  astaroth: '1-4-208', // 魔軍総帥アスタロト
-  heatDragon: '2-0-001', // ヒートドラゴン
-  lilith: '2-0-306', // 夜魔女王リリス（進化）
-  ra: '2-1-005', // 太陽神ラー（進化）
-  kabuto: '2-3-101', // カブト姫
-  asmodeus: '2-3-107', // 絶魔王アスモデウス
-  kali: '2-3-206', // 爆裂女神カーリー
-  wiener: 'SP-001', // デビルウィンナー
-  sacrifice: '1-2-068', // 人身御供
-  visitor: '2-0-045', // 愛しき来訪者
-  journey: '2-3-027', // ノンストップジャーニー
-  grimoire: 'SP-021', // 紅蓮の魔導書
-  tower: '奥義・タワーエグゼクト',
-  twinkle: 'ティンクル×リンク',
-} as const;
+export { evaluateBlock, simulateAttacks, type BattleUnit } from './routine-common';
+export { RED, absorbsDamage, ignoresDamage } from './red-cards';
 
 /** 規定のデッキ（ユーザー指定のリスト） */
 export const RED_MONO_DECK: DeckList = {
@@ -67,7 +51,7 @@ export const RED_MONO_DECK: DeckList = {
 export interface RoutinePersonality {
   /** 負ける可能性のあるアタックをする確率 */
   riskyAttack: number;
-  /** 焼いても倒せない時にラーを温存する確率 */
+  /** ラーの温存のしやすさ（探索でラーを使った時に引く温存価値 0.1 ＋ 0.5 × raConserve） */
   raConserve: number;
   /** リーサルでなくても、この点数以上取れるならコンボを実行する */
   comboMinDamage: number;
@@ -121,55 +105,7 @@ export const emptyRoutineStats = (): RoutineStats => ({
   override: 0,
 });
 
-const isRed = (c: Card): boolean => c.catalog.color === 1;
-const PROBLEM_KEYWORDS = ['秩序の盾', '王の治癒力', '不滅'] as const;
-const isProblem = (u: Unit): boolean =>
-  !u.hasKeyword('加護') && (PROBLEM_KEYWORDS.some(k => u.hasKeyword(k)) || u.catalog.name.includes('ジャンヌダルク'));
-
-/** 効果ダメージを受けず、その分 BP が上がるユニット（戦女神ジャンヌダルク。【沈黙】中は除く）。焼くと強くなるので狙わない */
-export const absorbsDamage = (u: Unit): boolean =>
-  !u.hasKeyword('沈黙') && u.catalog.ability.includes('効果によるダメージを受けず');
-
-/**
- * 自分の効果ダメージ dmg が効かない相手（エンジンの damage.ts と同じ判定）。
- * 【不滅】、【秩序の盾】（相手の効果ダメージ）、【王の治癒力】（BP がダメージより大きい）、ジャンヌダルク（吸収）
- */
-export const ignoresDamage = (u: Unit, dmg: number): boolean =>
-  u.hasKeyword('不滅') ||
-  u.hasKeyword('秩序の盾') ||
-  (u.hasKeyword('王の治癒力') && u.currentBP > dmg) ||
-  absorbsDamage(u);
-
-/** 効果ダメージの対象候補（効かない相手を除く。それしかいなければ、吸収して強くなる相手だけは避ける） */
-const damageTargets = (targets: Unit[], dmg: number): Unit[] => {
-  const ok = targets.filter(u => !ignoresDamage(u, dmg));
-  if (ok.length) return ok;
-  const harmless = targets.filter(u => !absorbsDamage(u));
-  return harmless.length ? harmless : targets;
-};
-
-/** 進化元としての優先度（大きいほど先に使う）。進化ユニットの上には重ねない */
-function baseScore(u: Unit): number {
-  if (u instanceof Evolve) return -1;
-  const id = idOf(u);
-  const active = u.active ? 0.5 : 0;
-  if (id === RED.kabuto) return (u.isCopy ? 6 : 5) + active;
-  if (id === RED.wiener) return 4 + active;
-  if (id === RED.heatDragon) return 3 + active;
-  if (id === RED.flamey) return 2 + active;
-  if (id === RED.feria) return 0.2;
-  if (id === RED.kali || id === RED.astaroth || id === RED.asmodeus) return -1;
-  return 1 + active;
-}
-
 type ComboKind = 'kali' | 'feria3';
-
-/** 1 ターンの中で順に実行する行動（行動指針ブロック） */
-interface PlanStep {
-  kind: 'triggerSet' | 'drive' | 'evolve';
-  /** 手札のカードのインスタンス ID */
-  cardId: string;
-}
 
 export class RoutineAgent implements Agent {
   readonly name = 'routine';
@@ -187,8 +123,6 @@ export class RoutineAgent implements Agent {
   private sacrificeArmed = '';
   /** アスモデウスで焼き払うと決めたターン */
   private asmoKey = '';
-  /** このターンに順に実行する行動（行動指針ブロック） */
-  private plan: { key: string; steps: PlanStep[] } = { key: '', steps: [] };
   private lastGame = '';
 
   constructor(
@@ -268,20 +202,6 @@ export class RoutineAgent implements Agent {
 
     const find = (kind: CandidateSpec['kind'], pred: (s: CandidateSpec) => boolean = () => true): number =>
       specs.findIndex(s => s.kind === kind && pred(s));
-    const driveOf = (id: string): number => find('drive', s => idOf(s.card) === id);
-    const bestEvolve = (id: string): number => {
-      let best = -1;
-      let bestScore = -Infinity;
-      specs.forEach((s, i) => {
-        if (s.kind !== 'evolve' || idOf(s.card) !== id || !(s.card2 instanceof Unit)) return;
-        const sc = baseScore(s.card2);
-        if (sc > bestScore) {
-          bestScore = sc;
-          best = i;
-        }
-      });
-      return bestScore >= 0 ? best : -1;
-    };
     const attackOf = (u: Unit | undefined): number => (u ? find('attack', s => s.card?.id === u.id) : -1);
 
     const key = `${req.gameId}:${core.turn}`;
@@ -328,71 +248,17 @@ export class RoutineAgent implements Agent {
       this.sacrificeKey = '';
     }
 
-    // ①''' 行動指針ブロック：軽減を使ってリリスを出す手順を立て、順に実行する
-    if (this.plan.key !== key && !onField(RED.lilith)) {
-      const steps = this.planLilith(me);
-      if (steps) this.plan = { key, steps };
-    }
-    if (this.plan.key === key) {
-      const i = this.planStep(req);
-      if (i >= 0) return i;
-    }
-
-    // ② 進化元が足りない：カブト姫（なければ安いユニット）
-    const hasEvolveCard = inHand(RED.lilith) || inHand(RED.ra);
-    const hasBase = field.some(u => baseScore(u) >= 0);
-    if (hasEvolveCard && !hasBase && field.length < MAX_FIELD) {
-      const feriaCount = hand.filter(c => idOf(c) === RED.feria).length;
-      const fallback: string[] = [RED.kabuto, RED.wiener, RED.heatDragon, RED.flamey];
-      // コンボに要らないフェリア（2 枚目以降、またはカーリーが無い時）も進化元にする
-      if (feriaCount >= 2 || !inHand(RED.kali)) fallback.push(RED.feria);
-      for (const id of fallback) {
-        const i = driveOf(id);
+    // ② ユニットを出す：ターン内の展開を探索して、出す順番（召喚・進化・軽減・効果を持つアタック）を決める
+    const move = this.planTurn(me).moves[0];
+    if (move) {
+      // 1CP 足りない手は、先に軽減をトリガーゾーンに置く（置くまで候補に出ない）
+      if (move.kind !== 'attack' && move.spare) {
+        const spare = move.spare;
+        const i = find('triggerSet', s => s.card?.id === spare.id);
         if (i >= 0) return i;
       }
-    }
-
-    // ③ リリス（トリガーゾーンの空きが 2 枠以上）
-    const lilithEvolve = bestEvolve(RED.lilith);
-    if (lilithEvolve >= 0 && !onField(RED.lilith)) {
-      // 軽減に使うカードは召喚と同時にトリガーゾーンから出るので、空きに数える
-      if (triggerFree + (mitigations > 0 ? 1 : 0) >= 2) {
-        this.stats.lilith++;
-        return lilithEvolve;
-      }
-      const kabuto = driveOf(RED.kabuto);
-      if (mitigations > 0 && kabuto >= 0) return kabuto;
-    }
-
-    // 軽減を作る：リリスを出したいのに CP が足りない時、赤ユニットをトリガーゾーンへ
-    if (inHand(RED.lilith) && lilithEvolve < 0 && !onField(RED.lilith) && triggerFree > 2) {
-      const lilithCost = 4 - (mitigations > 0 ? 1 : 0);
-      const baseCost = hasBase ? 0 : 1;
-      if (lilithCost + baseCost > cp && mitigations < 2 && cp >= 2) {
-        const i = this.setMitigation(req, me);
-        if (i >= 0) return i;
-      }
-    }
-
-    // ③' アスタロト：BP 7000 以上の壁、または効果ダメージを吸収するユニット（ジャンヌダルク）がいる時は、
-    // 先に出して【防御禁止】を与える（ジャンヌは BP 7000 以上になりやすい）
-    const bigWall = oppBlockers.some(u => u.currentBP >= 7000) || oppField.some(absorbsDamage);
-    if (bigWall && !onField(RED.astaroth) && field.length < MAX_FIELD) {
-      const i = driveOf(RED.astaroth);
+      const i = this.planIndex(specs, move);
       if (i >= 0) return i;
-    }
-
-    // ④ ラー（倒せる対象がいる時。いなければ一定確率で温存）
-    const raEvolve = bestEvolve(RED.ra);
-    // 相手が全員ジャンヌダルク（吸収）なら、ラーのダメージで強くするだけなので出さない
-    if (raEvolve >= 0 && oppField.length > 0 && !oppField.every(absorbsDamage)) {
-      const target = this.raTarget(me, oppField);
-      // 反撃でライフが危ない時は、温存せずにアタッカーを減らす
-      const danger = counterHp(me, new Set()) <= 2;
-      if (target.killable || danger || this.rng() >= this.personality.raConserve) {
-        this.stats.ra++;
-        return raEvolve;
-      }
     }
 
     // ⑤ カーリーの起動
@@ -419,41 +285,6 @@ export class RoutineAgent implements Agent {
         return tower;
       }
     }
-    // アスタロト：壁を BP 7000 以上にして【防御禁止】
-    if (walls.length > 0 && !onField(RED.astaroth)) {
-      const i = driveOf(RED.astaroth);
-      if (i >= 0) return i;
-    }
-
-    // ⑨ 安いユニットを並べる（フェリア・カーリーはコンボ用に温存）
-    if (field.length < MAX_FIELD) {
-      for (const id of [RED.heatDragon, RED.kabuto, RED.wiener, RED.flamey]) {
-        const i = driveOf(id);
-        if (i >= 0) return i;
-      }
-      // 2 枚目以降のフェリアはアタッカーとして出す
-      if (hand.filter(c => idOf(c) === RED.feria).length >= 2) {
-        const i = driveOf(RED.feria);
-        if (i >= 0) return i;
-      }
-      // カーリーが 2 枚以上ある、またはアタック済みのリリスをオーバークロックさせられる時は出す
-      // カーリーはコンボ用に温存する。ただし、2 枚以上ある・アタック済みのリリスをオーバークロックできる・
-      // フェリアが手札にも場（Lv1）にも無くてコンボが組めない時は、アタッカーとして出す
-      const kaliCount = hand.filter(c => idOf(c) === RED.kali).length;
-      const spentLilith = field.some(u => idOf(u) === RED.lilith && u.lv < 3 && !u.active);
-      const feriaReady = inHand(RED.feria) || field.some(u => idOf(u) === RED.feria && u.lv < 3);
-      const kali = driveOf(RED.kali);
-      if (kali >= 0 && (kaliCount >= 2 || spentLilith || !feriaReady)) return kali;
-      const astaroth = driveOf(RED.astaroth);
-      if (astaroth >= 0) return astaroth;
-      // 1CP 足りない大型（アスタロト）は、軽減を置いて出す
-      const astarothCard = hand.find(c => idOf(c) === RED.astaroth);
-      if (astarothCard && mitigations === 0 && triggerFree > 0 && astarothCard.catalog.cost - 1 === cp) {
-        const i = this.setMitigation(req, me, astarothCard);
-        if (i >= 0) return i;
-      }
-    }
-
     // ⑨' 場が空のままターンを終えない：温存しているカード（コンボ用のカーリー等）でも、BP の一番大きいユニットを出す
     if (field.length === 0) {
       let best = -1;
@@ -778,108 +609,57 @@ export class RoutineAgent implements Agent {
     return specs.findIndex(s => s.kind === 'drive' && idOf(s.card) === RED.asmodeus);
   }
 
-  // ---------------- 行動指針ブロック（リリス） ----------------
+  // ---------------- ターン内の展開の探索 ----------------
 
   /**
-   * 軽減を使ってこのターンにリリスを出す手順を立てる。例: [軽減をセット, 進化元を出す, 軽減をセット, 進化させる]
-   * 軽減は赤ユニットを出すたびに自動で使われるので、使いたいドライブの直前にセットする。
-   * リリスの登場時効果を活かすため、出した後のトリガーゾーンの空きが 2 枠以上になる手順だけを選ぶ。
+   * このターンの展開を探索する（routine-red-plan.ts）。手札に残す価値は、コンボの部品と性格から決める：
+   * フェリア・カーリーはコンボ用に 1 枚は温存し、ラーは性格（raConserve）に応じて温存する
    */
-  private planLilith(me: Player): PlanStep[] | undefined {
-    const lilith = me.hand.find(c => idOf(c) === RED.lilith);
-    if (!lilith) return undefined;
+  planTurn(me: Player): RedPlan {
+    const count = (id: string): number => me.hand.filter(c => idOf(c) === id).length;
     const field = units(me.field);
-    const hasBase = field.some(u => baseScore(u) >= 0);
-    const mits0 = me.trigger.filter(c => isRed(c) && isUnitCard(c)).length;
-    const free0 = MAX_TRIGGER - me.trigger.length;
-
-    // 軽減に回してよいカード（要らない順）
-    const penalty: Record<string, number> = {
-      [RED.lilith]: 1, [RED.flamey]: 1, [RED.astaroth]: 2, [RED.asmodeus]: 3, [RED.heatDragon]: 3,
-      [RED.wiener]: 3, [RED.kabuto]: 3, [RED.ra]: 4, [RED.kali]: 6, [RED.feria]: 7,
-    };
-    const spares = (exclude: string[]): Card[] =>
-      me.hand
-        .filter(c => c.id !== lilith.id && !exclude.includes(c.id) && isRed(c) && isUnitCard(c))
-        .sort((a, b) => (penalty[idOf(a)] ?? 5) - (penalty[idOf(b)] ?? 5));
-
-    const baseOptions: (Card | undefined)[] = hasBase
-      ? [undefined]
-      : field.length < MAX_FIELD
-        ? [RED.kabuto, RED.wiener, RED.heatDragon, RED.flamey].flatMap(id => {
-            const c = me.hand.find(h => idOf(h) === id);
-            return c ? [c] : [];
-          })
-        : [];
-    let best: { steps: PlanStep[]; sets: number } | undefined;
-    for (const base of baseOptions) {
-      if (!hasBase && !base) continue;
-      for (const setBeforeBase of base ? [false, true] : [false]) {
-        for (const setBeforeLilith of [false, true]) {
-          const pool = spares(base ? [base.id] : []);
-          let m = mits0;
-          let free = free0;
-          let cp = me.cp.current;
-          let sets = 0;
-          const steps: PlanStep[] = [];
-          const set = (): boolean => {
-            const card = pool.shift();
-            if (!card || free <= 0) return false;
-            steps.push({ kind: 'triggerSet', cardId: card.id });
-            m++;
-            free--;
-            sets++;
-            return true;
-          };
-          const pay = (cost: number): void => {
-            if (m > 0 && cost > 0) {
-              m--;
-              free++;
-              cp -= cost - 1;
-            } else cp -= cost;
-          };
-          if (base) {
-            if (setBeforeBase && !set()) continue;
-            pay(base.catalog.cost);
-            steps.push({ kind: 'drive', cardId: base.id });
-          }
-          if (setBeforeLilith && !set()) continue;
-          pay(lilith.catalog.cost);
-          steps.push({ kind: 'evolve', cardId: lilith.id });
-          if (cp < 0 || free < 2) continue;
-          if (!best || sets < best.sets) best = { steps, sets };
-        }
+    const feriaReady = count(RED.feria) > 0 || field.some(u => idOf(u) === RED.feria && u.lv < 3);
+    const keep = (id: string): number => {
+      switch (id) {
+        case RED.feria:
+          return count(RED.feria) >= 2 ? 0.2 : 0.9;
+        case RED.kali:
+          return count(RED.kali) >= 2 || !feriaReady ? 0.2 : 0.8;
+        case RED.ra:
+          return 0.1 + this.personality.raConserve * 0.5;
+        case RED.lilith:
+          return 0.3;
+        case RED.astaroth:
+          return 0.35;
+        default:
+          return 0.1;
       }
-    }
-    return best?.steps;
+    };
+    const attackOk = new Set(field.filter(u => canAttackNow(u) && attackKeepsSafe(me, u)).map(u => u.id));
+    return planRedTurn(me, { keep, attackOk });
   }
 
-  /** 行動指針ブロックの次の一手。候補に無ければ（盤面が変わった等）手順を捨てる */
-  private planStep(req: DecisionRequest): number {
-    const step = this.plan.steps[0];
-    if (!step) return -1;
-    let index = -1;
-    if (step.kind === 'evolve') {
-      let bestScore = -Infinity;
-      req.specs.forEach((s, i) => {
-        if (s.kind !== 'evolve' || s.card?.id !== step.cardId || !(s.card2 instanceof Unit)) return;
-        const sc = baseScore(s.card2);
-        if (sc >= 0 && sc > bestScore) {
-          bestScore = sc;
-          index = i;
-        }
-      });
-      if (index >= 0) this.stats.lilith++;
-    } else {
-      index = req.specs.findIndex(s => s.kind === step.kind && s.card?.id === step.cardId);
+  /** 探索の 1 手目に当たる候補。進化元は探索と同じ順（baseScore）で選ぶ */
+  private planIndex(specs: CandidateSpec[], move: RedMove): number {
+    if (move.kind === 'attack') return specs.findIndex(s => s.kind === 'attack' && s.card?.id === move.unit);
+    if (move.kind === 'drive') {
+      const exact = specs.findIndex(s => s.kind === 'drive' && s.card?.id === move.card.id);
+      if (exact >= 0) return exact;
+      return specs.findIndex(s => s.kind === 'drive' && idOf(s.card) === idOf(move.card));
     }
-    if (index < 0) {
-      // このターンは立て直さない（同じ手順を繰り返して、軽減ばかりセットするのを防ぐ）
-      this.plan.steps = [];
-      return -1;
-    }
-    this.plan.steps.shift();
-    return index;
+    let best = -1;
+    let bestScore = -Infinity;
+    specs.forEach((s, i) => {
+      if (s.kind !== 'evolve' || idOf(s.card) !== idOf(move.card) || !(s.card2 instanceof Unit)) return;
+      const sc = baseScore(s.card2);
+      if (sc >= 0 && sc > bestScore) {
+        bestScore = sc;
+        best = i;
+      }
+    });
+    if (best >= 0 && idOf(move.card) === RED.lilith) this.stats.lilith++;
+    if (best >= 0 && idOf(move.card) === RED.ra) this.stats.ra++;
+    return best;
   }
 
   // ---------------- キルコンボ ----------------
