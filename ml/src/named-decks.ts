@@ -13,10 +13,17 @@ import {
   STRICT_GREEN_PERSONALITY,
   sampleGreenPersonality,
 } from './routine-green';
+import {
+  HITOMI_DEMETER_DECK,
+  HitomiRoutineAgent,
+  STRICT_HITOMI_PERSONALITY,
+  sampleHitomiPersonality,
+} from './routine-hitomi';
 
 export const NAMED_DECKS: Record<string, DeckList> = {
   red: RED_MONO_DECK,
   green: GREEN_MONO_DECK,
+  hitomi: HITOMI_DEMETER_DECK,
 };
 
 export interface RoutineDef {
@@ -38,6 +45,11 @@ export const ROUTINES: RoutineDef[] = [
     name: 'routine-green',
     deck: 'green',
     make: strict => new GreenRoutineAgent(strict ? STRICT_GREEN_PERSONALITY : sampleGreenPersonality()),
+  },
+  {
+    name: 'routine-hitomi',
+    deck: 'hitomi',
+    make: strict => new HitomiRoutineAgent(strict ? STRICT_HITOMI_PERSONALITY : sampleHitomiPersonality()),
   },
 ];
 

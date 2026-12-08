@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
 # 対戦サーバのルームに AI を参加させる。
 #
-#   ml/scripts/play.sh [model|routine|routine-green|greedy|random] [ルームID] [追加の引数...]
+#   ml/scripts/play.sh [model|routine|routine-green|routine-hitomi|greedy|random] [ルームID] [追加の引数...]
 #
 #   model（既定）    学習済みモデル。CKPT（既定 ml/runs/ppo/latest.pt、無ければ bc）を使う
 #   routine          規定の赤単ルーチン（routine-noise で性格を抽選）
 #   routine-green    規定の緑単ルーチン（routine-green-noise で性格を抽選）
+#   routine-hitomi   規定のヒトミデメテルのルーチン（routine-hitomi-noise で性格を抽選）
 #   greedy / random  モデルなしで接続を試す
 # ルーム ID を省略すると、ルームを作って ID を表示し、相手の参加を待つ。
 #
 # 環境変数:
 #   CKPT=...             モデルのチェックポイント
-#   DECK=red             モデルのデッキ（規定のデッキ red / green。ML_DECKS のプールの名前も可）
+#   DECK=red             モデルのデッキ（規定のデッキ red / green / hitomi。ML_DECKS のプールの名前も可）
 #   NAME=...             表示名（既定 model なら ML、ルーチンなら ルーチン）
 #   GAME_SERVER_URL=ws://localhost:5000
 #   SAMPLE=1             最善手ではなく方策の確率に従って選ぶ

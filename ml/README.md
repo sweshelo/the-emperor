@@ -49,7 +49,7 @@ ml/.venv-cuda/Scripts/python -m pip install numpy torch --index-url https://down
 | `ml/scripts/train.sh` | PPO（出力 `ml/runs/ppo`。初回は `ml/runs/bc/latest.pt` から、以後は続きから） |
 | `ml/scripts/eval.sh [ckpt]` | 規定のデッキでルーチンと戦わせた対戦表 |
 | `ml/scripts/server.sh` | 対戦サーバ（the-fool）を `PORT=5000` で起動する |
-| `ml/scripts/play.sh [model\|routine\|routine-green] [ルームID]` | ルームに AI を参加させる（ID 省略でルームを作って待つ）。`DECK=green` でモデルのデッキ |
+| `ml/scripts/play.sh [model\|routine\|routine-green\|routine-hitomi] [ルームID]` | ルームに AI を参加させる（ID 省略でルームを作って待つ）。`DECK=green` でモデルのデッキ |
 
 ```sh
 ml/scripts/setup.sh --cuda
@@ -116,7 +116,8 @@ python3 ml/python/analyze.py --ckpt ml/runs/exp1/latest.pt --games 4 --opponent 
 | `src/agents.ts` | `RandomAgent` と `GreedyAgent`（評価用ベースライン） |
 | `src/routine.ts` | `RoutineAgent`：規定のデッキ（赤単ラー）を規定のルーチンで回すルール型の相手。回し方は [docs/red-mono-routine.md](docs/red-mono-routine.md) |
 | `src/routine-green.ts` | `GreenRoutineAgent`：規定のデッキ（緑単・神風テトラかぐや）を規定のルーチンで回すルール型の相手。回し方は [docs/green-mono-routine.md](docs/green-mono-routine.md) |
-| `src/routine-common.ts` | ルーチンのデッキに依らない部分（ブロック・アタックの判断など）。赤単・緑単の両方から使う |
+| `src/routine-hitomi.ts` | `HitomiRoutineAgent`：規定のデッキ（ヒトミデメテル・赤緑のアグロ）を規定のルーチンで回すルール型の相手。回し方は [docs/hitomi-demeter-routine.md](docs/hitomi-demeter-routine.md) |
+| `src/routine-common.ts` | ルーチンのデッキに依らない部分（ブロック・アタックの判断など）。赤単・緑単・ヒトミデメテルから使う |
 | `src/routine-bench.ts` | ルーチンと greedy を、デッキを固定したまま席を入れ替えて対戦させ、勝率を測る |
 | `src/worker.ts` | Python と JSONL で通信する自己対戦ワーカー。複数試合の推論要求をまとめてバッチ送信。`demo` コマンドでルーチン同士の手本を返す |
 | `src/named-decks.ts` | 名前で指定できる規定のデッキと、それを回すルーチンの対応。**新しい色のデッキとルーチンはここに足す** |
@@ -250,6 +251,7 @@ bun run ml/src/live/main.ts --policy routine --name ルーチン --room <ルー�
 ```
 
 `--policy routine-green`（`routine-green-noise`）で、規定の緑単（[docs/green-mono-routine.md](docs/green-mono-routine.md)）を回す相手になります。
+`--policy routine-hitomi`（`routine-hitomi-noise`）で、規定のヒトミデメテル（[docs/hitomi-demeter-routine.md](docs/hitomi-demeter-routine.md)）を回す相手になります。
 サーバからは効果の起点イベントが届かないため、インターセプト（神風・一葉・トリトリ）は「自分のターンに出たユニットへの反応」とみなして判断します。
 
 `--room` を省略すると、ルームを作って ID を表示し、参加を待ちます。
