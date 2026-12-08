@@ -43,7 +43,7 @@ const { values: args } = parseArgs({
   },
 });
 
-const STAT_KEYS: (keyof RoutineStats)[] = ['games', 'combos', 'lilith', 'ra', 'tower', 'sacrifice', 'asmodeus', 'discard', 'withdraw'];
+const STAT_KEYS = Object.keys(emptyRoutineStats()).filter((k): k is keyof RoutineStats => k in emptyRoutineStats());
 
 function makeAgent(kind: string): Agent {
   if (kind === 'routine') return new RoutineAgent(args.noise ? samplePersonality() : STRICT_PERSONALITY);

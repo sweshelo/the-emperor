@@ -22,7 +22,10 @@ import {
   idOf,
   isUnitCard,
   pickDamageTarget,
+  simulateAttacks,
+  toBattle,
   units,
+  type BattleUnit,
 } from './routine-common';
 
 export { evaluateBlock, simulateAttacks, type BattleUnit } from './routine-common';
@@ -102,6 +105,7 @@ export interface RoutineStats {
   asmodeus: number;
   discard: number;
   withdraw: number;
+  override: number;
 }
 
 export const emptyRoutineStats = (): RoutineStats => ({
@@ -114,12 +118,35 @@ export const emptyRoutineStats = (): RoutineStats => ({
   asmodeus: 0,
   discard: 0,
   withdraw: 0,
+  override: 0,
 });
 
 const isRed = (c: Card): boolean => c.catalog.color === 1;
 const PROBLEM_KEYWORDS = ['秩序の盾', '王の治癒力', '不滅'] as const;
 const isProblem = (u: Unit): boolean =>
   !u.hasKeyword('加護') && (PROBLEM_KEYWORDS.some(k => u.hasKeyword(k)) || u.catalog.name.includes('ジャンヌダルク'));
+
+/** 効果ダメージを受けず、その分 BP が上がるユニット（戦女神ジャンヌダルク。【沈黙】中は除く）。焼くと強くなるので狙わない */
+export const absorbsDamage = (u: Unit): boolean =>
+  !u.hasKeyword('沈黙') && u.catalog.ability.includes('効果によるダメージを受けず');
+
+/**
+ * 自分の効果ダメージ dmg が効かない相手（エンジンの damage.ts と同じ判定）。
+ * 【不滅】、【秩序の盾】（相手の効果ダメージ）、【王の治癒力】（BP がダメージより大きい）、ジャンヌダルク（吸収）
+ */
+export const ignoresDamage = (u: Unit, dmg: number): boolean =>
+  u.hasKeyword('不滅') ||
+  u.hasKeyword('秩序の盾') ||
+  (u.hasKeyword('王の治癒力') && u.currentBP > dmg) ||
+  absorbsDamage(u);
+
+/** 効果ダメージの対象候補（効かない相手を除く。それしかいなければ、吸収して強くなる相手だけは避ける） */
+const damageTargets = (targets: Unit[], dmg: number): Unit[] => {
+  const ok = targets.filter(u => !ignoresDamage(u, dmg));
+  if (ok.length) return ok;
+  const harmless = targets.filter(u => !absorbsDamage(u));
+  return harmless.length ? harmless : targets;
+};
 
 /** 進化元としての優先度（大きいほど先に使う）。進化ユニットの上には重ねない */
 function baseScore(u: Unit): number {
@@ -134,6 +161,8 @@ function baseScore(u: Unit): number {
   if (id === RED.kali || id === RED.astaroth || id === RED.asmodeus) return -1;
   return 1 + active;
 }
+
+type ComboKind = 'kali' | 'feria3';
 
 /** 1 ターンの中で順に実行する行動（行動指針ブロック） */
 interface PlanStep {
@@ -150,6 +179,8 @@ export class RoutineAgent implements Agent {
   private readonly personality: RoutinePersonality;
   /** コンボ中の試合とターン（`${gameId}:${turn}`） */
   private comboKey = '';
+  /** 実行中のコンボ：カーリーでフェリアを Lv3 にする／Lv3 のフェリアを最後に出す */
+  private comboKind: ComboKind = 'kali';
   /** 人身御供の準備をしているターン（`${gameId}:${turn}`） */
   private sacrificeKey = '';
   /** 人身御供を発動する予定の試合（相手ターン開始時に使う） */
@@ -253,11 +284,24 @@ export class RoutineAgent implements Agent {
     };
     const attackOf = (u: Unit | undefined): number => (u ? find('attack', s => s.card?.id === u.id) : -1);
 
-    // ① キルコンボ（実行中ならその続き）
     const key = `${req.gameId}:${core.turn}`;
-    if (this.comboKey !== key && this.comboReady(me, oppBlockers.length)) {
-      this.comboKey = key;
-      this.stats.combos++;
+    // ①° オーバーライド（CP 不要で Lv+1 と 1 枚ドロー。重ねた 1 枚は捨札に行き、アスモデウスの火力になる）
+    if (this.comboKey !== key) {
+      const ov = this.overrideStep(req, me);
+      if (ov >= 0) {
+        this.stats.override++;
+        return ov;
+      }
+    }
+
+    // ① キルコンボ（実行中ならその続き）
+    if (this.comboKey !== key) {
+      const kind = this.comboReady(me, oppBlockers);
+      if (kind) {
+        this.comboKey = key;
+        this.comboKind = kind;
+        this.stats.combos++;
+      }
     }
     if (this.comboKey === key) {
       const i = this.comboStep(req, me);
@@ -330,9 +374,18 @@ export class RoutineAgent implements Agent {
       }
     }
 
+    // ③' アスタロト：BP 7000 以上の壁、または効果ダメージを吸収するユニット（ジャンヌダルク）がいる時は、
+    // 先に出して【防御禁止】を与える（ジャンヌは BP 7000 以上になりやすい）
+    const bigWall = oppBlockers.some(u => u.currentBP >= 7000) || oppField.some(absorbsDamage);
+    if (bigWall && !onField(RED.astaroth) && field.length < MAX_FIELD) {
+      const i = driveOf(RED.astaroth);
+      if (i >= 0) return i;
+    }
+
     // ④ ラー（倒せる対象がいる時。いなければ一定確率で温存）
     const raEvolve = bestEvolve(RED.ra);
-    if (raEvolve >= 0 && oppField.length > 0) {
+    // 相手が全員ジャンヌダルク（吸収）なら、ラーのダメージで強くするだけなので出さない
+    if (raEvolve >= 0 && oppField.length > 0 && !oppField.every(absorbsDamage)) {
       const target = this.raTarget(me, oppField);
       // 反撃でライフが危ない時は、温存せずにアタッカーを減らす
       const danger = counterHp(me, new Set()) <= 2;
@@ -384,24 +437,44 @@ export class RoutineAgent implements Agent {
         if (i >= 0) return i;
       }
       // カーリーが 2 枚以上ある、またはアタック済みのリリスをオーバークロックさせられる時は出す
+      // カーリーはコンボ用に温存する。ただし、2 枚以上ある・アタック済みのリリスをオーバークロックできる・
+      // フェリアが手札にも場（Lv1）にも無くてコンボが組めない時は、アタッカーとして出す
       const kaliCount = hand.filter(c => idOf(c) === RED.kali).length;
       const spentLilith = field.some(u => idOf(u) === RED.lilith && u.lv < 3 && !u.active);
+      const feriaReady = inHand(RED.feria) || field.some(u => idOf(u) === RED.feria && u.lv < 3);
       const kali = driveOf(RED.kali);
-      if (kali >= 0 && (kaliCount >= 2 || spentLilith)) return kali;
-      if (cp >= 6) {
-        const astaroth = driveOf(RED.astaroth);
-        if (astaroth >= 0) return astaroth;
+      if (kali >= 0 && (kaliCount >= 2 || spentLilith || !feriaReady)) return kali;
+      const astaroth = driveOf(RED.astaroth);
+      if (astaroth >= 0) return astaroth;
+      // 1CP 足りない大型（アスタロト）は、軽減を置いて出す
+      const astarothCard = hand.find(c => idOf(c) === RED.astaroth);
+      if (astarothCard && mitigations === 0 && triggerFree > 0 && astarothCard.catalog.cost - 1 === cp) {
+        const i = this.setMitigation(req, me, astarothCard);
+        if (i >= 0) return i;
       }
+    }
+
+    // ⑨' 場が空のままターンを終えない：温存しているカード（コンボ用のカーリー等）でも、BP の一番大きいユニットを出す
+    if (field.length === 0) {
+      let best = -1;
+      let bestBP = -1;
+      specs.forEach((s, i) => {
+        if (s.kind !== 'drive' || !(s.card instanceof Unit) || idOf(s.card) === RED.feria) return;
+        const bp = s.card.catalog.bp?.[Math.min(Math.max(s.card.lv, 1), 3) - 1] ?? 0;
+        if (bp > bestBP) {
+          bestBP = bp;
+          best = i;
+        }
+      });
+      if (best >= 0) return best;
     }
 
     // ⑩ ティンクル×リンク（手札 2 枚以下）
     const twinkle = find('joker', s => s.card?.catalog.id === RED.twinkle);
     if (twinkle >= 0 && hand.length <= 2) return twinkle;
 
-    // ⑪ アタック（負けないアタックだけ。フェリアはコンボ用に温存）
-    const keepFeria = hand.some(c => idOf(c) === RED.kali) || me.deck.some(c => idOf(c) === RED.kali);
+    // ⑪ アタック（負けないアタックだけ）。フェリアもアタックしてよい（Lv1 のまま場に残れば、次のターンのコンボの起点になる）
     for (const u of field.filter(canAttackNow).sort((a, b) => b.currentBP - a.currentBP)) {
-      if (idOf(u) === RED.feria && keepFeria && u.lv < 3) continue;
       const i = attackOf(u);
       if (i < 0) continue;
       const dmg = idOf(u) === RED.lilith ? 3000 : 0;
@@ -424,23 +497,42 @@ export class RoutineAgent implements Agent {
     return find('turnEnd');
   }
 
+  /**
+   * 重ねてよい同名カード。フェリアは重ねてよい（Lv2 はカーリーの +2 で Lv3 になり、1 回目のアタックが 3000 になる。
+   * Lv3 は最後に出すだけで OC し、先に並べたユニットに【スピードムーブ】を与える）。
+   * フェリアがいる時は、コンボで 1 点になる安いユニット（ウィンナー・ヒートドラゴン・フレイミー）は重ねない。
+   * デッキが 0 枚の時は引くと捨札が消える（アスモデウスの火力がなくなる）ので重ねない
+   */
+  private overrideStep(req: DecisionRequest, me: Player): number {
+    if (me.deck.length === 0) return -1;
+    const count = (id: string): number => me.hand.filter(c => idOf(c) === id).length;
+    const comboPieces = count(RED.feria) > 0 || units(me.field).some(u => idOf(u) === RED.feria && u.lv < 3);
+    const bodies: string[] = [RED.wiener, RED.heatDragon, RED.flamey];
+    return req.specs.findIndex(s => {
+      if (s.kind !== 'override' || !s.card) return false;
+      const id = idOf(s.card);
+      if (comboPieces && bodies.includes(id)) return false;
+      return true;
+    });
+  }
+
   /** トリガーゾーンに軽減として置く赤ユニット（今すぐ使わないもの） */
-  private setMitigation(req: DecisionRequest, me: Player): number {
-    const cp = me.cp.current;
+  private setMitigation(req: DecisionRequest, me: Player, exclude?: Card): number {
     const counts = new Map<string, number>();
-    for (const c of me.hand) counts.set(idOf(c), (counts.get(idOf(c)) ?? 0) + 1);
+    for (const c of me.hand) if (c.id !== exclude?.id) counts.set(idOf(c), (counts.get(idOf(c)) ?? 0) + 1);
     const order: string[] = [];
     // アスモデウスはフィニッシャーなので、2 枚以上ある時だけ軽減に回す
     order.push(RED.flamey);
     if ((counts.get(RED.asmodeus) ?? 0) >= 2) order.push(RED.asmodeus);
-    if ((counts.get(RED.astaroth) ?? 0) >= 2 || cp < 4) order.push(RED.astaroth);
+    // アスタロトは BP 7000 以上（ジャンヌダルク等）の壁への回答なので、2 枚以上ある時だけ
+    if ((counts.get(RED.astaroth) ?? 0) >= 2) order.push(RED.astaroth);
     if ((counts.get(RED.kali) ?? 0) >= 2) order.push(RED.kali);
     if ((counts.get(RED.heatDragon) ?? 0) >= 2) order.push(RED.heatDragon);
     if ((counts.get(RED.wiener) ?? 0) >= 2) order.push(RED.wiener);
     if ((counts.get(RED.kabuto) ?? 0) >= 2) order.push(RED.kabuto);
     if ((counts.get(RED.ra) ?? 0) >= 2) order.push(RED.ra);
     for (const id of order) {
-      const i = req.specs.findIndex(s => s.kind === 'triggerSet' && idOf(s.card) === id);
+      const i = req.specs.findIndex(s => s.kind === 'triggerSet' && idOf(s.card) === id && s.card?.id !== exclude?.id);
       if (i >= 0) return i;
     }
     return -1;
@@ -454,7 +546,7 @@ export class RoutineAgent implements Agent {
     const kali =
       units(me.field).some(u => idOf(u) === RED.kali && !u.isBooted) ||
       (me.hand.some(c => idOf(c) === RED.kali) && me.cp.current >= 4);
-    const cands = oppField.filter(u => !u.hasKeyword('加護') && !u.hasKeyword('不滅'));
+    const cands = oppField.filter(u => !u.hasKeyword('加護') && !ignoresDamage(u, base));
     const by = (a: Unit, b: Unit): number => b.currentBP - a.currentBP;
     const direct = cands.filter(u => u.currentBP <= base).sort(by)[0];
     if (direct) return { target: direct, killable: true };
@@ -467,7 +559,19 @@ export class RoutineAgent implements Agent {
 
   /** ブロックされても負けないアタックか。dmg はアタック時に相手 1 体へ与えるダメージ */
   private attackIsSafe(attacker: Unit, blockers: Unit[], dmg: number): boolean {
-    if (attackThreats(attacker, blockers, dmg).length === 0) return true;
+    if (dmg > 0) {
+      // アタック時のダメージ（リリスの 3000）は必ず誰かに当たる。当てられる相手がジャンヌダルク（吸収）しかいないと、
+      // その BP が上がってブロックで負ける
+      const pool = damageTargets(units(attacker.owner.opponent.field), dmg);
+      if (pool.length > 0 && pool.every(absorbsDamage)) {
+        const grown = blockers.some(b => b.currentBP + (pool.some(p => p.id === b.id) ? dmg : 0) >= attacker.currentBP);
+        return !grown || this.rng() < this.personality.riskyAttack;
+      }
+    }
+    // アタック時のダメージ（リリスの 3000）が一番の脅威に効かないなら、削れる前提にしない
+    const top = blockers.filter(b => b.currentBP >= attacker.currentBP).sort((a, b) => b.currentBP - a.currentBP)[0];
+    const effective = top && ignoresDamage(top, dmg) ? 0 : dmg;
+    if (attackThreats(attacker, blockers, effective).length === 0) return true;
     return this.rng() < this.personality.riskyAttack;
   }
 
@@ -583,8 +687,12 @@ export class RoutineAgent implements Agent {
     if (!asmo) return undefined;
     const opp = me.opponent;
     const field = units(me.field);
-    const targets = units(opp.field).filter(u => !u.hasKeyword('不滅'));
+    // 焼ける相手（【不滅】【秩序の盾】・ジャンヌダルクには効かない。【王の治癒力】は BP 以上のダメージなら効く）
+    const targets = units(opp.field).filter(u => !ignoresDamage(u, u.currentBP));
     if (targets.length === 0) return undefined;
+    // 焼け残ってブロックできる相手。ジャンヌダルクは吸収して BP が上がる
+    const survivors = units(opp.field).filter(u => ignoresDamage(u, u.currentBP) && canBlock(u));
+    const feedsAbsorber = units(opp.field).some(absorbsDamage);
     const needUnits = Math.ceil(Math.max(...targets.map(u => u.currentBP)) / 500);
     const redTrash = me.trash.filter(isRed).length;
     const mits = me.trigger.filter(c => isRed(c) && isUnitCard(c)).length;
@@ -625,7 +733,7 @@ export class RoutineAgent implements Agent {
       const speed = boosterBP <= dmg || dying.length > 0;
       const loss = dying.filter(u => !u.isCopy).reduce((a, u) => a + u.catalog.cost + (u instanceof Evolve ? 3 : 0), 0);
       const attackers = (speed ? 1 : 0) + field.filter(u => u.currentBP > dmg && canAttackNow(u)).length;
-      const lethal = attackers >= opp.life.current;
+      const lethal = survivors.length === 0 && attackers >= opp.life.current;
       const plan: Plan = { discards: discardable.slice(0, k), booster: boosterBP <= dmg ? booster : undefined, speed, lethal, loss };
       if (!best || score(plan) > score(best)) best = plan;
     }
@@ -638,6 +746,7 @@ export class RoutineAgent implements Agent {
     // 判断基準：決着するなら実行。そうでなければ 2 体以上焼けて、被害が小さい時。
     // 手札を捨てる場合は、ティンクル×リンクで数ターン以内に手札を戻せることも条件にする
     if (best.lethal) return best;
+    if (feedsAbsorber) return undefined;
     if (targets.length < 2 || best.loss > 4) return undefined;
     if (best.discards.length > 0 && !this.twinkleSoon(me)) return undefined;
     return best;
@@ -775,79 +884,130 @@ export class RoutineAgent implements Agent {
 
   // ---------------- キルコンボ ----------------
 
-  /** フェリア → 赤ユニットを並べる → カーリー → 全員アタック で、ライフを削り切れるか */
-  private comboReady(me: Player, oppBlockers: number): boolean {
-    if (oppBlockers > 0) return false;
+  /**
+   * キルコンボ（【スピードムーブ】で並べたユニットを全員アタックさせる）。2 通りを比べて、ダメージの大きい方を選ぶ。
+   * - kali: フェリア（Lv1・Lv2）を出してアタック → 安いユニットを並べる → カーリーでフェリアを Lv3 に。
+   *   フィールドで OC したフェリアは行動権が戻り、もう 1 回アタックできる。カーリーも【スピードムーブ】を得る
+   * - feria3: 安いユニットを並べる → Lv3 のフェリアを最後に出す（出た時に OC）。カーリーが要らない
+   *   （例：ウィンナー×3 ＋ Lv3 フェリアで 4 回、5CP）
+   * ダメージは simulateAttacks で、相手が勝てるブロックだけをするとして見積もる（勝ち残ったブロッカーは何度でも止める）
+   */
+  private comboReady(me: Player, oppBlockers: Unit[]): ComboKind | undefined {
+    const kali = this.comboPlan(me, oppBlockers, 'kali');
+    const feria3 = this.comboPlan(me, oppBlockers, 'feria3');
+    const best = [kali, feria3]
+      .filter((p): p is { kind: ComboKind; dmg: number } => p !== undefined)
+      .sort((a, b) => b.dmg - a.dmg)[0];
+    if (!best) return undefined;
+    const field = units(me.field);
+    if (best.dmg >= me.opponent.life.current) return best.kind;
+    if (best.dmg < this.personality.comboMinDamage) return undefined;
+    // 決着しないコンボは全員の行動権を使うので、反撃で負けるならしない
+    return counterHp(me, new Set(field.map(u => u.id))) >= 2 ? best.kind : undefined;
+  }
+
+  /** コンボで出す安いユニット（カブト姫は【攻撃禁止】なので入れない） */
+  private static readonly COMBO_BODIES: string[] = [RED.wiener, RED.heatDragon, RED.flamey];
+
+  private comboPlan(me: Player, oppBlockers: Unit[], kind: ComboKind): { kind: ComboKind; dmg: number } | undefined {
     const hand = me.hand;
     const field = units(me.field);
-    if (!hand.some(c => idOf(c) === RED.kali)) return false;
-    const feriaOnField = field.find(u => idOf(u) === RED.feria && u.lv === 1 && canAttackNow(u));
-    const feriaInHand = hand.some(c => idOf(c) === RED.feria);
-    if (!feriaOnField && !feriaInHand) return false;
-
+    const bpOf = (c: Card): number => c.catalog.bp?.[Math.min(Math.max(c.lv, 1), 3) - 1] ?? 0;
     let cp = me.cp.current;
     let mit = me.trigger.filter(c => isRed(c) && isUnitCard(c)).length;
-    const pay = (cost: number): number => {
-      const c = Math.max(cost - (mit > 0 && cost > 0 ? 1 : 0), 0);
+    const costOf = (cost: number): number => Math.max(cost - (mit > 0 && cost > 0 ? 1 : 0), 0);
+    const pay = (cost: number): void => {
+      cp -= costOf(cost);
       if (mit > 0 && cost > 0) mit--;
-      return c;
     };
     let slots = MAX_FIELD - field.length;
-    if (!feriaOnField) {
-      cp -= pay(2);
-      slots--;
+    const first: number[] = [];
+    let finisher: Card | undefined;
+    if (kind === 'kali') {
+      const kaliCard = hand.find(c => idOf(c) === RED.kali);
+      if (!kaliCard) return undefined;
+      finisher = kaliCard;
+      const onField = field.find(u => idOf(u) === RED.feria && u.lv < 3 && canAttackNow(u));
+      const inHand = hand.filter(c => idOf(c) === RED.feria && c.lv < 3).sort((a, b) => b.lv - a.lv)[0];
+      if (onField) first.push(onField.currentBP);
+      else if (inHand) {
+        pay(inHand.catalog.cost);
+        slots--;
+        first.push(bpOf(inHand));
+      } else return undefined;
+    } else {
+      finisher = hand.find(c => idOf(c) === RED.feria && c.lv >= 3);
+      if (!finisher) return undefined;
     }
-    // カーリーの分を残して、並べられるだけ並べる
-    let extras = 0;
-    const cheapIds: string[] = [RED.wiener, RED.heatDragon, RED.flamey];
-    const cheap = hand.filter(c => cheapIds.includes(idOf(c))).map(c => c.catalog.cost).sort((a, b) => a - b);
-    for (const cost of cheap) {
+    // 最後の 1 枚（カーリー／Lv3 フェリア）の分を残して、並べられるだけ並べる
+    const extras: number[] = [];
+    const cheap = hand.filter(c => RoutineAgent.COMBO_BODIES.includes(idOf(c))).sort((a, b) => a.catalog.cost - b.catalog.cost);
+    for (const card of cheap) {
       if (slots <= 1) break;
+      const saveCp = cp;
       const saveMit = mit;
-      const c = pay(cost);
-      const kaliCost = Math.max(3 - (mit > 0 ? 1 : 0), 0);
-      if (cp - c < kaliCost) {
+      pay(card.catalog.cost);
+      if (cp < costOf(finisher.catalog.cost)) {
+        cp = saveCp;
         mit = saveMit;
         break;
       }
-      cp -= c;
       slots--;
-      extras++;
+      extras.push(bpOf(card));
     }
-    if (slots < 1) return false;
-    cp -= pay(3);
-    if (cp < 0) return false;
-    const others = field.filter(u => idOf(u) !== RED.feria && isRed(u) && !u.hasKeyword('攻撃禁止') && (u.active || u.hasKeyword('行動制限'))).length;
-    const dmg = 2 + extras + 1 + others;
-    if (dmg >= me.opponent.life.current) return true;
-    if (dmg < this.personality.comboMinDamage) return false;
-    // 決着しないコンボは全員の行動権を使うので、反撃で負けるならしない
-    return counterHp(me, new Set(field.map(u => u.id))) >= 2;
+    if (slots < 1) return undefined;
+    pay(finisher.catalog.cost);
+    if (cp < 0) return undefined;
+    const others = field.filter(
+      u => idOf(u) !== RED.feria && isRed(u) && !u.hasKeyword('攻撃禁止') && (u.active || u.hasKeyword('行動制限'))
+    );
+    let n = 0;
+    const att = (bp: number): BattleUnit => ({ id: `combo${n++}`, bp, value: 1 });
+    // kali：フェリアの 1 回目 ＋ OC 後の 2 回目（5000）＋ カーリー。feria3：Lv3 のフェリア（5000）
+    const finishers = kind === 'kali' ? [...first, 5000, bpOf(finisher)] : [5000];
+    const attackers = [...finishers, ...extras, ...others.map(u => u.currentBP)].map(att);
+    const life = me.opponent.life.current;
+    return { kind, dmg: life - simulateAttacks(attackers, oppBlockers.map(toBattle), life).hp };
   }
 
   private comboStep(req: DecisionRequest, me: Player): number {
     const { specs } = req;
     const field = units(me.field);
     const find = (pred: (s: CandidateSpec) => boolean): number => specs.findIndex(pred);
+    const mit = me.trigger.filter(c => isRed(c) && isUnitCard(c)).length;
+    /** 最後の 1 枚の CP を残して、安いユニットを並べる */
+    const lineUp = (finisher: Card | undefined): number => {
+      if (field.length >= MAX_FIELD - 1) return -1;
+      for (const id of RoutineAgent.COMBO_BODIES) {
+        const card = me.hand.find(c => idOf(c) === id);
+        if (!card) continue;
+        const cost = Math.max(card.catalog.cost - (mit > 0 ? 1 : 0), 0);
+        const finCost = Math.max((finisher?.catalog.cost ?? 3) - (mit > 1 ? 1 : 0), 0);
+        if (me.cp.current - cost < finCost) continue;
+        const i = find(s => s.kind === 'drive' && idOf(s.card) === id);
+        if (i >= 0) return i;
+      }
+      return -1;
+    };
+    if (this.comboKind === 'feria3') {
+      const feria3 = me.hand.find(c => idOf(c) === RED.feria && c.lv >= 3);
+      if (feria3) {
+        const i = lineUp(feria3);
+        if (i >= 0) return i;
+        return find(s => s.kind === 'drive' && s.card?.id === feria3.id);
+      }
+      return find(s => s.kind === 'attack');
+    }
     const feria = field.find(u => idOf(u) === RED.feria);
     const kaliOnField = field.some(u => idOf(u) === RED.kali);
     if (!kaliOnField) {
-      if (!feria) return find(s => s.kind === 'drive' && idOf(s.card) === RED.feria);
-      if (feria.lv === 1 && canAttackNow(feria)) return find(s => s.kind === 'attack' && s.card?.id === feria.id);
-      // カーリーの CP を残して並べる
-      const kaliCard = me.hand.find(c => idOf(c) === RED.kali);
-      const mit = me.trigger.filter(c => isRed(c) && isUnitCard(c)).length;
-      if (field.length < MAX_FIELD - 1) {
-        for (const id of [RED.wiener, RED.heatDragon, RED.flamey]) {
-          const card = me.hand.find(c => idOf(c) === id);
-          if (!card) continue;
-          const cost = Math.max(card.catalog.cost - (mit > 0 ? 1 : 0), 0);
-          const kaliCost = Math.max((kaliCard?.catalog.cost ?? 3) - (mit > 1 ? 1 : 0), 0);
-          if (me.cp.current - cost < kaliCost) continue;
-          const i = find(s => s.kind === 'drive' && idOf(s.card) === id);
-          if (i >= 0) return i;
-        }
+      if (!feria) {
+        const card = me.hand.filter(c => idOf(c) === RED.feria && c.lv < 3).sort((a, b) => b.lv - a.lv)[0];
+        return card ? find(s => s.kind === 'drive' && s.card?.id === card.id) : -1;
       }
+      if (feria.lv < 3 && canAttackNow(feria)) return find(s => s.kind === 'attack' && s.card?.id === feria.id);
+      const i = lineUp(me.hand.find(c => idOf(c) === RED.kali));
+      if (i >= 0) return i;
       return find(s => s.kind === 'drive' && idOf(s.card) === RED.kali);
     }
     // カーリーが出た後：全員でアタック
@@ -885,17 +1045,21 @@ export class RoutineAgent implements Agent {
     // 相手ユニットを選ぶ効果
     if (theirs.length > 0 && mine.length === 0) {
       const targets = theirs.map(c => c.u);
-      if (sid === RED.ra) return indexOf(this.raTarget(me, targets).target ?? pickDamageTarget(targets, oppCount * 2000));
+      const dmgTargets = (dmg: number): Unit[] => damageTargets(targets, dmg);
+      if (sid === RED.ra) {
+        const dmg = oppCount * 2000;
+        return indexOf(this.raTarget(me, targets).target ?? pickDamageTarget(dmgTargets(dmg), dmg));
+      }
       if (sid === RED.lilith) {
         // アタック時の 3000 ダメージ：リリスをブロックで倒せる相手がいれば、それを削って安全にする
         // （attackIsSafe と同じ考え方。ここがずれると相打ちのアタックになる）
         const lilith = source instanceof Unit ? source : undefined;
-        const threats = lilith ? targets.filter(u => canBlock(u) && u.currentBP >= lilith.currentBP) : [];
+        const threats = lilith ? dmgTargets(3000).filter(u => canBlock(u) && u.currentBP >= lilith.currentBP) : [];
         const top = threats.sort((a, b) => b.currentBP - a.currentBP)[0];
         if (lilith && top && top.currentBP - 3000 < lilith.currentBP) return indexOf(top);
-        return indexOf(pickDamageTarget(targets, 3000));
+        return indexOf(pickDamageTarget(dmgTargets(3000), 3000));
       }
-      if (sid === RED.kabuto) return indexOf(pickDamageTarget(targets, 1000));
+      if (sid === RED.kabuto) return indexOf(pickDamageTarget(dmgTargets(1000), 1000));
       // カーリーの起動・人身御供など：一番強いもの
       const strongest = [...targets].sort(
         (a, b) => (isProblem(b) ? 1e5 : 0) + b.currentBP - ((isProblem(a) ? 1e5 : 0) + a.currentBP)
@@ -910,7 +1074,7 @@ export class RoutineAgent implements Agent {
       const own = mine.map(c => c.u);
       if (sid === RED.kali) {
         // コンボ中はフェリア。そうでなければ、アタック済みのリリス（オーバークロックで行動権回復）
-        const feria = own.find(u => idOf(u) === RED.feria && u.lv === 1);
+        const feria = own.find(u => idOf(u) === RED.feria && u.lv < 3);
         if (feria && this.comboKey === `${req.gameId}:${req.core.turn}`) return indexOf(feria);
         const lilith = own.find(u => idOf(u) === RED.lilith && u.lv < 3);
         if (lilith) return indexOf(lilith);

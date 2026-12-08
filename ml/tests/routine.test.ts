@@ -3,7 +3,23 @@ import { describe, expect, test } from 'bun:test';
 import { runGame } from '../src/game';
 import { GreedyAgent } from '../src/agents';
 import { deckProblems, generateDeckPool } from '../src/decks';
-import { RED_MONO_DECK, RoutineAgent, evaluateBlock, samplePersonality, simulateAttacks, type BattleUnit } from '../src/routine';
+import type { Player } from '@/package/core/class/Player';
+import { Unit } from '@/package/core/class/card';
+import { enumerateMainActions } from '../src/actions';
+import type { Agent, DecisionRequest, DecisionResult } from '../src/agents';
+import type { CandidateSpec } from '../src/encode';
+import { GREEN } from '../src/routine-green';
+import {
+  RED,
+  RED_MONO_DECK,
+  RoutineAgent,
+  absorbsDamage,
+  evaluateBlock,
+  ignoresDamage,
+  samplePersonality,
+  simulateAttacks,
+  type BattleUnit,
+} from '../src/routine';
 
 const pool = generateDeckPool(1);
 
@@ -60,5 +76,115 @@ describe('反撃の見込み（ブロッカーを残すか）', () => {
     const attackers = [u('a', 2000), u('b', 2000), u('c', 2000)];
     expect(simulateAttacks(attackers, [u('m', 5000)], 2).hp).toBe(2);
     expect(simulateAttacks(attackers, [], 2).hp).toBeLessThanOrEqual(0);
+  });
+});
+
+/** 実際の試合の最初のメインフェイズで盤面を借りて check を実行する（盤面は check の後に元に戻す） */
+async function withBoard(check: (req: DecisionRequest, me: Player) => Promise<void>): Promise<void> {
+  let done = false;
+  let failure: unknown;
+  const greedy = new GreedyAgent();
+  const probe: Agent = {
+    name: 'probe',
+    record: false,
+    decide: async (req: DecisionRequest): Promise<DecisionResult> => {
+      const me = req.core.players.find(p => p.id === req.playerId);
+      if (!done && req.ctx === 'main' && me) {
+        done = true;
+        const saved = {
+          hand: [...me.hand],
+          trigger: [...me.trigger],
+          field: [...me.field],
+          oppField: [...me.opponent.field],
+          cp: me.cp.current,
+          oppLife: me.opponent.life.current,
+        };
+        try {
+          await check(req, me);
+        } catch (e) {
+          failure = e;
+        } finally {
+          me.hand = saved.hand;
+          me.trigger = saved.trigger;
+          me.field = saved.field;
+          me.opponent.field = saved.oppField;
+          me.cp.current = saved.cp;
+          me.opponent.life.current = saved.oppLife;
+        }
+      }
+      return greedy.decide(req);
+    },
+  };
+  const opp = pool[0];
+  if (!opp) throw new Error('deck pool is empty');
+  await runGame([RED_MONO_DECK, opp], [probe, new GreedyAgent()]);
+  if (!done) throw new Error('メインフェイズに入らなかった');
+  if (failure) throw failure;
+}
+
+const unit = (owner: Player, id: string, lv = 1): Unit => {
+  const u = new Unit(owner, id);
+  u.lv = lv;
+  return u;
+};
+
+function decideMain(agent: RoutineAgent, req: DecisionRequest, me: Player): Promise<CandidateSpec | undefined> {
+  const specs = enumerateMainActions(req.core, me).map(a => a.spec);
+  const r: DecisionRequest = { ...req, ctx: 'main', specs, n: specs.length, kinds: specs.map(s => s.kind) };
+  return agent.decide(r).then(res => specs[res.index]);
+}
+
+describe('ダメージが効かない相手', () => {
+  test('ジャンヌダルクは効果ダメージを吸収する。ふつうのユニットは受ける', async () => {
+    await withBoard(async (_req, me) => {
+      const jeanne = unit(me.opponent, GREEN.jeanne);
+      const knight = unit(me.opponent, GREEN.knight);
+      expect(absorbsDamage(jeanne)).toBe(true);
+      expect(ignoresDamage(jeanne, 3000)).toBe(true);
+      expect(ignoresDamage(knight, 3000)).toBe(false);
+    });
+  });
+});
+
+describe('メインフェイズの判断（赤単）', () => {
+  test('同名カードが 2 枚あればオーバーライドする（CP 不要で Lv+1、1 枚引く）', async () => {
+    await withBoard(async (req, me) => {
+      me.hand = [unit(me, RED.astaroth), unit(me, RED.astaroth)];
+      me.trigger = [];
+      me.field = [];
+      me.opponent.field = [];
+      me.cp.current = 0;
+      const spec = await decideMain(new RoutineAgent(), req, me);
+      expect(spec?.kind).toBe('override');
+    });
+  });
+
+  test('カーリーが無くても、ウィンナーを並べてから Lv3 のフェリアを出せば決着する時はコンボにする', async () => {
+    await withBoard(async (req, me) => {
+      me.hand = [unit(me, RED.wiener), unit(me, RED.wiener), unit(me, RED.wiener), unit(me, RED.feria, 3)];
+      me.trigger = [];
+      me.field = [];
+      me.opponent.field = [];
+      me.opponent.life.current = 4;
+      me.cp.current = 5;
+      const agent = new RoutineAgent();
+      const spec = await decideMain(agent, req, me);
+      expect(spec?.kind).toBe('drive');
+      expect(spec?.card?.catalog.id).toBe(RED.wiener);
+      expect(agent.stats.combos).toBe(1);
+    });
+  });
+
+  test('場が空なら、コンボ用に温存しているカーリーでも出す（CP を残してターンを終えない）', async () => {
+    await withBoard(async (req, me) => {
+      me.hand = [unit(me, RED.kali), unit(me, RED.feria)];
+      me.trigger = [];
+      me.field = [];
+      me.opponent.field = [unit(me.opponent, GREEN.beetle), unit(me.opponent, GREEN.jeanne)];
+      me.cp.current = 4;
+      const spec = await decideMain(new RoutineAgent(), req, me);
+      expect(spec?.kind).toBe('drive');
+      expect(spec?.card?.catalog.id).toBe(RED.kali);
+    });
   });
 });
