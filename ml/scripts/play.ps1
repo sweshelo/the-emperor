@@ -1,0 +1,62 @@
+﻿<#
+.SYNOPSIS
+  対戦サーバのルームに AI を参加させる。
+
+.DESCRIPTION
+  -Policy（1 つ目の位置引数）:
+    model（既定）    学習済みモデル。-Ckpt（既定 ml/runs/ppo/latest.pt、無ければ bc）を使う
+    routine          規定の赤単ルーチン（routine-noise で性格を抽選）
+    routine-green    規定の緑単ルーチン（routine-green-noise で性格を抽選）
+    routine-hitomi   規定のヒトミデメテルのルーチン（routine-hitomi-noise で性格を抽選）
+    greedy / random  モデルなしで接続を試す
+  -Room（2 つ目の位置引数）を省略すると、ルームを作って ID を表示し、相手の参加を待つ。
+  接続先は環境変数 GAME_SERVER_URL（既定 ws://localhost:5000）か --server。
+  それ以外の引数（--think-ms 0 など）はそのまま渡す。
+
+.EXAMPLE
+  .\ml\scripts\play.ps1 model abcd1234
+.EXAMPLE
+  .\ml\scripts\play.ps1 -Deck green          # 緑単のモデルがルームを作って待つ
+.EXAMPLE
+  .\ml\scripts\play.ps1 routine-green abcd1234
+#>
+[CmdletBinding(PositionalBinding = $false)]
+param(
+  [Parameter(Position = 0)]
+  [ValidateSet('model', 'routine', 'routine-noise', 'routine-green', 'routine-green-noise', 'routine-hitomi', 'routine-hitomi-noise', 'greedy', 'random')]
+  [string]$Policy = 'model',
+  [Parameter(Position = 1)][string]$Room = '',
+  [string]$Ckpt = '',   # モデルのチェックポイント（環境変数 CKPT でも可）
+  [string]$Deck = '',   # モデルのデッキ: red / green / hitomi（既定 red。ML_DECKS のプールの名前も可。環境変数 DECK でも可）
+  [string]$Name = '',   # 表示名（既定 model なら ML、ルーチンなら ルーチン）
+  [switch]$Sample,      # 最善手ではなく方策の確率に従って選ぶ
+  [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest
+)
+. (Join-Path $PSScriptRoot 'common.ps1')
+Enter-Repo
+try {
+  if (Test-Flag $Room) { $Rest = @($Room) + @($Rest); $Room = '' }
+  $roomArgs = @()
+  if ($Room) { $roomArgs = @('--room', $Room) }
+
+  if ($Policy -eq 'model') {
+    $Py = Get-Py
+    if (-not $Ckpt) { $Ckpt = Get-EnvOr 'CKPT' (Find-Checkpoint @('ml/runs/ppo/latest.pt', 'ml/runs/bc/latest.pt')) }
+    if (-not $Ckpt -or -not (Test-Path -LiteralPath $Ckpt)) {
+      Write-Host "チェックポイントが見つかりません: $Ckpt（-Ckpt で指定）" -ForegroundColor Red
+      exit 1
+    }
+    if (-not $Deck) { $Deck = Get-EnvOr 'DECK' 'red' }
+    if (-not $Name) { $Name = 'ML' }
+    $sampleArgs = @()
+    if ($Sample -or $env:SAMPLE) { $sampleArgs = @('--sample') }
+    $argList = @('ml/python/play_live.py', '--ckpt', $Ckpt) + $sampleArgs + @('--deck-name', $Deck, '--name', $Name) + $roomArgs + @($Rest)
+    Invoke-Native $Py $argList
+  } else {
+    if (-not $Name) { if ($Policy -in @('greedy', 'random')) { $Name = $Policy } else { $Name = 'ルーチン' } }
+    $argList = @('run', 'ml/src/live/main.ts', '--policy', $Policy, '--name', $Name) + $roomArgs + @($Rest)
+    Invoke-Native 'bun' $argList
+  }
+} finally {
+  Exit-Repo
+}

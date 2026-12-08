@@ -23,9 +23,17 @@ import {
   canAttackNow,
   canBlock,
   chooseBlock,
+  handOverflow,
+  ignoresDamage,
   isUnitCard,
-  lethalNow,
+  isVirus,
+  lethalAttacker,
   pickDamageTarget,
+  pickOwnLoss,
+  pickReduceTarget,
+  pickRemovalTarget,
+  prepareDrive,
+  realUnits,
   units,
 } from './routine-common';
 
@@ -148,6 +156,10 @@ export interface GreenRoutineStats {
   ruin: number;
   guilty: number;
   withdraw: number;
+  /** 引く分が手札の上限を超えるので、空きを作った回数 */
+  handRoom: number;
+  /** リーサルで全員アタックした回数 */
+  lethal: number;
 }
 
 export const emptyGreenStats = (): GreenRoutineStats => ({
@@ -167,6 +179,8 @@ export const emptyGreenStats = (): GreenRoutineStats => ({
   ruin: 0,
   guilty: 0,
   withdraw: 0,
+  handRoom: 0,
+  lethal: 0,
 });
 
 /** デッキの計算（§2）。デッキの順番は見ず、構成（何が何枚残っているか）だけを使う */
@@ -317,12 +331,20 @@ interface SimOpp {
   bp: number;
   cost: number;
   lv: number;
+  /** ウィルス（相手にとって不利なユニット。倒すと相手が得をする） */
+  virus: boolean;
+  /** 【不滅】（BP が 0 以下になっても破壊されない） */
+  immortal: boolean;
+  /** 効果ダメージが通らない（【秩序の盾】【不滅】【王の治癒力】・ジャンヌの吸収） */
+  immune: boolean;
 }
 
 interface SimMine {
   role: Role | undefined;
   bp: number;
   evolve: boolean;
+  /** ウィルス（進化元にできない） */
+  virus: boolean;
 }
 
 interface SimState {
@@ -345,6 +367,16 @@ interface SimState {
   score: number;
   /** 神風で CP を増やした回数 */
   ramp: number;
+  /** このターンに引いた枚数（手札の上限を超えて引いた分は数えない） */
+  drawn: number;
+}
+
+/** n 枚引く（1 枚の価値 w）。手札の上限（7 枚）を超える分は引けずに無駄になる */
+function simDraw(s: SimState, n: number, w: number = W.draw): void {
+  const room = Math.max(0, MAX_HAND - s.hand.length - s.drawn);
+  const k = Math.min(n, room);
+  s.drawn += k;
+  s.score += k * w;
 }
 
 /** spare は 1CP 足りない時に軽減としてトリガーゾーンに置くカード */
@@ -381,15 +413,17 @@ function cloneSim(s: SimState): SimState {
 /** 相手ユニットの基本 BP を amount 減らす。倒せる中で一番価値の高いもの、倒せなければ一番大きいもの */
 function simReduce(s: SimState, amount: number): void {
   if (s.opp.length === 0 || amount <= 0) return;
+  // ウィルス・【不滅】は選ばない（pickReduceTarget と同じ）
+  const ok = (o: SimOpp): boolean => !o.virus && !o.immortal;
   let idx = -1;
   s.opp.forEach((o, i) => {
     const cur = s.opp[idx];
-    if (o.bp <= amount && (!cur || cur.bp > amount || killValue(o) > killValue(cur))) idx = i;
+    if (ok(o) && o.bp <= amount && (!cur || cur.bp > amount || killValue(o) > killValue(cur))) idx = i;
   });
   if (idx < 0) {
     s.opp.forEach((o, i) => {
       const cur = s.opp[idx];
-      if (!cur || o.bp > cur.bp) idx = i;
+      if (ok(o) && (!cur || o.bp > cur.bp)) idx = i;
     });
   }
   const o = s.opp[idx];
@@ -423,15 +457,21 @@ function simOshioki(s: SimState, me: SimMine): void {
     me.bp += hit;
     return;
   }
-  const byBP = [...s.opp.keys()].sort((a, b) => (s.opp[b]?.bp ?? 0) - (s.opp[a]?.bp ?? 0));
-  const survive = byBP.find(i => (s.opp[i]?.bp ?? Infinity) < x);
-  const trade = me.role === 'kaguya' ? undefined : byBP.find(i => s.opp[i]?.bp === x);
+  // ダメージが通らない相手・ウィルスは選ばない（oshiokiTarget と同じ）。それしかいなければ、受ける側の損が小さい相手
+  const all = [...s.opp.keys()].sort((a, b) => (s.opp[b]?.bp ?? 0) - (s.opp[a]?.bp ?? 0));
+  const hittable = all.filter(i => !s.opp[i]?.virus && !s.opp[i]?.immune);
+  const byBP = hittable.length ? hittable : all.filter(i => !s.opp[i]?.virus);
+  if (byBP.length === 0) return;
+  const survive = hittable.find(i => (s.opp[i]?.bp ?? Infinity) < x);
+  const trade = me.role === 'kaguya' ? undefined : hittable.find(i => s.opp[i]?.bp === x);
   const idx = survive ?? trade ?? byBP.at(-1);
   if (idx === undefined) return;
   const o = s.opp[idx];
   if (!o) return;
   const hit = o.bp;
-  if (o.bp <= x) {
+  if (o.immune) {
+    // 相手は傷つかず、出たユニットだけが BP 分のダメージを受ける
+  } else if (o.bp <= x) {
     s.score += killValue(o);
     s.opp.splice(idx, 1);
   } else o.bp -= x;
@@ -499,10 +539,10 @@ function simPlay(src: SimState, move: PlanMove, ctx: PlanCtx): SimState | undefi
   if (move.kind === 'evolve') {
     const base = s.field[move.base];
     if (!base) return undefined;
-    me = { role, bp: baseBP(card) + ctx.lifeDamage * 1000, evolve: true };
+    me = { role, bp: baseBP(card) + ctx.lifeDamage * 1000, evolve: true, virus: false };
     s.field[move.base] = me;
   } else {
-    me = { role, bp: baseBP(card), evolve: false };
+    me = { role, bp: baseBP(card), evolve: false, virus: false };
     s.field.push(me);
   }
   // アトゥムは場のユニット数 × 500 の BP を得る（ブリギッドのおしおきで当てる BP にも乗る）
@@ -515,15 +555,15 @@ function simPlay(src: SimState, move: PlanMove, ctx: PlanCtx): SimState | undefi
   switch (role) {
     case 'dover':
       s.cp += 1;
-      s.score += W.draw;
+      simDraw(s, 1);
       if (!comboBefore) s.doverPending = true;
       break;
     case 'beetle':
       s.cp += 2;
-      if (comboBefore) s.score += W.draw;
+      if (comboBefore) simDraw(s, 1);
       break;
     case 'knight':
-      if (ctx.greenUnitDeck > 0) s.score += W.draw;
+      if (ctx.greenUnitDeck > 0) simDraw(s, 1);
       break;
     case 'proud':
       if (comboBefore) simReduce(s, 5000);
@@ -535,7 +575,7 @@ function simPlay(src: SimState, move: PlanMove, ctx: PlanCtx): SimState | undefi
       simReduce(s, me.bp);
       break;
     case 'atum': {
-      const costs = s.opp.map(o => Math.min(o.cost, 7));
+      const costs = s.opp.filter(o => !o.virus).map(o => Math.min(o.cost, 7));
       const n = Math.min(2, costs.length);
       const mean = costs.length ? costs.reduce((a, b) => a + b, 0) / costs.length : 0;
       s.cp += mean * n;
@@ -543,11 +583,12 @@ function simPlay(src: SimState, move: PlanMove, ctx: PlanCtx): SimState | undefi
       break;
     }
     case 'gilgamesh': {
-      const lv3 = s.opp.filter(o => o.lv >= 3);
-      if (lv3.length > 0 && lv3.length * 2 >= s.opp.length) {
+      const real = s.opp.filter(o => !o.virus);
+      const lv3 = real.filter(o => o.lv >= 3);
+      if (lv3.length > 0 && lv3.length * 2 >= real.length) {
         for (const o of lv3) s.score += killValue(o);
-        s.opp = s.opp.filter(o => o.lv < 3);
-      } else s.score += s.opp.length * W.silence;
+        s.opp = s.opp.filter(o => o.lv < 3 || o.virus);
+      } else s.score += real.length * W.silence;
       break;
     }
     case 'percival':
@@ -561,7 +602,7 @@ function simPlay(src: SimState, move: PlanMove, ctx: PlanCtx): SimState | undefi
   // パーシヴァル ① ：デッキのジャンヌに進化（もう一度「出た時」が起きる）
   if (role === 'percival' && s.jeanneDeck > 0 && s.field.includes(me)) {
     s.jeanneDeck--;
-    const jeanne: SimMine = { role: 'jeanne', bp: 4000 + ctx.lifeDamage * 1000, evolve: true };
+    const jeanne: SimMine = { role: 'jeanne', bp: 4000 + ctx.lifeDamage * 1000, evolve: true, virus: false };
     s.field = s.field.map(u => (u === me ? jeanne : u));
     simReduce(s, jeanne.bp);
     if (brigidOut) simOshioki(s, jeanne);
@@ -569,7 +610,7 @@ function simPlay(src: SimState, move: PlanMove, ctx: PlanCtx): SimState | undefi
   // テトラ：最初に出したユニットで、コスト 7 を 2 枚引く
   if (s.tetra) {
     s.tetra = false;
-    s.score += W.draw * 1.6;
+    simDraw(s, 2, W.draw * 0.8);
   }
   // 神風（3CP 払って +5）
   while (s.kamikaze > 0 && s.greenTrash >= 10 && s.cp >= 3 && s.cp <= 10) {
@@ -590,7 +631,7 @@ function simPlay(src: SimState, move: PlanMove, ctx: PlanCtx): SimState | undefi
 /** ジャンヌの進化元に一番よい場のユニット（jeanneBaseScore と同じ順） */
 function simJeanneBase(field: SimMine[]): number {
   const score = (u: SimMine): number => {
-    if (u.evolve) return -1;
+    if (u.evolve || u.virus) return -1;
     const order: Partial<Record<Role, number>> = { kaguya: 7, knight: 6, dover: 5, beetle: 4, percival: 3.5, proud: 3 };
     if (u.role === 'brigid' || u.role === 'atum' || u.role === 'jeanne') return -1;
     return u.role ? (order[u.role] ?? 1) : 1;
@@ -667,8 +708,18 @@ export function planTurn(
   const start: SimState = {
     cp: me.cp.current,
     hand: [...hand],
-    field: units(me.field).map(u => ({ role: roleOf(u), bp: u.currentBP, evolve: u instanceof Evolve })),
-    opp: units(me.opponent.field).map(u => ({ bp: u.currentBP, cost: u.catalog.cost, lv: u.lv })),
+    field: units(me.field).map(u => ({ role: roleOf(u), bp: u.currentBP, evolve: u instanceof Evolve, virus: isVirus(u) })),
+    // 【加護】は効果で選べないので、効果の見積もりに入れない
+    opp: units(me.opponent.field)
+      .filter(u => !u.hasKeyword('加護'))
+      .map(u => ({
+        bp: u.currentBP,
+        cost: u.catalog.cost,
+        lv: u.lv,
+        virus: isVirus(u),
+        immortal: u.hasKeyword('不滅'),
+        immune: ignoresDamage(u, u.currentBP),
+      })),
     combo: comboActive(core, me),
     zoneMit: me.trigger.some(c => isGreen(c) && isUnitCard(c)),
     kamikaze: zoneOrHand('kamikaze'),
@@ -678,6 +729,7 @@ export function planTurn(
     doverPending: false,
     score: 0,
     ramp: 0,
+    drawn: 0,
   };
   const ctx: PlanCtx = {
     lifeDamage: Math.max(me.life.max - me.life.current, 0),
@@ -714,8 +766,9 @@ export function kaguyaValue(me: Player, personality: GreenPersonality, kaguyaCos
   const handLoss = me.hand
     .filter(c => roleOf(c) !== 'kaguya')
     .reduce((a, c) => a + (fodderScore(c, me, dc) >= 40 ? 0.05 : 0.35), 0);
-  const fieldLoss = units(me.field).reduce((a, u) => a + (u.currentBP / 1000) * W.body * 2 + 0.3, 0);
-  const opp = units(me.opponent.field).length;
+  // ウィルスは消えた方が得なので、失うものに数えない
+  const fieldLoss = realUnits(me.field).reduce((a, u) => a + (u.currentBP / 1000) * W.body * 2 + 0.3, 0);
+  const opp = realUnits(me.opponent.field).length;
   const oppFew = opp <= 1 ? 1.0 : opp === 2 ? 0.4 : 0;
   return cpAfter * 0.3 + draws - handLoss - fieldLoss + oppFew + personality.kaguyaBias;
 }
@@ -811,9 +864,13 @@ export class GreenRoutineAgent implements Agent {
     const find = (pred: (s: CandidateSpec) => boolean): number => specs.findIndex(pred);
 
     // ① リーサル：全員でアタック
-    if (lethalNow(me)) {
-      const i = find(s => s.kind === 'attack');
-      if (i >= 0) return i;
+    const lethal = lethalAttacker(me);
+    if (lethal) {
+      const i = find(s => s.kind === 'attack' && s.card?.id === lethal.id);
+      if (i >= 0) {
+        this.stats.lethal++;
+        return i;
+      }
     }
 
     // ② オーバーライド（§4.1）
@@ -839,6 +896,8 @@ export class GreenRoutineAgent implements Agent {
     if (move) {
       const t = this.prepareTrigger(req, me, dc, move.card, move.spare);
       if (t >= 0) return t;
+      const room = this.handRoomStep(req, me, dc, move.card, move.spare);
+      if (room >= 0) return room;
       const drive = this.planIndex(specs, move);
       if (drive >= 0) {
         this.countDrive(specs[drive]);
@@ -899,10 +958,11 @@ export class GreenRoutineAgent implements Agent {
    * かぐやの OC は自分のユニットを全て消滅させるので、強い盤面を捨ててまで投げない
    */
   boardStrong(me: Player): boolean {
-    const mine = units(me.field).filter(u => roleOf(u) !== 'kaguya');
+    // ウィルス（【攻撃禁止】【防御禁止】の BP 6000 など）は盤面の強さに数えない
+    const mine = realUnits(me.field).filter(u => roleOf(u) !== 'kaguya');
     const strong = mine.filter(u => u.currentBP >= 5000).length;
     const sum = (us: Unit[]): number => us.reduce((a, u) => a + u.currentBP, 0);
-    return strong >= 2 && sum(mine) > sum(units(me.opponent.field));
+    return strong >= 2 && sum(mine) > sum(realUnits(me.opponent.field));
   }
 
   /** かぐやのコスト（軽減を置ける、または置いてあるなら −1） */
@@ -1104,7 +1164,8 @@ export class GreenRoutineAgent implements Agent {
     const find = (r: Role): number => req.specs.findIndex(s => s.kind === 'triggerSet' && roleOf(s.card) === r);
     const inZone = (r: Role): number => me.trigger.filter(c => roleOf(c) === r).length;
 
-    if (dc.big > 0 && inZone('tetra') < 2) {
+    // テトラは 7CP を 2 枚引く。手札の上限を超えて引けない分が出るなら、置かない（引けずに消える）
+    if (dc.big > 0 && inZone('tetra') < 2 && handOverflow(me, next, this.selfDraws(me, dc, next), 1, this.deadTrigger(dc)) === 0) {
       const i = find('tetra');
       if (i >= 0) return i;
     }
@@ -1150,6 +1211,48 @@ export class GreenRoutineAgent implements Agent {
       }
     }
     return -1;
+  }
+
+  /** 出すユニット自身が引く枚数（ブリギッドは 1 枚捨ててから引くので 0） */
+  private selfDraws(me: Player, dc: DeckCount, card: Card | undefined): number {
+    if (dc.deck === 0) return 0;
+    switch (roleOf(card)) {
+      case 'dover':
+        return 1;
+      case 'beetle':
+        return comboActive(me.core, me) ? 1 : 0;
+      case 'knight':
+        return dc.greenUnitDeck > 0 ? 1 : 0;
+      default:
+        return 0;
+    }
+  }
+
+  /** 発動しても何も引けないトリガー（デッキに 7CP が無いテトラ） */
+  private deadTrigger(dc: DeckCount): (c: Card) => boolean {
+    return c => roleOf(c) === 'tetra' && dc.big === 0;
+  }
+
+  /**
+   * 出す前に、引く分の手札の空きを作る（routine-common の prepareDrive）。
+   * テトラなど必ず発動するトリガーで引く分が手札の上限を超えるなら、捨てる用のカードをトリガーゾーンに置く。
+   * 軽減が要る時は、その 1 枠を残す
+   */
+  private handRoomStep(req: DecisionRequest, me: Player, dc: DeckCount, card: Card, planned?: Card): number {
+    const needMit =
+      isGreen(card) && !this.hasMitigation(me) && card.catalog.cost > me.cp.current && card.catalog.cost - 1 <= me.cp.current;
+    const tetras = me.trigger.filter(c => roleOf(c) === 'tetra').length;
+    const i = prepareDrive(req, me, {
+      card,
+      selfDraws: this.selfDraws(me, dc, card),
+      reserve: needMit ? 1 : 0,
+      // テトラはデッキに 7CP がある時だけ、ゾーンに 2 枚まで（§5）
+      dead: c => roleOf(c) === 'tetra' && (dc.big === 0 || tetras >= 2),
+      // 軽減に使う予定のカード（探索の spare）は残す
+      fodder: c => (roleOf(c) === 'kaguya' || c.id === planned?.id ? 0 : Math.max(0, fodderScore(c, me, dc) - 39)),
+    });
+    if (i >= 0) this.stats.handRoom++;
+    return i;
   }
 
   /**
@@ -1297,7 +1400,7 @@ export class GreenRoutineAgent implements Agent {
     const opts = req.specs.flatMap((s, i) => (s.kind === 'pick' ? [{ i, opt: s.optionIndex ?? i }] : []));
     const at = (opt: number): number => opts.find(o => o.opt === opt)?.i ?? opts[0]?.i ?? 0;
     if (r === 'gilgamesh') {
-      const opp = units(me.opponent.field);
+      const opp = realUnits(me.opponent.field);
       const lv3 = opp.filter(u => u.lv >= 3).length;
       return lv3 * 2 >= opp.length && lv3 > 0 ? at(0) : at(1);
     }
@@ -1322,24 +1425,23 @@ export class GreenRoutineAgent implements Agent {
 
     if (theirs.length > 0 && mine.length === 0) {
       const targets = theirs.map(c => c.u);
-      const byBP = (a: Unit, b: Unit): number => b.currentBP - a.currentBP;
       if (r === 'brigid' && source?.owner.id === me.id) return indexOf(this.oshiokiTarget(req.core, me, targets));
-      if (r === 'proud') return indexOf(pickDamageTarget(targets, 5000));
-      if (r === 'jeanne' && source instanceof Unit) return indexOf(pickDamageTarget(targets, source.currentBP));
+      // プラウド・ジャンヌ・パーシヴァルは基本 BP を下げる効果（ダメージではない）。ウィルス・【不滅】は選ばない
+      if (r === 'proud') return indexOf(pickReduceTarget(targets, 5000));
+      if (r === 'jeanne' && source instanceof Unit) return indexOf(pickReduceTarget(targets, source.currentBP));
       if (r === 'percival') {
         const heroes = units(me.field).filter(u => u.catalog.species?.includes('英雄')).length;
-        return indexOf(pickDamageTarget(targets, heroes * 2000));
+        return indexOf(pickReduceTarget(targets, heroes * 2000));
       }
-      if (source?.owner.id === me.id) return indexOf([...targets].sort(byBP)[0]);
+      if (source?.owner.id === me.id) return indexOf(pickRemovalTarget(targets));
       // 相手の効果で相手ユニットを選ぶ
       return indexOf(pickDamageTarget(targets, 1000));
     }
     if (mine.length > 0 && theirs.length === 0) {
       const own = mine.map(c => c.u);
       if (source && source.owner.id !== me.id) {
-        // 相手の効果で自分のユニットを選ばされる：失って困らないもの（ブリギッド・ジャンヌは最後）
-        const keep = (u: Unit): number => (roleOf(u) === 'brigid' || roleOf(u) === 'jeanne' ? 10 : 0);
-        return indexOf([...own].sort((a, b) => keep(a) - keep(b) || a.catalog.cost - b.catalog.cost)[0]);
+        // 相手の効果で自分のユニットを選ばされる：ウィルス ＞ 失って困らないもの（ブリギッド・ジャンヌは最後）
+        return indexOf(pickOwnLoss(own, u => (roleOf(u) === 'brigid' || roleOf(u) === 'jeanne' ? 10 : 0)));
       }
       return indexOf([...own].sort((a, b) => b.currentBP - a.currentBP)[0]);
     }
@@ -1352,12 +1454,17 @@ export class GreenRoutineAgent implements Agent {
     const byBP = (a: Unit, b: Unit): number => b.currentBP - a.currentBP;
     if (!entering) return [...targets].sort((a, b) => a.currentBP - b.currentBP)[0];
     const x = entering.currentBP;
+    // ウィルス（倒すと相手が得をする）と、ダメージが通らない相手（【秩序の盾】【不滅】【王の治癒力】・吸収）は選ばない。
+    // 通らない相手を選ぶと、こちらだけが BP 分のダメージを受ける
+    const real = targets.filter(u => !isVirus(u));
+    const hittable = real.filter(u => !ignoresDamage(u, x));
+    const pool = hittable.length ? hittable : real.length ? real : targets;
     // ジャンヌは効果ダメージを受けず、その分 BP が上がる：一番強い相手に
-    if (roleOf(entering) === 'jeanne') return [...targets].sort(byBP)[0];
-    const survive = targets.filter(u => u.currentBP < x).sort(byBP)[0];
+    if (roleOf(entering) === 'jeanne') return [...pool].sort(byBP)[0];
+    const survive = hittable.filter(u => u.currentBP < x).sort(byBP)[0];
     if (survive) return survive;
-    const trade = targets.filter(u => u.currentBP === x).sort(byBP)[0];
+    const trade = hittable.filter(u => u.currentBP === x).sort(byBP)[0];
     if (trade && roleOf(entering) !== 'kaguya') return trade;
-    return [...targets].sort((a, b) => a.currentBP - b.currentBP)[0];
+    return [...pool].sort((a, b) => a.currentBP - b.currentBP)[0];
   }
 }

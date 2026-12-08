@@ -21,14 +21,21 @@ import {
   counterHp,
   idOf,
   isUnitCard,
+  isVirus,
+  lethalAttacker,
   pickDamageTarget,
+  pickOwnLoss,
+  pickRemovalTarget,
+  prepareDrive,
+  realUnits,
+  selfDriveDraws,
   simulateAttacks,
   toBattle,
   units,
   type BattleUnit,
 } from './routine-common';
 
-import { planRedTurn, type RedMove, type RedPlan } from './routine-red-plan';
+import { planRedTurn, spareFor, type RedMove, type RedPlan } from './routine-red-plan';
 import { RED, absorbsDamage, baseScore, damageTargets, ignoresDamage, isProblem, isRed } from './red-cards';
 
 export { evaluateBlock, simulateAttacks, type BattleUnit } from './routine-common';
@@ -90,6 +97,12 @@ export interface RoutineStats {
   discard: number;
   withdraw: number;
   override: number;
+  /** ユニットを出す前にトリガーゾーンに置いた、召喚に反応して引くトリガー */
+  preTrigger: number;
+  /** 引く分が手札の上限を超えるので、空きを作った回数 */
+  handRoom: number;
+  /** リーサルで全員アタックした回数 */
+  lethal: number;
 }
 
 export const emptyRoutineStats = (): RoutineStats => ({
@@ -103,6 +116,9 @@ export const emptyRoutineStats = (): RoutineStats => ({
   discard: 0,
   withdraw: 0,
   override: 0,
+  preTrigger: 0,
+  handRoom: 0,
+  lethal: 0,
 });
 
 type ComboKind = 'kali' | 'feria3';
@@ -205,6 +221,16 @@ export class RoutineAgent implements Agent {
     const attackOf = (u: Unit | undefined): number => (u ? find('attack', s => s.card?.id === u.id) : -1);
 
     const key = `${req.gameId}:${core.turn}`;
+    // ①⁰ リーサル：相手が勝てるブロックだけをしても削り切れるなら、BP の高い順に全員でアタック
+    const lethal = lethalAttacker(me);
+    if (lethal && this.comboKey !== key) {
+      const i = attackOf(lethal);
+      if (i >= 0) {
+        this.stats.lethal++;
+        return i;
+      }
+    }
+
     // ①° オーバーライド（CP 不要で Lv+1 と 1 枚ドロー。重ねた 1 枚は捨札に行き、アスモデウスの火力になる）
     if (this.comboKey !== key) {
       const ov = this.overrideStep(req, me);
@@ -257,6 +283,11 @@ export class RoutineAgent implements Agent {
         const i = find('triggerSet', s => s.card?.id === spare.id);
         if (i >= 0) return i;
       }
+      // 出す前に、召喚に反応して引くトリガーを置く。引く分が手札の上限を超えるなら空きを作る
+      if (move.kind !== 'attack') {
+        const t = this.prepareDriveStep(req, me, move.card);
+        if (t >= 0) return t;
+      }
       const i = this.planIndex(specs, move);
       if (i >= 0) return i;
     }
@@ -279,7 +310,8 @@ export class RoutineAgent implements Agent {
     const tower = find('joker', s => s.card?.catalog.id === RED.tower);
     if (tower >= 0 && cp - 3 >= 4) {
       const blessedWall = walls.some(u => u.hasKeyword('加護') && !u.hasKeyword('固着'));
-      const oppBig = oppField.length >= 4 && oppField.length > field.length + 1;
+      const oppReal = realUnits(opp.field).length;
+      const oppBig = oppReal >= 4 && oppReal > field.length + 1;
       if (blessedWall || oppBig) {
         this.stats.tower++;
         return tower;
@@ -369,15 +401,38 @@ export class RoutineAgent implements Agent {
     return -1;
   }
 
+  /**
+   * ユニットを出す前の準備（routine-common の prepareDrive）。
+   * 手放してよいカード：軽減に回せる赤ユニット（トリガーゾーンに置けば次の赤ユニットで使われる）。捨てる時も同じ順
+   */
+  private prepareDriveStep(req: DecisionRequest, me: Player, card: Card): number {
+    const before = me.trigger.length;
+    const spare = spareFor(me.hand, card);
+    const i = prepareDrive(req, me, {
+      card,
+      selfDraws: me.deck.length > 0 ? selfDriveDraws(card) : 0,
+      reserve: 0,
+      dead: () => me.deck.length === 0,
+      fodder: c => (c.id === spare?.id ? 2 : 0),
+    });
+    if (i < 0) return -1;
+    const spec = req.specs[i];
+    if (spec?.kind === 'triggerSet' && spec.card && spec.card.catalog.type === 'trigger' && before < MAX_TRIGGER) {
+      this.stats.preTrigger++;
+    } else this.stats.handRoom++;
+    return i;
+  }
+
   /** 倒せるかどうかの見込み（§4） */
   private raTarget(me: Player, oppField: Unit[]): { target?: Unit; killable: boolean } {
-    const base = oppField.length * 2000;
+    // ラーの火力は相手の場の全ユニット数（ウィルス・選べない【加護】も数える）× 2000
+    const base = Math.max(oppField.length, units(me.opponent.field).length) * 2000;
     const lilithReady = units(me.field).some(u => idOf(u) === RED.lilith && canAttackNow(u));
     const follow = lilithReady || me.hand.some(c => idOf(c) === RED.lilith) ? 3000 : 0;
     const kali =
       units(me.field).some(u => idOf(u) === RED.kali && !u.isBooted) ||
       (me.hand.some(c => idOf(c) === RED.kali) && me.cp.current >= 4);
-    const cands = oppField.filter(u => !u.hasKeyword('加護') && !ignoresDamage(u, base));
+    const cands = oppField.filter(u => !u.hasKeyword('加護') && !isVirus(u) && !ignoresDamage(u, base));
     const by = (a: Unit, b: Unit): number => b.currentBP - a.currentBP;
     const direct = cands.filter(u => u.currentBP <= base).sort(by)[0];
     if (direct) return { target: direct, killable: true };
@@ -422,7 +477,7 @@ export class RoutineAgent implements Agent {
     if (!inTrigger && me.trigger.length >= MAX_TRIGGER) return false;
 
     const oppField = units(me.opponent.field);
-    const removable = (u: Unit): boolean => !u.hasKeyword('加護') && !u.hasKeyword('消滅効果耐性');
+    const removable = (u: Unit): boolean => !u.hasKeyword('加護') && !u.hasKeyword('消滅効果耐性') && !isVirus(u);
     const targets = oppField.filter(u => isProblem(u) && removable(u));
     if (targets.length === 0) return false;
 
@@ -519,7 +574,8 @@ export class RoutineAgent implements Agent {
     const opp = me.opponent;
     const field = units(me.field);
     // 焼ける相手（【不滅】【秩序の盾】・ジャンヌダルクには効かない。【王の治癒力】は BP 以上のダメージなら効く）
-    const targets = units(opp.field).filter(u => !ignoresDamage(u, u.currentBP));
+    // ウィルスは焼いても相手が得をするだけなので、焼く相手に数えない
+    const targets = realUnits(opp.field).filter(u => !ignoresDamage(u, u.currentBP));
     if (targets.length === 0) return undefined;
     // 焼け残ってブロックできる相手。ジャンヌダルクは吸収して BP が上がる
     const survivors = units(opp.field).filter(u => ignoresDamage(u, u.currentBP) && canBlock(u));
@@ -834,16 +890,16 @@ export class RoutineAgent implements Agent {
         // アタック時の 3000 ダメージ：リリスをブロックで倒せる相手がいれば、それを削って安全にする
         // （attackIsSafe と同じ考え方。ここがずれると相打ちのアタックになる）
         const lilith = source instanceof Unit ? source : undefined;
-        const threats = lilith ? dmgTargets(3000).filter(u => canBlock(u) && u.currentBP >= lilith.currentBP) : [];
+        const threats = lilith
+          ? dmgTargets(3000).filter(u => canBlock(u) && !ignoresDamage(u, 3000) && u.currentBP >= lilith.currentBP)
+          : [];
         const top = threats.sort((a, b) => b.currentBP - a.currentBP)[0];
         if (lilith && top && top.currentBP - 3000 < lilith.currentBP) return indexOf(top);
         return indexOf(pickDamageTarget(dmgTargets(3000), 3000));
       }
       if (sid === RED.kabuto) return indexOf(pickDamageTarget(dmgTargets(1000), 1000));
       // カーリーの起動・人身御供など：一番強いもの
-      const strongest = [...targets].sort(
-        (a, b) => (isProblem(b) ? 1e5 : 0) + b.currentBP - ((isProblem(a) ? 1e5 : 0) + a.currentBP)
-      )[0];
+      const strongest = pickRemovalTarget(targets, u => (isProblem(u) ? 1e5 : 0) + u.currentBP);
       if (source?.owner.id === me.id || sid === '') return indexOf(strongest);
       // 相手の効果で相手ユニットを選ぶ（ウィルス・焔のダメージなど）
       return indexOf(pickDamageTarget(targets, 1000));
@@ -865,8 +921,8 @@ export class RoutineAgent implements Agent {
         if (lilith) return indexOf(lilith);
       }
       if (source && source.owner.id !== me.id) {
-        // 相手の効果で自分のユニットを選ばされる：一番安いもの
-        return indexOf([...own].sort((a, b) => a.catalog.cost - b.catalog.cost || a.currentBP - b.currentBP)[0]);
+        // 相手の効果で自分のユニットを選ばされる：ウィルス ＞ 一番安いもの
+        return indexOf(pickOwnLoss(own));
       }
       return indexOf([...own].sort((a, b) => b.currentBP - a.currentBP)[0]);
     }
