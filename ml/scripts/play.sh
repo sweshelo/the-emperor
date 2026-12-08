@@ -20,6 +20,7 @@
 # 例: ml/scripts/play.sh model abcd1234
 #     DECK=green ml/scripts/play.sh            # 緑単のモデルがルームを作って待つ
 #     ml/scripts/play.sh routine-green abcd1234 # 緑単ルーチンを参加させる
+#     ml/scripts/play.sh routine-blue abcd1234  # 青単（テトラ海洋）ルーチンを参加させる
 source "$(dirname "$0")/common.sh"
 
 POLICY=model
