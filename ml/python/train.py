@@ -53,8 +53,8 @@ def main() -> None:
     ap.add_argument(
         "--opponent",
         default="self",
-        choices=["self", "random", "greedy", "routine", "mix"],
-        help="routine は規定の赤単を規定のルーチンで回す相手（試合ごとに性格を抽選）。mix は --mix の順に回す",
+        choices=["self", "random", "greedy", "routine", "routine-green", "mix"],
+        help="routine は規定の赤単、routine-green は規定の緑単を規定のルーチンで回す相手（試合ごとに性格を抽選）。mix は --mix の順に回す",
     )
     ap.add_argument(
         "--mix",
@@ -108,7 +108,7 @@ def main() -> None:
         help="β をこのイテレーション数かけて 0 まで直線的に下げる（0 は一定）。開始点はチェックポイントに保存し、再開しても引き継ぐ",
     )
     args = ap.parse_args()
-    opponent_names = {"self", "random", "greedy", "routine"}
+    opponent_names = {"self", "random", "greedy", "routine", "routine-green"}
     mix = [o.strip() for o in args.mix.split(",") if o.strip()]
     eval_opponents = [o.strip() for o in args.eval_opponents.split(",") if o.strip()]
     for name in mix + eval_opponents:
@@ -226,7 +226,7 @@ def main() -> None:
         res = {}
         for opp in eval_opponents:
             # routine の評価は性格を固定して、回ごとの比較をしやすくする
-            worker_opp = "routine-strict" if opp == "routine" else opp
+            worker_opp = f"{opp}-strict" if opp in ("routine", "routine-green") else opp
             _, results = play(workers, infer, args.eval_games, opponent=worker_opp, greedy=True, concurrency=args.concurrency)
             res[opp] = summarize(results)
         return res

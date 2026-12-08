@@ -3,8 +3,9 @@
  * stdin/stdout で JSON Lines をやり取りする。
  *
  * Python → Worker
- *   {"cmd":"play","games":N,"concurrency":C,"opponent":"self"|"random"|"greedy"|"routine"|"routine-strict","greedy":false}
+ *   {"cmd":"play","games":N,"concurrency":C,"opponent":"self"|"random"|"greedy"|"routine"|"routine-strict"|"routine-green"|"routine-green-strict","greedy":false}
  *   routine は規定の赤単を規定のルーチンで回す相手（試合ごとに性格を抽選）。routine-strict は性格を固定（評価用）
+ *   routine-green / routine-green-strict は同じく規定の緑単（神風テトラかぐや）
  *   {"t":"act","res":[{"a":0}, ...]}       … 直前の infer に対する応答（送信順）
  *   {"cmd":"quit"}
  *
@@ -25,6 +26,12 @@ import { runGame } from './game';
 import { GreedyAgent, RandomAgent, type Agent, type DecisionRequest, type DecisionResult } from './agents';
 import { generateDeckPool, loadDeckPool, type DeckList } from './decks';
 import { RED_MONO_DECK, RoutineAgent, STRICT_PERSONALITY, samplePersonality } from './routine';
+import {
+  GREEN_MONO_DECK,
+  GreenRoutineAgent,
+  STRICT_GREEN_PERSONALITY,
+  sampleGreenPersonality,
+} from './routine-green';
 import { POTENTIAL_FEATURES } from './potential';
 
 const send = (obj: unknown): void => {
@@ -114,7 +121,7 @@ interface PlayCommand {
   greedy: boolean;
 }
 
-const OPPONENTS = ['self', 'random', 'greedy', 'routine', 'routine-strict'] as const;
+const OPPONENTS = ['self', 'random', 'greedy', 'routine', 'routine-strict', 'routine-green', 'routine-green-strict'] as const;
 type Opponent = (typeof OPPONENTS)[number];
 const isOpponent = (v: unknown): v is Opponent => OPPONENTS.some(o => o === v);
 
@@ -129,6 +136,10 @@ function makeBaseline(opponent: Opponent): { agent: Agent; deck?: DeckList } | u
       return { agent: new RoutineAgent(samplePersonality()), deck: RED_MONO_DECK };
     case 'routine-strict':
       return { agent: new RoutineAgent(STRICT_PERSONALITY), deck: RED_MONO_DECK };
+    case 'routine-green':
+      return { agent: new GreenRoutineAgent(sampleGreenPersonality()), deck: GREEN_MONO_DECK };
+    case 'routine-green-strict':
+      return { agent: new GreenRoutineAgent(STRICT_GREEN_PERSONALITY), deck: GREEN_MONO_DECK };
     case 'self':
       return undefined;
   }

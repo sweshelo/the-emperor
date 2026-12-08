@@ -95,14 +95,18 @@ export function enumerateMainActions(core: Core, player: Player, opts: Enumerate
   }
 
   // オーバーライド（同名カード2枚、受け皿がLv3未満）
+  // 受け皿は一番レベルの高いもの、捨てるのは一番低いもの（逆にすると上げたレベルが捨札に行く）
   const seen = new Set<string>();
-  for (const parent of player.hand) {
-    if (parent.lv >= 3 || parent instanceof Joker) continue;
-    const target = player.hand.find(
-      c => c.id !== parent.id && c.catalog.name === parent.catalog.name && !(c instanceof Joker)
-    );
-    if (!target || seen.has(parent.catalog.name)) continue;
-    seen.add(parent.catalog.name);
+  for (const card of player.hand) {
+    if (card instanceof Joker || seen.has(card.catalog.name)) continue;
+    const same = player.hand
+      .filter(c => c.catalog.name === card.catalog.name && !(c instanceof Joker))
+      .sort((a, b) => b.lv - a.lv);
+    const parent = same.find(c => c.lv < 3);
+    // Lv3 のカードは捨てない（受け皿にもならないので、重ねる相手がいなければ候補にしない）
+    const target = [...same].reverse().find(c => c.id !== parent?.id && c.lv < 3);
+    if (!parent || !target) continue;
+    seen.add(card.catalog.name);
     actions.push({
       spec: { kind: 'override', card: parent, card2: target },
       message: toMessage({ type: 'Override', player: pid, parent, target }),

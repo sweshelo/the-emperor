@@ -5,7 +5,8 @@
  *
  * デッキはエージェントに付いて回る（席を入れ替えてもデッキはそのエージェントのまま）。
  * 同じデッキの組み合わせで A と B の席を入れ替えて 2 試合ずつ行い、先攻・後攻の差を打ち消す。
- * --a-deck / --b-deck: red（規定の赤単）または pool（ML_DECKS か自動生成の単色デッキからランダム）
+ * --a-deck / --b-deck: red（規定の赤単）・green（規定の緑単）・pool（ML_DECKS か自動生成の単色デッキからランダム）
+ * --a / --b: routine（赤単のルーチン）・routine-green（緑単のルーチン）・greedy・random
  */
 import { ENV, log, resolveFromCwd } from './env';
 import { parseArgs } from 'node:util';
@@ -20,6 +21,14 @@ import {
   samplePersonality,
   type RoutineStats,
 } from './routine';
+import {
+  GREEN_MONO_DECK,
+  GreenRoutineAgent,
+  STRICT_GREEN_PERSONALITY,
+  emptyGreenStats,
+  sampleGreenPersonality,
+  type GreenRoutineStats,
+} from './routine-green';
 
 const { values: args } = parseArgs({
   options: {
@@ -38,22 +47,28 @@ const STAT_KEYS: (keyof RoutineStats)[] = ['games', 'combos', 'lilith', 'ra', 't
 
 function makeAgent(kind: string): Agent {
   if (kind === 'routine') return new RoutineAgent(args.noise ? samplePersonality() : STRICT_PERSONALITY);
+  if (kind === 'routine-green') {
+    return new GreenRoutineAgent(args.noise ? sampleGreenPersonality() : STRICT_GREEN_PERSONALITY);
+  }
   if (kind === 'random') return new RandomAgent();
   if (kind === 'greedy') return new GreedyAgent();
-  throw new Error(`--a / --b は routine / greedy / random のどれか: ${kind}`);
+  throw new Error(`--a / --b は routine / routine-green / greedy / random のどれか: ${kind}`);
 }
 
 async function main(): Promise<void> {
-  const problems = deckProblems(RED_MONO_DECK);
-  if (problems.length) throw new Error(`規定のデッキが使えない: ${problems.join(' / ')}`);
+  for (const deck of [RED_MONO_DECK, GREEN_MONO_DECK]) {
+    const problems = deckProblems(deck);
+    if (problems.length) throw new Error(`規定のデッキ ${deck.name} が使えない: ${problems.join(' / ')}`);
+  }
   const pool = args.decks ? await loadDeckPool(resolveFromCwd(args.decks)) : generateDeckPool(ENV.seed % 100000);
   const pick = (kind: string | undefined): DeckList => {
     if (kind === 'red') return RED_MONO_DECK;
+    if (kind === 'green') return GREEN_MONO_DECK;
     const d = pool[Math.floor(Math.random() * pool.length)];
     if (!d) throw new Error('deck pool is empty');
     return d;
   };
-  const nameA = `${args.a}${args.a === 'routine' && args.noise ? '（性格抽選）' : ''}／${args['a-deck']}`;
+  const nameA = `${args.a}${args.a.startsWith('routine') && args.noise ? '（性格抽選）' : ''}／${args['a-deck']}`;
   const nameB = `${args.b}／${args['b-deck']}`;
   const pairs = Math.ceil(Number(args.games) / 2);
   log(`[routine-bench] A: ${nameA} 対 B: ${nameB}（${pairs * 2} 試合）`);
@@ -65,6 +80,8 @@ async function main(): Promise<void> {
   let turns = 0;
   const reasons = new Map<string, number>();
   const stats: RoutineStats = emptyRoutineStats();
+  const greenStats: GreenRoutineStats = emptyGreenStats();
+  const greenKeys = Object.keys(greenStats).filter((k): k is keyof GreenRoutineStats => k in greenStats);
   const started = Date.now();
 
   for (let p = 0; p < pairs; p++) {
@@ -77,8 +94,8 @@ async function main(): Promise<void> {
       const decks: [DeckList, DeckList] = seatA === 0 ? [deckA, deckB] : [deckB, deckA];
       const rec = await runGame(decks, agents, { stallTimeoutMs: 60_000 });
       for (const ag of [agentA, agentB]) {
-        if (!(ag instanceof RoutineAgent)) continue;
-        for (const key of STAT_KEYS) stats[key] += ag.stats[key];
+        if (ag instanceof RoutineAgent) for (const key of STAT_KEYS) stats[key] += ag.stats[key];
+        if (ag instanceof GreenRoutineAgent) for (const key of greenKeys) greenStats[key] += ag.stats[key];
       }
       if (rec.error || rec.winner === null) {
         errors++;
@@ -112,6 +129,14 @@ async function main(): Promise<void> {
             Object.entries(stats)
               .filter(([k]) => k !== 'games')
               .map(([k, v]) => [k, Number((v / stats.games).toFixed(2))])
+          )
+        : undefined,
+    greenPerGame:
+      greenStats.games > 0
+        ? Object.fromEntries(
+            Object.entries(greenStats)
+              .filter(([k]) => k !== 'games')
+              .map(([k, v]) => [k, Number((v / greenStats.games).toFixed(2))])
           )
         : undefined,
     seconds: Math.round((Date.now() - started) / 1000),
