@@ -64,7 +64,8 @@ ML の学習相手（ルール型エージェント）に持たせる回し方�
 - **メインフェイズは上から順に判定し、行動したら最初に戻る**（`main`）
 - **出すユニットの順番はターン内の探索で決める**（緑単の `planTurn` と同じ形の `planBlueTurn`。最大 5 手、行動のたびに探索し直す）
 - **トリガーゾーンは召喚の前に準備する**（求愛・テトラ・楽園・軽減）
-- **ブロック・アタックの判断は `routine-common.ts`**（`chooseBlock`・`attackThreats`・`attackKeepsSafe`・`lethalNow`）
+- **ブロック・アタック・リーサル・対象選びは `routine-common.ts`**（`chooseBlock`・`attackThreats`・`attackKeepsSafe`・`lethalAttacker`・`pickRemovalTarget`・`pickOwnLoss`。`routine-common.md`）
+- **召喚の前に、引く分の手札の空きを作る**（`prepareDrive`）。テトラ・楽園は条件を満たせば必ず発動するので、手札があふれるなら捨てる用のカードを先に手放す。楽園は海洋を出す時だけ、テトラはデッキにオーディン・マスティマがある時だけ数える
 - **デッキと捨札を毎回数える**（§2）。テトラ・求愛・楽園の価値、オーディンのコスト、レヴィアタンが湧くかはこれで決まる
 - **カード選択・選略・対象もデッキ固有に決める**（ルインリード・ステラ・冥札再臨・ラダマンティス・はにわ・ヤヨイ・ヴォジャノーイ・求愛の回収）
 - **性格（調整値）は試合ごとに抽選**し、学習相手としての幅を作る（§9）
@@ -324,7 +325,7 @@ bun run ml/src/routine-bench.ts --a routine-blue --a-deck blue --b routine --b-d
 bun run ml/src/routine-bench.ts --a routine-blue --a-deck blue --b routine-green --b-deck green --games 300
 ```
 
-（300 試合の比較結果は計測中。次のコミットで追記する）
+（マージ後のコードでの比較結果は計測中。次のコミットで追記する）
 
 ---
 
