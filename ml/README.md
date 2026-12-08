@@ -37,6 +37,29 @@ ml/.venv-cuda/Scripts/python -m pip install numpy torch --index-url https://down
 `bun run ml:setup` は仮想環境 `ml/.venv` に CPU 版 PyTorch を入れます（Ubuntu 23.04 以降はシステムの pip に直接入れられないため）。
 以下の `python3` は `ml/.venv/bin/python`（Windows は `ml/.venv-cuda/Scripts/python` など）に読み替えてください。
 
+## よく使うコマンド（ml/scripts/）
+
+下のスクリプトは仮想環境の Python（`ml/.venv-cuda` があればそちら、無ければ `ml/.venv`）を自動で使います。
+設定は環境変数で変えられ、それ以外の引数はそのまま Python 側に渡します（詳しくは各スクリプトの冒頭）。
+
+| スクリプト | 内容 |
+| --- | --- |
+| `ml/scripts/setup.sh [--cuda]` | 依存・仮想環境・カードの特徴表とテキスト埋め込みを用意する。`--cuda` で GPU 版 PyTorch を `ml/.venv-cuda` に入れる |
+| `ml/scripts/bc.sh` | 模倣学習（出力 `ml/runs/bc`。続きがあれば再開） |
+| `ml/scripts/train.sh` | PPO（出力 `ml/runs/ppo`。初回は `ml/runs/bc/latest.pt` から、以後は続きから） |
+| `ml/scripts/eval.sh [ckpt]` | 規定のデッキでルーチンと戦わせた対戦表 |
+| `ml/scripts/server.sh` | 対戦サーバ（the-fool）を `PORT=5000` で起動する |
+| `ml/scripts/play.sh [model\|routine\|routine-green] [ルームID]` | ルームに AI を参加させる（ID 省略でルームを作って待つ）。`DECK=green` でモデルのデッキ |
+
+```sh
+ml/scripts/setup.sh --cuda
+HOURS=3 ml/scripts/bc.sh
+HOURS=12 ml/scripts/train.sh          # 追加の引数は train.py へ（例: --lr 1e-4）
+ml/scripts/eval.sh
+ml/scripts/server.sh                  # 別のターミナルで
+ml/scripts/play.sh model <ルームID>    # ブラウザで作ったルームにモデルを参加させる
+```
+
 ## 使い方
 
 ```sh

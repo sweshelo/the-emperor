@@ -271,7 +271,7 @@ def main() -> None:
             new, results, t_demo = pending.result()
             pending = None
             t_wait = time.time() - t0  # 手本ができるのを待った時間（先読みが間に合っていれば 0 に近い）
-            will_eval = args.eval_games > 0 and (rnd + 1) % args.eval_every == 0
+            will_eval = args.eval_games > 0 and args.eval_every > 0 and (rnd + 1) % args.eval_every == 0
             if not args.no_prefetch and not will_eval and rnd + 1 < end:
                 pending = pool.submit(make_demos)
             errors = sum(1 for r in results if r.get("error"))
@@ -325,7 +325,7 @@ def main() -> None:
                 "pilots": pilots,
             }
             torch.save(save, out / "latest.pt")
-            if (rnd + 1) % args.eval_every == 0:
+            if args.eval_every > 0 and (rnd + 1) % args.eval_every == 0:
                 torch.save(save, out / f"bc_{rnd:04d}.pt")
         metrics.close()
     finally:

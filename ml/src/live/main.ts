@@ -2,6 +2,7 @@
  * 対戦サーバ（the-fool）に 1 プレイヤーとして接続し、1 試合を行う。
  *
  *   bun run ml/src/live/main.ts --room <ルームID> [--server ws://localhost:5000] [--deck ml/data/pool.json --deck-name user-12]
+ *   --deck-name red / green は規定のデッキ（ml/src/named-decks.ts）を使う
  *
  * --policy model（既定）は、Python の play_live.py から起動されたときに標準入出力で推論を受ける
  * （stdout はプロトコル専用。ログは stderr）。--policy greedy / random はモデルなしで接続を試すためのもの。
@@ -22,6 +23,7 @@ import {
   sampleGreenPersonality,
 } from '../routine-green';
 import { connectStdioModel } from '../stdio-model';
+import { NAMED_DECKS, namedDeck } from '../named-decks';
 import { deckProblems, generateDeckPool, loadDeckPool, type DeckList } from '../decks';
 import { LivePlayer, type OutMessage } from './player';
 
@@ -57,6 +59,9 @@ async function makeAgent(): Promise<Agent> {
 async function pickDeck(): Promise<DeckList> {
   if (args.policy?.startsWith('routine-green') && !args.deck) return GREEN_MONO_DECK;
   if (args.policy?.startsWith('routine') && !args.deck) return RED_MONO_DECK;
+  // 規定のデッキ（red / green など）は名前だけで選べる
+  const named = args['deck-name'];
+  if (named && Object.hasOwn(NAMED_DECKS, named)) return namedDeck(named);
   const pool = args.deck ? await loadDeckPool(args.deck) : generateDeckPool(Date.now() % 100000);
   const wanted = args['deck-name'];
   const deck = wanted ? pool.find(d => d.name === wanted) : pool[Math.floor(Math.random() * pool.length)];
