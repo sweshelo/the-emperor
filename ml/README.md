@@ -60,6 +60,20 @@ ml/scripts/server.sh                  # 別のターミナルで
 ml/scripts/play.sh model <ルームID>    # ブラウザで作ったルームにモデルを参加させる
 ```
 
+Windows（PowerShell）では同じ名前の `.ps1` を使います（`setup.ps1 -Cuda`, `bc.ps1`, `train.ps1`, `eval.ps1`, `server.ps1`, `play.ps1`）。
+設定は `-Hours 12` のような引数（同名の環境変数も可）で、`--lr 1e-4` のような `--` で始まる引数は Python 側に渡します。
+各スクリプトの説明は `Get-Help .\ml\scripts\train.ps1 -Detailed` で読めます。
+初めてスクリプトを実行するときは、実行ポリシーの変更が要ることがあります（`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`）。
+
+```powershell
+.\ml\scripts\setup.ps1 -Cuda
+.\ml\scripts\bc.ps1 -Hours 3
+.\ml\scripts\train.ps1 -Hours 12 --lr 1e-4
+.\ml\scripts\eval.ps1
+.\ml\scripts\server.ps1                  # 別のウィンドウで
+.\ml\scripts\play.ps1 model <ルームID> -Deck green
+```
+
 ## 使い方
 
 ```sh
