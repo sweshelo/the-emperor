@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# 対戦サーバのルームに AI を参加させる。
+#
+#   ml/scripts/play.sh [model|routine|routine-green|greedy|random] [ルームID] [追加の引数...]
+#
+#   model（既定）    学習済みモデル。CKPT（既定 ml/runs/ppo/latest.pt、無ければ bc）を使う
+#   routine          規定の赤単ルーチン（routine-noise で性格を抽選）
+#   routine-green    規定の緑単ルーチン（routine-green-noise で性格を抽選）
+#   greedy / random  モデルなしで接続を試す
+# ルーム ID を省略すると、ルームを作って ID を表示し、相手の参加を待つ。
+#
+# 環境変数:
+#   CKPT=...             モデルのチェックポイント
+#   DECK=red             モデルのデッキ（規定のデッキ red / green。ML_DECKS のプールの名前も可）
+#   NAME=...             表示名（既定 model なら ML、ルーチンなら ルーチン）
+#   GAME_SERVER_URL=ws://localhost:5000
+#   SAMPLE=1             最善手ではなく方策の確率に従って選ぶ
+# 例: ml/scripts/play.sh model abcd1234
+#     DECK=green ml/scripts/play.sh            # 緑単のモデルがルームを作って待つ
+#     ml/scripts/play.sh routine-green abcd1234 # 緑単ルーチンを参加させる
+source "$(dirname "$0")/common.sh"
+
+POLICY=model
+case "${1:-}" in
+  model | routine* | greedy | random) POLICY=$1; shift ;;
+esac
+ROOM=()
+if [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; then ROOM=(--room "$1"); shift; fi
+
+if [ "$POLICY" = "model" ]; then
+  CKPT=${CKPT:-}
+  if [ -z "$CKPT" ]; then
+    for c in ml/runs/ppo/latest.pt ml/runs/bc/latest.pt; do
+      if [ -f "$c" ]; then CKPT=$c; break; fi
+    done
+  fi
+  [ -f "$CKPT" ] || { echo "チェックポイントが見つかりません: ${CKPT:-（未指定）}（CKPT=... で指定）" >&2; exit 1; }
+  EXTRA=()
+  [ -n "${SAMPLE:-}" ] && EXTRA=(--sample)
+  run "$PY" ml/python/play_live.py --ckpt "$CKPT" ${EXTRA[@]+"${EXTRA[@]}"} \
+    --deck-name "${DECK:-red}" --name "${NAME:-ML}" ${ROOM[@]+"${ROOM[@]}"} "$@"
+else
+  DEFAULT_NAME=ルーチン
+  case "$POLICY" in greedy | random) DEFAULT_NAME=$POLICY ;; esac
+  run bun run ml/src/live/main.ts --policy "$POLICY" --name "${NAME:-$DEFAULT_NAME}" ${ROOM[@]+"${ROOM[@]}"} "$@"
+fi
