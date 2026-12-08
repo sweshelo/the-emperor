@@ -99,6 +99,9 @@ class Worker:
         self.vocab: list[str] = hello.get("vocab", [])
         self.decks: list[str] = hello.get("decks", [])
         self.pf_names: list[str] = hello.get("pfNames", [])
+        # 名前で指定できる規定のデッキと、ルーチン（{name, deck}）の一覧
+        self.named_decks: list[str] = hello.get("namedDecks", [])
+        self.routines: list[dict[str, str]] = hello.get("routines", [])
 
     def _read_loop(self) -> None:
         assert self.proc.stdout is not None
@@ -154,8 +157,12 @@ def play(
     opponent: str = "self",
     greedy: bool = False,
     concurrency: int = 16,
+    model_decks: list[str] | None = None,
 ) -> tuple[list[Episode], list[dict[str, Any]]]:
-    """全ワーカーで試合を行い、(学習用エピソード, 試合結果一覧) を返す。"""
+    """全ワーカーで試合を行い、(学習用エピソード, 試合結果一覧) を返す。
+
+    model_decks: モデルの席のデッキ（規定のデッキの名前）。試合ごとに抽選する。None・空ならプールから
+    """
     inbox: Inbox = queue.Queue()
     for w in workers:
         w.route_to(inbox)
@@ -166,6 +173,7 @@ def play(
                 "concurrency": concurrency,
                 "opponent": opponent,
                 "greedy": greedy,
+                "modelDecks": model_decks or [],
             }
         )
 
@@ -243,3 +251,47 @@ def summarize(results: list[dict[str, Any]]) -> dict[str, Any]:
         "avg_decisions": sum(r["decisions"] for r in ok) / n,
         "end_reasons": reasons,
     }
+
+
+def collect_demos(
+    workers: list[Worker],
+    games_per_worker: int,
+    pilots: list[str],
+    strict: bool = False,
+    concurrency: int = 16,
+) -> tuple[list[Episode], list[dict[str, Any]]]:
+    """ルーチン同士を戦わせ、両方の席の判断を模倣学習の手本として集める。
+
+    返す Episode は 1 試合・1 席ぶん（logp・v は使わないので 0）。info に pilot・deck・試合 ID を入れる。
+    試合結果の一覧には、手本を除いた試合の情報と記録の統計（stats）が入る。
+    """
+    inbox: Inbox = queue.Queue()
+    for w in workers:
+        w.route_to(inbox)
+        w.send({"cmd": "demo", "games": games_per_worker, "concurrency": concurrency, "pilots": pilots, "strict": strict})
+    episodes: list[Episode] = []
+    results: list[dict[str, Any]] = []
+    try:
+        remaining = len(workers)
+        while remaining > 0:
+            w, item = inbox.get()
+            msg = _unwrap(item)
+            t = msg.get("t")
+            if t == "done":
+                if msg.get("error"):
+                    raise RuntimeError(f"demo failed in worker: {msg['error']}")
+                remaining -= 1
+            elif t == "demo":
+                winner = msg.get("winner")
+                for seat, rec in enumerate(msg.pop("seats", [])):
+                    steps = [Step(st["obs"], int(st["a"]), 0.0, 0.0, st.get("aux") or []) for st in rec["steps"]]
+                    if not steps:
+                        continue
+                    reward = 0.0 if winner is None else (1.0 if winner == seat else -1.0)
+                    info = {"gid": msg["gid"], "seat": seat, "pilot": msg["pilots"][seat], "deck": msg["decks"][seat]}
+                    episodes.append(Episode(steps, reward, info))
+                results.append(msg)
+    finally:
+        for w in workers:
+            w.route_to(None)
+    return episodes, results

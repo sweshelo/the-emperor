@@ -51,6 +51,19 @@ python3 ml/python/train.py --opponent mix --mix self,self,greedy,routine --out m
 # 規定の緑単（神風テトラかぐや）のルーチンは routine-green
 python3 ml/python/train.py --opponent mix --mix self,self,greedy,routine,routine-green --out ml/runs/exp3
 # 定期評価の相手は --eval-opponents（既定 random,greedy,routine。routine / routine-green の評価は性格を固定）
+# 「相手:デッキ」でモデルのデッキを指定できる（routine:red は赤単どうしのミラー）
+
+# モデルのデッキを規定のデッキ（src/named-decks.ts）に絞る。自己対戦では両方の席に使う
+python3 ml/python/train.py --model-decks red,green --opponent mix --mix self,self,routine,routine-green \
+  --eval-opponents greedy,routine:red,routine-green:green --out ml/runs/exp4
+
+# 模倣学習: ルーチン同士の試合を手本に学習し、train.py と同じ形式のチェックポイントを作る
+python3 ml/python/bc.py --rounds 40 --workers 12 --games 8 --out ml/runs/bc-rg
+# 続けて PPO（--d / --layers は模倣学習と同じ値。--lr は再開時にも反映される）
+python3 ml/python/train.py --resume ml/runs/bc-rg/latest.pt --model-decks red,green --out ml/runs/ppo-rg ...
+
+# 規定のデッキでルーチンと戦わせた対戦表（ミラーのマスが腕前の比較。目標 50%）
+python3 ml/python/eval_suite.py --ckpt ml/runs/ppo-rg/latest.pt --games 50 --workers 4
 
 # ワーカー数・推論デバイス・PyTorch スレッド数の比較（学習を止めて CPU が空いている状態で）
 python3 ml/python/bench.py --workers 4,8,12 --infer-device cpu,cuda --torch-threads 0,2,4 --ckpt ml/runs/exp1/latest.pt
@@ -82,7 +95,11 @@ python3 ml/python/analyze.py --ckpt ml/runs/exp1/latest.pt --games 4 --opponent 
 | `src/routine-green.ts` | `GreenRoutineAgent`：規定のデッキ（緑単・神風テトラかぐや）を規定のルーチンで回すルール型の相手。回し方は [docs/green-mono-routine.md](docs/green-mono-routine.md) |
 | `src/routine-common.ts` | ルーチンのデッキに依らない部分（ブロック・アタックの判断など）。赤単・緑単の両方から使う |
 | `src/routine-bench.ts` | ルーチンと greedy を、デッキを固定したまま席を入れ替えて対戦させ、勝率を測る |
-| `src/worker.ts` | Python と JSONL で通信する自己対戦ワーカー。複数試合の推論要求をまとめてバッチ送信 |
+| `src/worker.ts` | Python と JSONL で通信する自己対戦ワーカー。複数試合の推論要求をまとめてバッチ送信。`demo` コマンドでルーチン同士の手本を返す |
+| `src/named-decks.ts` | 名前で指定できる規定のデッキと、それを回すルーチンの対応。**新しい色のデッキとルーチンはここに足す** |
+| `src/demo.ts` | `RecordingAgent`：ルーチンの判断を、モデルと同じ観測・候補の並びで記録する（モデルにない discard は除く） |
+| `python/bc.py` | 模倣学習。ルーチン同士の手本を集めながら方策・価値・補助課題を学習する |
+| `python/eval_suite.py` / `python/coj_ml/evalsuite.py` | 規定のデッキでルーチンと戦わせた対戦表（勝率と 95% 信頼区間） |
 | `python/coj_ml/model.py` | 共有 Transformer エンコーダ＋文脈トークン＋ポインタ型候補スコア＋価値ヘッド |
 | `python/coj_ml/ppo.py` | GAE による信用割当と PPO 更新 |
 | `python/train.py` | 学習ループ・定期評価・チェックポイント保存 |

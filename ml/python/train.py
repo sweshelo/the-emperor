@@ -25,7 +25,8 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from coj_ml import checkpoint  # noqa: E402
+from coj_ml import checkpoint, evalsuite  # noqa: E402
+from coj_ml.evalsuite import EvalSpec  # noqa: E402
 from coj_ml.cards import DEFAULT_CARDS, DEFAULT_EMB, load_card_tables  # noqa: E402
 from coj_ml.model import Dims, PolicyValueNet, act  # noqa: E402
 from coj_ml.ppo import Potential, PPOConfig, update  # noqa: E402
@@ -53,8 +54,7 @@ def main() -> None:
     ap.add_argument(
         "--opponent",
         default="self",
-        choices=["self", "random", "greedy", "routine", "routine-green", "mix"],
-        help="routine は規定の赤単、routine-green は規定の緑単を規定のルーチンで回す相手（試合ごとに性格を抽選）。mix は --mix の順に回す",
+        help="self / random / greedy / mix、またはルーチンの名前（ml/src/named-decks.ts）。routine は規定の赤単、routine-green は規定の緑単を規定のルーチンで回す相手（試合ごとに性格を抽選）。mix は --mix の順に回す",
     )
     ap.add_argument(
         "--mix",
@@ -64,7 +64,14 @@ def main() -> None:
     ap.add_argument(
         "--eval-opponents",
         default="random,greedy,routine",
-        help="定期評価の相手（カンマ区切り）。routine の評価は性格を固定する",
+        help="定期評価の相手（カンマ区切り）。routine の評価は性格を固定する。"
+        "「相手:デッキ」でモデルのデッキを指定できる（例 routine:red は赤単どうしのミラー）。省くと --model-decks",
+    )
+    ap.add_argument(
+        "--model-decks",
+        default="",
+        help="モデルの席のデッキを規定のデッキ（ml/src/named-decks.ts の名前）から試合ごとに抽選する（例 red,green）。"
+        "自己対戦では両方の席に使う。省略時は ML_DECKS（プール）から",
     )
     ap.add_argument("--eval-every", type=int, default=5)
     ap.add_argument("--eval-games", type=int, default=50, help="評価時の1ワーカーあたり試合数")
@@ -108,15 +115,12 @@ def main() -> None:
         help="β をこのイテレーション数かけて 0 まで直線的に下げる（0 は一定）。開始点はチェックポイントに保存し、再開しても引き継ぐ",
     )
     args = ap.parse_args()
-    opponent_names = {"self", "random", "greedy", "routine", "routine-green"}
     mix = [o.strip() for o in args.mix.split(",") if o.strip()]
-    eval_opponents = [o.strip() for o in args.eval_opponents.split(",") if o.strip()]
-    for name in mix + eval_opponents:
-        if name not in opponent_names:
-            raise SystemExit(f"--mix / --eval-opponents に使えない相手: {name}（{', '.join(sorted(opponent_names))}）")
+    eval_specs = [EvalSpec.parse(o) for o in args.eval_opponents.split(",") if o.strip()]
+    model_decks = [d.strip() for d in args.model_decks.split(",") if d.strip()]
     if not mix:
         raise SystemExit("--mix が空です")
-    if "self" in eval_opponents:
+    if any(s.opponent == "self" for s in eval_specs):
         raise SystemExit("--eval-opponents に self は使えません")
 
     torch.manual_seed(args.seed)
@@ -161,6 +165,15 @@ def main() -> None:
             " 観測フォーマットが変わっているため、別の --out で学習し直してください。"
         )
     vocab = workers[0].vocab
+    # 相手・デッキの名前はワーカーが知っている（規定のデッキとルーチンの一覧）ので、起動後に確かめる
+    try:
+        evalsuite.validate(eval_specs, workers[0])
+        evalsuite.validate([EvalSpec(m, None) for m in mix + [args.opponent] if m != "mix"], workers[0], allow_self=True)
+        evalsuite.validate([EvalSpec("greedy", d) for d in model_decks], workers[0])
+    except SystemExit:
+        for w in workers:
+            w.close()
+        raise
     if potential is not None and coef["features"] != workers[0].pf_names:
         for w in workers:
             w.close()
@@ -188,6 +201,11 @@ def main() -> None:
         # 表は最新の特徴表で上書き（LLM 出力の修正を反映。形が同じなら学習済みの射影はそのまま使える）
         model.set_card_tables(struct, text)
         opt.load_state_dict(ck["opt"])
+        # 学習率はオプティマイザの状態と一緒に読み込まれるので、--lr で上書きする（模倣学習から始める場合など）
+        for group in opt.param_groups:
+            if group["lr"] != args.lr:
+                print(f"lr: チェックポイントの {group['lr']} を --lr {args.lr} に置き換えます", flush=True)
+                group["lr"] = args.lr
         start = ck["iter"] + 1
         total_games = ck.get("total_games", 0)
     # 差分報酬の減衰の開始点（再開しても引き継ぐ。β を変えた・初めて使う場合はここから）
@@ -224,15 +242,13 @@ def main() -> None:
     def evaluate(it: int) -> dict:
         torch.set_num_threads(play_threads)
         res = {}
-        for opp in eval_opponents:
-            # routine の評価は性格を固定して、回ごとの比較をしやすくする
-            worker_opp = f"{opp}-strict" if opp in ("routine", "routine-green") else opp
-            _, results = play(workers, infer, args.eval_games, opponent=worker_opp, greedy=True, concurrency=args.concurrency)
-            res[opp] = summarize(results)
+        for spec in eval_specs:
+            # routine の評価は性格を固定して、回ごとの比較をしやすくする（evalsuite.run が -strict にする）
+            res[spec.key] = evalsuite.run(workers, infer, spec, args.eval_games, args.concurrency, model_decks)
         return res
 
     def eval_line(ev: dict) -> str:
-        return "  ".join(f"vs {opp} {ev[opp]['win_rate']:.3f}" for opp in eval_opponents)
+        return "  ".join(f"vs {s.key} {ev[s.key]['win_rate']:.3f}" for s in eval_specs)
 
     try:
         if start == 0 and args.eval_games > 0:
@@ -250,7 +266,9 @@ def main() -> None:
             if opponent == "mix":
                 opponent = mix[it % len(mix)]
             torch.set_num_threads(play_threads)
-            episodes, results = play(workers, infer, args.games, opponent=opponent, concurrency=args.concurrency)
+            episodes, results = play(
+                workers, infer, args.games, opponent=opponent, concurrency=args.concurrency, model_decks=model_decks
+            )
             t_play = time.time() - t0
             torch.set_num_threads(train_threads)
             beta = shaping_beta(it)
