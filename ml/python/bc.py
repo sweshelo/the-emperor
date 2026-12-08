@@ -8,6 +8,8 @@
   3. 手本をバッファ（古いものから捨てる）に足し、バッファ全体を --epochs 周学習する
      方策: ルーチンが選んだ手の交差エントロピー / 価値: その席の勝敗（±1） / 補助課題: 相手の非公開カード
   4. --eval-every ごとに、モデル（最善手）を同じデッキのルーチンと戦わせる（evalsuite と同じ評価）
+  学習（3）の間に、次のラウンドの手本（1）を別スレッドで作っておく（CPU と GPU を同時に使う。--no-prefetch で無効）。
+  ログの wait= は手本を待った秒数で、0 に近ければ学習の方が律速になっている
 
 出力は train.py と同じ形式のチェックポイント（latest.pt。iter=-1）なので、そのまま PPO を始められる:
   python ml/python/train.py --resume ml/runs/bc-rg/latest.pt --out ml/runs/ppo-rg --model-decks red,green ...
@@ -23,6 +25,7 @@ import os
 import sys
 import time
 from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -175,6 +178,11 @@ def main() -> None:
     ap.add_argument("--card-emb", default=str(DEFAULT_EMB))
     ap.add_argument("--no-text", action="store_true")
     ap.add_argument("--device", default="auto")
+    ap.add_argument(
+        "--no-prefetch",
+        action="store_true",
+        help="学習中に次のラウンドの手本を作らない（既定は作る。CPU の試合と GPU の学習を同時に進める）",
+    )
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -191,6 +199,11 @@ def main() -> None:
     os.environ.update(env)
     salt = int(time.time()) % 100000
     workers = [Worker(seed=args.seed * 1000 + salt * 100 + i + 1, env=env) for i in range(args.workers)]
+    # 手本作り（CPU のワーカー）を別スレッドで走らせ、その間に学習（GPU）を進める。
+    # 手本はルーチン同士の試合でモデルに依らないので、先に作っておいても結果は変わらない。
+    # ワーカーを使う評価とは重ならないよう、評価するラウンドでは先読みしない
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="demo")
+    pending: Future[tuple[list[Sample], list[dict[str, Any]], float]] | None = None
     try:
         w0 = workers[0]
         routines = evalsuite.routine_names(w0)
@@ -241,15 +254,26 @@ def main() -> None:
         infer_model = model if dev.type == "cpu" else copy.deepcopy(model).to("cpu")
         infer = lambda obs, greedy: act(infer_model, obs, greedy)  # noqa: E731
 
+        def make_demos() -> tuple[list[Sample], list[dict[str, Any]], float]:
+            t = time.time()
+            episodes, results = collect_demos(workers, args.games, pilots, strict=args.strict, concurrency=args.concurrency)
+            return to_samples(episodes), results, time.time() - t
+
+        end = start + args.rounds
         buffer: deque[Sample] = deque(maxlen=args.buffer)
-        for rnd in range(start, start + args.rounds):
+        for rnd in range(start, end):
             if time.time() > deadline:
                 print("time budget reached", flush=True)
                 break
             t0 = time.time()
-            episodes, results = collect_demos(workers, args.games, pilots, strict=args.strict, concurrency=args.concurrency)
-            new = to_samples(episodes)
-            t_demo = time.time() - t0
+            if pending is None:
+                pending = pool.submit(make_demos)
+            new, results, t_demo = pending.result()
+            pending = None
+            t_wait = time.time() - t0  # 手本ができるのを待った時間（先読みが間に合っていれば 0 に近い）
+            will_eval = args.eval_games > 0 and (rnd + 1) % args.eval_every == 0
+            if not args.no_prefetch and not will_eval and rnd + 1 < end:
+                pending = pool.submit(make_demos)
             errors = sum(1 for r in results if r.get("error"))
             skipped = {k: sum(r["stats"][k] for r in results) for k in ("recorded", "skippedDiscard", "skippedSingle")}
             demo_games += len(results) - errors
@@ -268,15 +292,15 @@ def main() -> None:
                 "record": skipped,
                 "held_out": held_out,
                 "train": train_stats,
-                "time": {"demo": round(t_demo, 1), "train": round(t_train, 1)},
+                "time": {"demo": round(t_demo, 1), "wait": round(t_wait, 1), "train": round(t_train, 1)},
             }
             line = (
                 f"[bc {rnd:4d}] games={len(results)} err={errors} samples={len(new)} buffer={len(buffer)} "
                 f"held-out acc={held_out.get('acc', 0):.3f} ce={held_out.get('policy_ce', 0):.3f} "
                 f"vmse={held_out.get('value_mse', 0):.3f} vsign={held_out.get('value_sign', 0):.3f} "
-                f"| train acc={train_stats.get('acc', 0):.3f} demo={t_demo:.0f}s train={t_train:.0f}s"
+                f"| train acc={train_stats.get('acc', 0):.3f} demo={t_demo:.0f}s wait={t_wait:.0f}s train={t_train:.0f}s"
             )
-            if args.eval_games > 0 and (rnd + 1) % args.eval_every == 0:
+            if will_eval:
                 if infer_model is not model:
                     infer_model.load_state_dict(model.state_dict())
                 ev = {s.key: evalsuite.run(workers, infer, s, args.eval_games, args.concurrency) for s in specs}
@@ -305,6 +329,13 @@ def main() -> None:
                 torch.save(save, out / f"bc_{rnd:04d}.pt")
         metrics.close()
     finally:
+        # 先読み中の手本作りが終わってからワーカーを閉じる（途中で閉じるとスレッドが例外で終わる）
+        if pending is not None:
+            try:
+                pending.result()
+            except Exception:
+                pass
+        pool.shutdown(wait=True)
         for w in workers:
             w.close()
 
