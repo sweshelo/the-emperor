@@ -55,8 +55,8 @@ def main() -> None:
     ap.add_argument("--train-device", default="cpu,cuda")
     ap.add_argument("--torch-threads", default="0", help="試す PyTorch の CPU スレッド数。0 は既定のまま")
     ap.add_argument("--ckpt", default=None, help="使う重み（latest.pt など）。なければ初期値")
-    ap.add_argument("--d", type=int, default=64)
-    ap.add_argument("--layers", type=int, default=2)
+    ap.add_argument("--d", type=int, default=128, help="--ckpt がない時のモデルの幅（train.py の新規の既定と同じ）")
+    ap.add_argument("--layers", type=int, default=4, help="--ckpt がない時の層数")
     args = ap.parse_args()
 
     worker_counts = ints(args.workers)

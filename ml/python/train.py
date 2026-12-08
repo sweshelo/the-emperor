@@ -73,8 +73,13 @@ def main() -> None:
     ap.add_argument("--auto-resume", action="store_true", help="--out に latest.pt があれば続きから再開する")
     ap.add_argument("--hours", type=float, default=0, help="この時間（時間）を超えたら終了する。0 は無制限")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--d", type=int, default=64)
-    ap.add_argument("--layers", type=int, default=2)
+    ap.add_argument(
+        "--d",
+        type=int,
+        default=None,
+        help="モデルの幅。新規は 128（64 と比べた結果は docs/training-log.md）。再開時はチェックポイントの値",
+    )
+    ap.add_argument("--layers", type=int, default=None, help="Transformer の層数。新規は 4。再開時はチェックポイントの値")
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--cards", default=str(DEFAULT_CARDS), help="カードの特徴表（なければ自動で書き出す）")
     ap.add_argument("--card-emb", default=str(DEFAULT_EMB), help="テキスト埋め込み（embed_cards.py の出力）")
@@ -174,6 +179,12 @@ def main() -> None:
         raise SystemExit(f"テキスト埋め込み {args.card_emb} がありません（python ml/python/embed_cards.py で作成）")
     text_dim = 0 if text is None else int(text.shape[1])
     print(f"cards: 構造化 {card_meta['struct_sources']} テキスト {card_meta['text']}", flush=True)
+    # 幅・層数：指定がなければ、再開時はチェックポイントの値、新規は 128・4
+    ck_args = ck.get("args", {}) if ck else {}
+    if args.d is None:
+        args.d = ck_args.get("d", 64) if ck else 128
+    if args.layers is None:
+        args.layers = ck_args.get("layers", 2) if ck else 4
     model = PolicyValueNet(dims, d=args.d, layers=args.layers, text_dim=text_dim, id_dropout=args.id_dropout)
     model.set_card_tables(struct, text)
     model.to(train_dev)
