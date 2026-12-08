@@ -59,7 +59,7 @@ python3 ml/python/train.py --model-decks red,green --opponent mix --mix self,sel
 
 # 模倣学習: ルーチン同士の試合を手本に学習し、train.py と同じ形式のチェックポイントを作る
 python3 ml/python/bc.py --rounds 40 --workers 12 --games 8 --out ml/runs/bc-rg
-# 続けて PPO（--d / --layers は模倣学習と同じ値。--lr は再開時にも反映される）
+# 続けて PPO（幅・層数はチェックポイントから読む。--lr は再開時にも反映される）
 python3 ml/python/train.py --resume ml/runs/bc-rg/latest.pt --model-decks red,green --out ml/runs/ppo-rg ...
 
 # 規定のデッキでルーチンと戦わせた対戦表（ミラーのマスが腕前の比較。目標 50%）

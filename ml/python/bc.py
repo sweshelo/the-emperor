@@ -11,7 +11,7 @@
 
 出力は train.py と同じ形式のチェックポイント（latest.pt。iter=-1）なので、そのまま PPO を始められる:
   python ml/python/train.py --resume ml/runs/bc-rg/latest.pt --out ml/runs/ppo-rg --model-decks red,green ...
-（--d / --layers は模倣学習と同じ値を渡すこと）
+（幅・層数は train.py がチェックポイントから読む）
 """
 
 from __future__ import annotations
@@ -168,8 +168,8 @@ def main() -> None:
     ap.add_argument("--resume", default=None, help="模倣学習の続きから（bc.py の latest.pt）")
     ap.add_argument("--hours", type=float, default=0, help="この時間を超えたら終了する。0 は無制限")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--d", type=int, default=64)
-    ap.add_argument("--layers", type=int, default=2)
+    ap.add_argument("--d", type=int, default=None, help="モデルの幅。新規は 128（train.py と同じ）。再開時はチェックポイントの値")
+    ap.add_argument("--layers", type=int, default=None, help="Transformer の層数。新規は 4。再開時はチェックポイントの値")
     ap.add_argument("--id-dropout", type=float, default=0.15)
     ap.add_argument("--cards", default=str(DEFAULT_CARDS))
     ap.add_argument("--card-emb", default=str(DEFAULT_EMB))
@@ -207,6 +207,11 @@ def main() -> None:
 
         struct, text, card_meta = load_card_tables(w0.dims, Path(args.cards), None if args.no_text else Path(args.card_emb))
         text_dim = 0 if text is None else int(text.shape[1])
+        ck_args = ck.get("args", {}) if ck else {}
+        if args.d is None:
+            args.d = ck_args.get("d", 64) if ck else 128
+        if args.layers is None:
+            args.layers = ck_args.get("layers", 2) if ck else 4
         model = PolicyValueNet(Dims.from_json(w0.dims), d=args.d, layers=args.layers, text_dim=text_dim, id_dropout=args.id_dropout)
         model.set_card_tables(struct, text)
         model.to(dev)
@@ -222,7 +227,7 @@ def main() -> None:
             start = ck.get("bc_round", -1) + 1
             demo_games = ck.get("demo_games", 0)
         print(
-            f"bc: workers={args.workers} pilots={pilots} device={dev} json={JSON_BACKEND} "
+            f"bc: workers={args.workers} pilots={pilots} d={args.d} layers={args.layers} device={dev} json={JSON_BACKEND} "
             f"params={sum(p.numel() for p in model.parameters()):,} cards: 構造化 {card_meta['struct_sources']} テキスト {card_meta['text']}",
             flush=True,
         )
