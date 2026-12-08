@@ -2,7 +2,7 @@
  * ヘッドレス実行のための実行環境セットアップ。
  *
  * - the-fool の config.ts は `./config.yaml` を cwd 相対で読むため、the-fool に chdir する
- * - 演出用の setTimeout 待ち (2000ms 等) を 0ms にする
+ * - 演出用の setTimeout 待ち (2000ms 等) を待たずに次の周回へ回す（Windows のタイマー精度による遅れも避ける）
  * - エンジンの console 出力を抑制する（stdout はワーカーのプロトコルに使う）
  * - Math.random をシード付き PRNG に差し替える
  *
@@ -10,19 +10,35 @@
  * エントリポイントでは必ず最初に import すること。
  */
 
-const theFoolDir = new URL('../../the-fool', import.meta.url).pathname;
+import { join, resolve } from 'node:path';
+
+// URL#pathname は Windows で `/C:/...` になるため、import.meta.dir（OS ネイティブのパス）を使う
+const theFoolDir = join(import.meta.dir, '..', '..', 'the-fool');
 /** chdir 前のカレントディレクトリ。CLI 引数の相対パスはこれを基準に解決する */
 const originalCwd = process.cwd();
 process.chdir(theFoolDir);
 
-/** 起動時のカレントディレクトリ基準で絶対パスに変換する */
+/** 起動時のカレントディレクトリ基準で絶対パスに変換する（絶対パスはそのまま。Windows の `C:\...` も含む） */
 export function resolveFromCwd(p: string): string {
-  return p.startsWith('/') ? p : `${originalCwd}/${p}`;
+  return resolve(originalCwd, p);
 }
 
 const originalSetTimeout = globalThis.setTimeout;
-const zeroDelaySetTimeout = (handler: () => void): ReturnType<typeof originalSetTimeout> =>
-  originalSetTimeout(handler, 0);
+/** 0ms にする前の setTimeout（対戦クライアントなど、実時間で待ちたい処理に使う） */
+export const realSetTimeout = originalSetTimeout;
+/** 実時間で待つ */
+export const sleep = (ms: number): Promise<void> => new Promise(resolve => originalSetTimeout(resolve, ms));
+// Windows ではタイマーの最小単位が約 15ms のため、0ms のタイマーでも毎回それだけ待たされる。
+// そこで setImmediate で次のイベントループの周回にすぐ回す（エンジンは clearTimeout を使わないので挙動は同じ）。
+// ML_FAST_TIMERS=0 で元の 0ms タイマーに戻す
+const fastTimers = process.env.ML_FAST_TIMERS !== '0';
+const zeroDelaySetTimeout = (handler: () => void): ReturnType<typeof originalSetTimeout> => {
+  if (fastTimers) {
+    setImmediate(handler);
+    return originalSetTimeout(() => {}, 0);
+  }
+  return originalSetTimeout(handler, 0);
+};
 Object.defineProperty(globalThis, 'setTimeout', {
   value: zeroDelaySetTimeout,
   writable: true,

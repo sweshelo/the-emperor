@@ -7,9 +7,10 @@
 import '../src/env';
 import catalog from '@/game-data/catalog';
 import { ENV, log } from '../src/env';
+import { join } from 'node:path';
 import { parseCardText, cardFromJsonLine, TIMINGS, type CardTextFeatures, type EffectKind, type Timing } from '../src/card-text';
 
-const OUT_DIR = `${ENV.originalCwd}/ml/cards`;
+const OUT_DIR = join(ENV.originalCwd, 'ml', 'cards');
 
 interface CodeCall {
   api: string;

@@ -5,7 +5,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import type { ThreadMessage } from "../../types/ai.ts";
 import { AI_TOOLS } from "./tools.ts";
-import { getSystemPrompt } from "./system-prompt.ts";
+import { getSystemPrompt, type TurnStatus } from "./system-prompt.ts";
 
 /**
  * Configuration for APIClient
@@ -39,7 +39,8 @@ export class APIClient {
     thread: ThreadMessage[],
     userContent: string,
     gameRules: string,
-    executeToolCall: ToolExecutor
+    executeToolCall: ToolExecutor,
+    turnStatus?: TurnStatus
   ): Promise<string> {
     const apiMessages: Anthropic.MessageParam[] = thread.map((msg) => ({
       role: msg.role,
@@ -48,10 +49,12 @@ export class APIClient {
 
     apiMessages.push({ role: "user", content: userContent });
 
+    const systemPrompt = getSystemPrompt(gameRules, turnStatus);
+
     let response = await this.client.messages.create({
       model: this.model,
       max_tokens: 1024,
-      system: getSystemPrompt(gameRules),
+      system: systemPrompt,
       tools: AI_TOOLS,
       messages: apiMessages,
     });
@@ -84,7 +87,7 @@ export class APIClient {
       response = await this.client.messages.create({
         model: this.model,
         max_tokens: 1024,
-        system: getSystemPrompt(gameRules),
+        system: systemPrompt,
         tools: AI_TOOLS,
         messages: apiMessages,
       });

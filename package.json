@@ -15,11 +15,12 @@
     "lint": "eslint . && oxlint",
     "lint:eslint": "eslint .",
     "lint:oxlint": "oxlint",
-    "ml:setup": "cd the-fool && bun install --ignore-scripts && cd .. && pip install -r ml/python/requirements.txt",
+    "ml:setup": "bash ml/scripts/setup.sh",
     "ml:bench": "bun run ml/src/bench.ts",
     "ml:test": "bun test ml/tests",
     "ml:typecheck": "tsc --noEmit -p ml/tsconfig.json",
-    "ml:train": "python3 ml/python/train.py"
+    "ml:train": "ml/.venv/bin/python ml/python/train.py",
+    "ml:analyze": "ml/.venv/bin/python ml/python/analyze.py"
   },
   "devDependencies": {
     "@types/bun": "latest",

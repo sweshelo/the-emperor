@@ -17,6 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -98,10 +99,12 @@ class PolicyValueNet(nn.Module):
             drop = (torch.rand(eid.shape, device=eid.device) < self.id_dropout) & (eid > 0)
             eid = eid.masked_fill(drop, UNKNOWN_CARD)
         x = self.card_emb(eid)
+        # 射影は線形なので、表全体（vocab 行）を先に射影してから引く。
+        # エンティティごとに高次元の行を引いてから射影するより計算量がずっと少なく、結果は同じ
         if self.struct_proj is not None:
-            x = x + self.struct_proj(self.struct_table[fid])
+            x = x + F.embedding(fid, self.struct_proj(self.struct_table))
         if self.text_proj is not None:
-            x = x + self.text_proj(self.text_table[fid])
+            x = x + F.embedding(fid, self.text_proj(self.text_table))
         return x
 
     def forward(self, b: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
@@ -134,58 +137,69 @@ class PolicyValueNet(nn.Module):
         return logits, value, hidden
 
 
-def collate(obs_list: list[dict[str, Any]], device: str = "cpu") -> dict[str, torch.Tensor]:
-    """可変長の観測をパディングしてバッチ化する。"""
+def collate(obs_list: list[dict[str, Any]], device: str | torch.device = "cpu") -> dict[str, torch.Tensor]:
+    """可変長の観測をパディングしてバッチ化する。
+
+    要素ごとに torch.tensor を作ると遅いので、numpy の配列に詰めてから一度にテンソル化する。
+    """
     B = len(obs_list)
     E = max(1, max(len(o["eid"]) for o in obs_list))
-    C = max(len(o["cf"]) for o in obs_list)
-    fe = len(obs_list[0]["ef"][0]) if obs_list[0]["ef"] else None
-    fc = len(obs_list[0]["cf"][0])
+    C = max(1, max(len(o["cf"]) for o in obs_list))
+    # len() で判定する（観測はリストでも numpy 配列でもよい。配列の真偽値は使えない）
+    fe = next((len(o["ef"][0]) for o in obs_list if len(o["ef"])), 1)
+    fc = next((len(o["cf"][0]) for o in obs_list if len(o["cf"])), 1)
     fg = len(obs_list[0]["g"])
-    if fe is None:
-        fe = next((len(o["ef"][0]) for o in obs_list if o["ef"]), 1)
 
-    eid = torch.zeros(B, E, dtype=torch.long)
-    fid = torch.zeros(B, E, dtype=torch.long)
-    ef = torch.zeros(B, E, fe)
-    emask = torch.ones(B, E, dtype=torch.bool)
-    g = torch.zeros(B, fg)
-    ctx = torch.zeros(B, dtype=torch.long)
-    cf = torch.zeros(B, C, fc)
-    cref = torch.full((B, C), -1, dtype=torch.long)
-    cref2 = torch.full((B, C), -1, dtype=torch.long)
-    cmask = torch.ones(B, C, dtype=torch.bool)
-    src = torch.full((B,), -1, dtype=torch.long)
+    eid = np.zeros((B, E), dtype=np.int64)
+    fid = np.zeros((B, E), dtype=np.int64)
+    ef = np.zeros((B, E, fe), dtype=np.float32)
+    emask = np.ones((B, E), dtype=np.bool_)
+    g = np.zeros((B, fg), dtype=np.float32)
+    ctx = np.zeros(B, dtype=np.int64)
+    cf = np.zeros((B, C, fc), dtype=np.float32)
+    cref = np.full((B, C), -1, dtype=np.int64)
+    cref2 = np.full((B, C), -1, dtype=np.int64)
+    cmask = np.ones((B, C), dtype=np.bool_)
+    src = np.full(B, -1, dtype=np.int64)
     for i, o in enumerate(obs_list):
         src[i] = o.get("src", -1)
         n = len(o["eid"])
         if n:
-            eid[i, :n] = torch.tensor(o["eid"])
-            fid[i, :n] = torch.tensor(o.get("fid", o["eid"]))
-            ef[i, :n] = torch.tensor(o["ef"])
+            eid[i, :n] = o["eid"]
+            fid[i, :n] = o.get("fid", o["eid"])
+            ef[i, :n] = o["ef"]
             emask[i, :n] = False
-        g[i] = torch.tensor(o["g"])
+        g[i] = o["g"]
         ctx[i] = o["ctx"]
         m = len(o["cf"])
-        cf[i, :m] = torch.tensor(o["cf"])
-        cref[i, :m] = torch.tensor(o["cref"])
-        cref2[i, :m] = torch.tensor(o.get("cref2", [-1] * m))
-        cmask[i, :m] = False
+        if m:
+            cf[i, :m] = o["cf"]
+            cref[i, :m] = o["cref"]
+            if "cref2" in o:
+                cref2[i, :m] = o["cref2"]
+            cmask[i, :m] = False
     out = dict(eid=eid, fid=fid, ef=ef, emask=emask, g=g, ctx=ctx, cf=cf, cref=cref, cref2=cref2, cmask=cmask, src=src)
-    return {k: v.to(device) for k, v in out.items()}
+    non_blocking = torch.device(device).type == "cuda"
+    return {k: torch.from_numpy(v).to(device, non_blocking=non_blocking) for k, v in out.items()}
+
+
+def model_device(model: nn.Module) -> torch.device:
+    return next(model.parameters()).device
 
 
 @torch.no_grad()
 def act(model: PolicyValueNet, obs_list: list[dict[str, Any]], greedy: list[bool]) -> list[dict[str, float]]:
-    """推論: 行動をサンプリングし、log確率と価値を返す。"""
+    """推論: 行動をサンプリングし、log確率と価値を返す。モデルが置かれたデバイスで計算する。"""
     model.eval()
-    b = collate(obs_list)
+    dev = model_device(model)
+    b = collate(obs_list, dev)
     logits, value = model(b)
     logp_all = F.log_softmax(logits, dim=-1)
     sampled = torch.distributions.Categorical(logits=logits).sample()
     best = logits.argmax(dim=-1)
-    out = []
-    for i in range(len(obs_list)):
-        a = int(best[i] if greedy[i] else sampled[i])
-        out.append({"a": a, "logp": float(logp_all[i, a]), "v": float(value[i])})
-    return out
+    use_best = torch.tensor(greedy, dtype=torch.bool, device=dev)
+    a = torch.where(use_best, best, sampled)
+    logp = logp_all.gather(1, a.unsqueeze(1)).squeeze(1)
+    # GPU からの転送は 1 回にまとめる
+    packed = torch.stack([a.to(logp.dtype), logp, value]).cpu().tolist()
+    return [{"a": int(ai), "logp": lp, "v": v} for ai, lp, v in zip(*packed)]

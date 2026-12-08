@@ -19,11 +19,23 @@ LLM で手を決める従来の the-emperor とは別に、**the-fool のエン�
 ```sh
 git submodule update --init --recursive
 bun install
-bun run ml:setup          # the-fool の依存と PyTorch を入れる
-bun run ml:test           # ヘッドレス試合が最後まで進むか確認
+bun run ml:setup          # the-fool の依存と、仮想環境 ml/.venv に CPU 版 PyTorch を入れる
+bun run ml:test           # ヘッドレス試合と、影 Core の一致テストが通るか確認
 ```
 
-GPU は不要です（モデルが小さいので CPU で回ります）。PyTorch は CPU 版で十分です。
+GPU は必須ではありませんが、あれば PPO 更新が大幅に速くなります（RTX 3060 で 1.2 万サンプルの更新が CPU 約 70 秒 → 約 5 秒）。
+CUDA 版の PyTorch は別の venv に入れるのが安全です（学習中に既存の torch を入れ替えると壊れます）:
+
+```sh
+python -m venv ml/.venv-cuda
+ml/.venv-cuda/Scripts/python -m pip install numpy torch --index-url https://download.pytorch.org/whl/cu130   # Linux は ml/.venv-cuda/bin/python
+```
+
+`train.py` は `--device auto`（既定）で CUDA があれば学習に使います。自己対戦中の推論は 1 回あたりの局面数が少ないため
+`--infer-device cpu`（既定）にしています。GPU で保存したチェックポイントも CPU 版の torch で読めます。
+
+`bun run ml:setup` は仮想環境 `ml/.venv` に CPU 版 PyTorch を入れます（Ubuntu 23.04 以降はシステムの pip に直接入れられないため）。
+以下の `python3` は `ml/.venv/bin/python`（Windows は `ml/.venv-cuda/Scripts/python` など）に読み替えてください。
 
 ## 使い方
 
@@ -33,6 +45,28 @@ bun run ml:bench 200 16 greedy random      # [試合数] [同時試合数] [A] [
 
 # 学習（ワーカー数 ≒ CPU コア数）
 python3 ml/python/train.py --iters 100 --workers 4 --games 32 --opponent mix --out ml/runs/exp1
+
+# ルーチン（規定の赤単を規定の回し方で使う、greedy より強い相手）を混ぜる
+python3 ml/python/train.py --opponent mix --mix self,self,greedy,routine --out ml/runs/exp2
+# 規定の緑単（神風テトラかぐや）のルーチンは routine-green
+python3 ml/python/train.py --opponent mix --mix self,self,greedy,routine,routine-green --out ml/runs/exp3
+# 定期評価の相手は --eval-opponents（既定 random,greedy,routine。routine / routine-green の評価は性格を固定）
+# 「相手:デッキ」でモデルのデッキを指定できる（routine:red は赤単どうしのミラー）
+
+# モデルのデッキを規定のデッキ（src/named-decks.ts）に絞る。自己対戦では両方の席に使う
+python3 ml/python/train.py --model-decks red,green --opponent mix --mix self,self,routine,routine-green \
+  --eval-opponents greedy,routine:red,routine-green:green --out ml/runs/exp4
+
+# 模倣学習: ルーチン同士の試合を手本に学習し、train.py と同じ形式のチェックポイントを作る
+python3 ml/python/bc.py --rounds 40 --workers 12 --games 8 --out ml/runs/bc-rg
+# 続けて PPO（幅・層数はチェックポイントから読む。--lr は再開時にも反映される）
+python3 ml/python/train.py --resume ml/runs/bc-rg/latest.pt --model-decks red,green --out ml/runs/ppo-rg ...
+
+# 規定のデッキでルーチンと戦わせた対戦表（ミラーのマスが腕前の比較。目標 50%）
+python3 ml/python/eval_suite.py --ckpt ml/runs/ppo-rg/latest.pt --games 50 --workers 4
+
+# ワーカー数・推論デバイス・PyTorch スレッド数の比較（学習を止めて CPU が空いている状態で）
+python3 ml/python/bench.py --workers 4,8,12 --infer-device cpu,cuda --torch-threads 0,2,4 --ckpt ml/runs/exp1/latest.pt
 
 # 学習済みモデルの解析（勝率推移と悪手候補）
 python3 ml/python/analyze.py --ckpt ml/runs/exp1/latest.pt --games 4 --opponent greedy
@@ -57,11 +91,41 @@ python3 ml/python/analyze.py --ckpt ml/runs/exp1/latest.pt --games 4 --opponent 
 | `src/game.ts` | 1試合を最後まで進めるドライバ。メイン行動・効果の選択・ブロック・インターセプト・マリガンをすべて `Agent.decide()` へ |
 | `src/encode.ts` | 手番側から見える情報だけを特徴量化（相手の手札・伏せトリガーは枚数のみ） |
 | `src/agents.ts` | `RandomAgent` と `GreedyAgent`（評価用ベースライン） |
-| `src/worker.ts` | Python と JSONL で通信する自己対戦ワーカー。複数試合の推論要求をまとめてバッチ送信 |
+| `src/routine.ts` | `RoutineAgent`：規定のデッキ（赤単ラー）を規定のルーチンで回すルール型の相手。回し方は [docs/red-mono-routine.md](docs/red-mono-routine.md) |
+| `src/routine-green.ts` | `GreenRoutineAgent`：規定のデッキ（緑単・神風テトラかぐや）を規定のルーチンで回すルール型の相手。回し方は [docs/green-mono-routine.md](docs/green-mono-routine.md) |
+| `src/routine-common.ts` | ルーチンのデッキに依らない部分（ブロック・アタックの判断など）。赤単・緑単の両方から使う |
+| `src/routine-bench.ts` | ルーチンと greedy を、デッキを固定したまま席を入れ替えて対戦させ、勝率を測る |
+| `src/worker.ts` | Python と JSONL で通信する自己対戦ワーカー。複数試合の推論要求をまとめてバッチ送信。`demo` コマンドでルーチン同士の手本を返す |
+| `src/named-decks.ts` | 名前で指定できる規定のデッキと、それを回すルーチンの対応。**新しい色のデッキとルーチンはここに足す** |
+| `src/demo.ts` | `RecordingAgent`：ルーチンの判断を、モデルと同じ観測・候補の並びで記録する（モデルにない discard は除く） |
+| `python/bc.py` | 模倣学習。ルーチン同士の手本を集めながら方策・価値・補助課題を学習する |
+| `python/eval_suite.py` / `python/coj_ml/evalsuite.py` | 規定のデッキでルーチンと戦わせた対戦表（勝率と 95% 信頼区間） |
 | `python/coj_ml/model.py` | 共有 Transformer エンコーダ＋文脈トークン＋ポインタ型候補スコア＋価値ヘッド |
 | `python/coj_ml/ppo.py` | GAE による信用割当と PPO 更新 |
 | `python/train.py` | 学習ループ・定期評価・チェックポイント保存 |
 | `python/analyze.py` | V(s) の推移から悪手候補を抽出 |
+| `python/coj_ml/checkpoint.py` | チェックポイントの読み込みと語彙の固定 |
+| `src/live/shadow.ts` | 対戦サーバの Sync から Core を復元する影 Core（対戦用。学習と同じ観測・合法手を使う） |
+| `src/live/tracker.ts` | Sync をまたいで判明情報・履歴を積み上げる記録係（対戦用） |
+| `src/live/player.ts` / `main.ts` | 対戦サーバに 1 プレイヤーとして接続し、メッセージに応じて判断・行動を送る |
+| `python/play_live.py` | チェックポイントを読み込み、`main.ts` を起動して推論を返す（対戦の入口） |
+| `src/sandbox.ts` | 盤面のスナップショットと、別の Core での再生（選択肢を全部試して比べるための土台）。`tests/replay.test.ts` で再現性を確認 |
+| `python/fit_potential.py` | 自己対戦の局面と勝敗から「有利さの式」（`src/potential.ts`）の係数をロジスティック回帰で当てはめる |
+| `src/evaluator.ts` | 判断の候補（選択肢、メインの操作のどのカードで行うか）を再生して有利さの式で採点し、一番良いものを選ぶ評価器。相手のブロック・インターセプトは 1 段読む（`eval-bench.ts --prompt-only` / `--shallow` で狭められる） |
+| `src/eval-bench.ts` / `python/eval_bench.py` | 両側に model / greedy / random と評価器の有無を選んで対戦させ、勝率を測る |
+| `src/stdio-model.ts` / `python/coj_ml/stdio_server.py` | Bun のスクリプトに、Python のモデルが標準入出力で推論を返す仕組み（対戦・評価で共通） |
+
+### 有利さの式による差分報酬
+
+`train.py --shaping β --potential ml/runs/potential/coef.json` で、判断ごとに β(φ(次の局面) − φ(今の局面)) を報酬に足します。
+φ は有利さの式を価値ヘッドと同じ [-1, 1] の尺度にしたもので、終局は 0 とします。割引なしなので試合全体の和は定数になり、
+最善の戦い方は変わりません（価値ヘッドが未熟なうちの手がかりになります）。`--shaping-decay N` で N イテレーションかけて
+β を 0 まで下げます（開始点はチェックポイントに保存し、再開しても引き継ぎます）。
+価値ヘッドは「勝率 − βφ」を学ぶので、β を入れている間は `play_live.py` などに出る評価値の意味が少し変わります。
+
+```sh
+python ml/python/eval_bench.py --ckpt ml/runs/real-decks/latest.pt --a model --a-eval --b greedy --games 40 --out bench.jsonl
+```
 
 ## 何が出力（学習）されるか
 
@@ -74,7 +138,8 @@ python3 ml/python/analyze.py --ckpt ml/runs/exp1/latest.pt --games 4 --opponent 
 | └ 価値 V(s) | 手番側から見たその局面の勝率（-1〜+1）。悪手検出や勝率推移グラフに使える |
 | └ カード埋め込み | `card_emb`。学習が進むと、似た役割のカードが近いベクトルになる |
 | `metrics.jsonl` | イテレーションごとの損失・エントロピー・自己対戦統計と、ランダム/グリーディ相手の勝率 |
-| `config.json` | 学習設定・入力次元・使用デッキ |
+| `config.json` | 学習設定・入力次元・語彙・使用デッキ |
+| `vocab.json` | 語彙（カードIDの並び。`card_emb` の行と対応）。チェックポイントにも同じものが入る |
 
 ## 実デッキからのデッキプール作成
 
@@ -86,6 +151,14 @@ python3 ml/python/analyze.py --ckpt ml/runs/exp1/latest.pt --games 4 --opponent 
 ```sh
 SUPABASE_DB_URL=postgres://... bun run ml/src/import-decks.ts --out ml/data/pool.json --synth 300
 ML_DECKS=ml/data/pool.json python3 ml/python/train.py ...
+```
+
+デッキの名前で選びたい小さなプール（対戦相手の指定など）は、`--use-title` を付けると `title` をデッキ名にします。
+重複した名前には「赤単 2」のように番号を付けます。効果が未実装のカードを含むデッキは除外されます。
+
+```sh
+bun run ml/src/import-decks.ts --from ml/data/decks-2.csv --out ml/data/decks-2.json --synth 0 --use-title
+bun run ml/src/live/main.ts --deck ml/data/decks-2.json --deck-name 赤単 --policy greedy --room <ルームID>
 ```
 
 クラウドで長時間回す手順は [cloud/README.md](cloud/README.md) を参照してください。
@@ -109,6 +182,91 @@ ML_DECKS=ml/data/pool.json python3 ml/python/train.py ...
 
 解決中のスタックは `the-fool` の `resolveStack` が pop してから解決するため `core.stack` に残りません。
 エンジンを改変せずに文脈を取るため、`src/stack-tracker.ts` で `Stack.prototype.resolve` を包んで追跡しています。
+
+## 語彙（カードID ↔ 埋め込み）の固定
+
+`card_emb` の行はカードIDの並び（語彙）と対応します。語彙はカタログから作るため、
+カタログにカードが追加・削除されると並びが変わり、学習済みモデルが別のカードを見てしまいます。
+そのため語彙をチェックポイントに保存し、学習の再開・解析・対戦では保存した語彙を使います
+（ワーカーには環境変数 `ML_VOCAB` で渡します）。語彙にない新しいカードは「不明なカード」として扱われます
+（コスト・BP・色などの特徴量は使われます）。語彙が保存されていない古いチェックポイントでは、現在のカタログから作った語彙を使い、
+入力次元が合わない場合は起動を止めます（次元情報に語彙の指紋 `vocabHash` が入っているため、カードが増減していれば検出できます）。
+
+## 対戦サーバで学習済みモデルと対戦する
+
+学習途中のチェックポイントでも、the-fool のサーバ上で人と対戦させられます（学習を止める必要はありません）。
+
+1. ブラウザ（the-magician）でルームを作り、ルーム ID を控える
+2. モデルをそのルームに参加させる
+
+```sh
+ML_DECKS=ml/data/pool.json ml/.venv-cuda/Scripts/python ml/python/play_live.py   --ckpt ml/runs/real-decks/latest.pt --room <ルームID>
+```
+
+PowerShell では `$env:ML_DECKS="ml/data/pool.json"` を先に実行してください。
+
+| 引数 | 内容 |
+| --- | --- |
+| `--server` | 接続先（既定 `ws://localhost:5000`。環境変数 `GAME_SERVER_URL` でも可） |
+| `--room` | 参加するルーム ID。省略すると既定のルールでルームを作り、ID を表示して相手を待つ |
+| `--deck` / `--deck-name` | デッキ一覧（既定は `ML_DECKS`、なければ自動生成の単色デッキ）と、その中から使うデッキ名（省略時はランダム） |
+| `--think-ms` | 行動を送る前に待つ時間（既定 800ms。人が盤面を追えるように） |
+| `--sample` | 最善手ではなく方策の確率に従って選ぶ |
+
+選んだ手・評価値（V(s)、-1〜+1 の勝率見込み）・上位候補の確率がターミナルに表示されます。
+モデルを使わずに接続だけ試すときは `bun run ml/src/live/main.ts --room <ID> --policy greedy` です。
+
+### ルーチン（赤単ラー）と対戦する
+
+`--policy routine` で、規定の赤単を規定のルーチン（[docs/red-mono-routine.md](docs/red-mono-routine.md)）で回す相手が参加します。
+`--deck` を省略すると規定の赤単を使います（`ML_DECKS` が設定されていると、そちらのデッキになるので注意）。
+`--policy routine-noise` は、試合ごとに性格（調整値）を抽選します。
+
+```sh
+bun run ml/src/live/main.ts --policy routine --name ルーチン --room <ルームID>
+```
+
+`--policy routine-green`（`routine-green-noise`）で、規定の緑単（[docs/green-mono-routine.md](docs/green-mono-routine.md)）を回す相手になります。
+サーバからは効果の起点イベントが届かないため、インターセプト（神風・一葉・トリトリ）は「自分のターンに出たユニットへの反応」とみなして判断します。
+
+`--room` を省略すると、ルームを作って ID を表示し、参加を待ちます。
+サーバ（the-fool）を手元で動かす場合は、`PORT=5000 bun run src/index.ts` のようにポートを指定してください（指定しないと Bun の既定の 3000 番で起動します）。
+
+対戦時の観測は学習時と同じものを目指していますが、サーバから届く情報の都合で次の点だけ異なります。
+
+- 効果の選択を求められたとき、効果元カードは効果表示（DisplayEffect）の `unitId` から復元します。
+  効果の起点イベント（召喚時・攻撃時など）の種類はサーバから届かないため、観測では空になります
+- 効果元が盤面のどこにもないカード（解決中のトリガーなど）の場合、効果元なしとして扱います
+
+## 影 Core（対戦サーバとの接続用）
+
+対戦サーバから届く Sync（盤面の JSON）を、the-fool の `StateLoader` で Core に復元し、
+学習と同じ `ObservationBuilder` / `enumerateMainActions` で観測と合法手を作ります（`src/live/shadow.ts`）。
+JSON 専用のエンコーダを別に書かないことで、学習時と対戦時の観測のずれを防ぎます。
+
+- `tests/shadow.test.ts` が、学習用の試合の各意思決定点で「エンジンの Core から作った観測」と
+  「サーバと同じ形式の Sync だけを受け取る記録係（`src/live/tracker.ts`）が復元した Core で作った観測・合法手」が
+  一致することを確かめます（`PARITY_GAMES=40 bun test ml/tests/shadow.test.ts` で試合数を増やせます）
+- デバッグ用の公開設定（`rule.debug.reveal`）で相手の手札などが見えていても、学習時と同じく伏せます
+- 相手の判明済みカード（公開ゾーンに出た・選択肢で提示された）は、記録係が覚えた正体で復元します
+- 自分のデッキは Sync では ID しか届かないため、デッキリストから他のゾーンに見えているカードを除いて中身を復元します
+  （観測はデッキを種類ごとの枚数で使うので順番は不要）。効果で生成されたカードは差し引きません
+- Sync に含まれない履歴（このターンに起動・ジョーカーを使ったか）は、自分の行動とフィールドへの登場から記録し、
+  エンジンと同じくターンが変わったら消します
+
+### フィールド外のカードの特徴量
+
+ルール上、BP の増減・行動権・キーワードが意味を持つのはフィールドのユニットだけです。
+エンジンの内部では、フィールドを離れたユニットの BP が 0 になっていたり（`Unit.reset()`）、
+トラッシュに送られたカードに Delta が残っていたりするため、観測ではフィールド外のカードにカタログの値だけを使います
+（コストは手札でのみ増減を反映します）。
+
+次のエンティティも、インスタンスの状態（Lv・BP の増減・行動権など）を使わずカタログの値（Lv1）で表します。
+
+- 種類ごとに集約したエンティティ（デッキ残り・捨札・相手が見せたカード）: 代表に選ばれたインスタンスの状態が混ざっていたため
+- 相手の手札・伏せトリガーで正体だけが判明しているカード: 手札でのオーバーライドによる Lv 上昇など、相手から見えない情報が漏れていたため
+
+入力次元は変わらないので、この変更より前のチェックポイントからもそのまま再開・対戦できます（特徴量が少し変わるため、数イテレーションで馴染みます）。
 
 ## 意思決定点の扱い
 

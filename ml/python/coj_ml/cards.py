@@ -29,10 +29,10 @@ def load_card_tables(
     テキスト埋め込みがない・語彙が合わない場合は None（テキストなしで学習）。
     """
     want = dims.get("vocabHash")
-    table: dict[str, Any] | None = json.loads(cards_path.read_text()) if cards_path.exists() else None
+    table: dict[str, Any] | None = json.loads(cards_path.read_text(encoding="utf-8")) if cards_path.exists() else None
     if table is None or table.get("vocabHash") != want or table.get("structDim") != dims.get("cardStruct"):
         export_cards(cards_path)
-        table = json.loads(cards_path.read_text())
+        table = json.loads(cards_path.read_text(encoding="utf-8"))
     struct = torch.tensor(table["struct"], dtype=torch.float32)
     sources: dict[str, int] = {}
     for r in table["rows"]:
@@ -42,7 +42,7 @@ def load_card_tables(
     text = None
     if emb_path is not None and emb_path.exists():
         emb_meta_path = emb_path.with_suffix(".json")
-        emb_meta = json.loads(emb_meta_path.read_text()) if emb_meta_path.exists() else {}
+        emb_meta = json.loads(emb_meta_path.read_text(encoding="utf-8")) if emb_meta_path.exists() else {}
         arr = np.load(emb_path)
         if emb_meta.get("vocabHash") == want and arr.shape[0] == struct.shape[0]:
             text = torch.from_numpy(arr.astype(np.float32))

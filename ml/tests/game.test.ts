@@ -1,5 +1,7 @@
 import '../src/env';
 import { describe, expect, test } from 'bun:test';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { runGame } from '../src/game';
 import { GreedyAgent, RandomAgent } from '../src/agents';
 import { deckProblems, generateDeckPool, isValidDeck, loadDeckPool } from '../src/decks';
@@ -106,7 +108,7 @@ describe('invalid decks', () => {
     const [a, b] = pool;
     if (!a || !b) throw new Error('deck pool is empty');
     const broken = { ...a, name: 'broken', cards: [a.jokers[0] ?? '', ...a.cards.slice(1)] };
-    const path = `/tmp/ml-pool-${Date.now()}.json`;
+    const path = join(tmpdir(), `ml-pool-${Date.now()}.json`);
     const noJoker = { ...a, name: 'no-joker', jokers: [] };
     const unimpl = { ...a, name: 'unimpl', cards: [unimplemented?.id ?? '', ...a.cards.slice(1)] };
     await Bun.write(path, JSON.stringify([broken, noJoker, unimpl, b]));

@@ -8,7 +8,7 @@ import type { DecisionContext, ProposedAction } from "../types/agent.ts";
 import type { ThreadMessage, UnifiedAIConfig, LearningRecord } from "../types/ai.ts";
 import type { CatalogCard } from "../schemas/catalog.ts";
 import { executeTool } from "./ai/tools.ts";
-import { loadGameRules } from "./ai/system-prompt.ts";
+import { loadGameRules, type TurnStatus } from "./ai/system-prompt.ts";
 import { formatStateDiff, summarizeSituation } from "./ai/state-diff.ts";
 import { APIClient } from "./ai/api-client.ts";
 
@@ -84,6 +84,24 @@ export class UnifiedAI {
   }
 
   /**
+   * Get current turn status for AI context
+   */
+  private getTurnStatus(): TurnStatus | undefined {
+    if (!this.currentContext) {
+      return undefined;
+    }
+
+    const { gameState, choice, myPlayerId } = this.currentContext;
+    const isMyTurn = choice !== null && choice.player === myPlayerId;
+
+    return {
+      isMyTurn,
+      currentRound: gameState.game.round,
+      currentTurn: gameState.game.turn,
+    };
+  }
+
+  /**
    * Send a message to the AI and get a response
    */
   private async sendMessage(userContent: string): Promise<string> {
@@ -91,7 +109,8 @@ export class UnifiedAI {
       this.thread,
       userContent,
       this.gameRules,
-      this.executeToolCall.bind(this)
+      this.executeToolCall.bind(this),
+      this.getTurnStatus()
     );
 
     this.thread.push({

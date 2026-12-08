@@ -46,3 +46,4 @@ ml/cards/text-features.json
 ml/cards/cards.json
 ml/cards/cards-emb.npy
 ml/cards/cards-emb.json
+ml/.venv/

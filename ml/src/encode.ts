@@ -3,6 +3,7 @@
  * 手番プレイヤー視点で、見えている情報だけを数値ベクトルに変換する。
  * 相手の手札・伏せトリガー・デッキの中身は含めない（枚数のみ）。
  */
+import { readFileSync } from 'node:fs';
 import catalog from '@/game-data/catalog';
 import type { Core } from '@/package/core/index';
 import type { Player } from '@/package/core/class/Player';
@@ -15,13 +16,36 @@ import { CARD_TEXT_DIM } from './card-text';
 /** 観測フォーマットのバージョン。入力の形を変えたら上げる（古いチェックポイントとの取り違え防止） */
 export const OBS_VERSION = 4;
 
-/** カードIDの語彙。0 はパディング、1 は「不明（伏せカード）」 */
-export const VOCAB_IDS = [...catalog.keys()].sort();
+/**
+ * カードIDの語彙。0 はパディング、1 は「不明（伏せカード・語彙にないカード）」。
+ *
+ * 語彙は学習済みモデルの埋め込み表と1対1に対応するため、チェックポイントに保存する。
+ * 学習の再開・解析・対戦では、環境変数 ML_VOCAB に語彙ファイル（カードIDの JSON 配列）を渡して同じ並びに固定する。
+ * カタログにカードが追加されても既存モデルのインデックスはずれない（追加カードは UNKNOWN_CARD として扱われる）。
+ */
+function loadVocab(): string[] {
+  const path = process.env.ML_VOCAB;
+  if (!path) return [...catalog.keys()].sort();
+  const ids: unknown = JSON.parse(readFileSync(path, 'utf-8'));
+  if (!Array.isArray(ids) || !ids.every(x => typeof x === 'string')) throw new Error(`invalid vocab file: ${path}`);
+  return ids;
+}
+export const VOCAB_IDS: readonly string[] = loadVocab();
 const vocab = new Map<string, number>(VOCAB_IDS.map((id, i) => [id, i + 2]));
 export const VOCAB_SIZE = VOCAB_IDS.length + 2;
 export const UNKNOWN_CARD = 1;
 /** 語彙の指紋。カードが増減したらチェックポイントと取り違えないよう次元情報に含める */
 export const VOCAB_HASH = Bun.hash(VOCAB_IDS.join(',')).toString(16);
+
+/** 語彙のうち、カタログに存在しないカードID（カードが削除・改名された場合） */
+export function missingFromCatalog(): string[] {
+  return VOCAB_IDS.filter(id => !catalog.has(id));
+}
+
+/** カタログのうち、語彙に含まれないカードID（モデルが知らないカード） */
+export function unknownToVocab(): string[] {
+  return [...catalog.keys()].filter(id => !vocab.has(id));
+}
 
 /**
  * v4: 「カードIDを伏せる」カード。新カードへの汎化を測るため、指定したカードはID埋め込みを使わず
@@ -102,6 +126,12 @@ export const ACTION_KINDS = [
   'mulliganKeep',
 ] as const;
 export type ActionKind = (typeof ACTION_KINDS)[number];
+/**
+ * 観測（モデルの入力）に含めない候補の種類。ルール型の相手だけが使う（wantsDiscard）。
+ * ACTION_KINDS に足すと候補の次元が変わり、既存のチェックポイントが読めなくなるため分けている。
+ */
+export type ExtraActionKind = 'discard';
+export type CandidateKind = ActionKind | ExtraActionKind;
 export const MAX_OPTION_INDEX = 4;
 export const CANDIDATE_DIM = ACTION_KINDS.length + MAX_OPTION_INDEX + 1;
 
@@ -125,6 +155,11 @@ export interface Observation {
   cref2: number[];
   /** 選択を求めている効果元カードのエンティティ（-1 はなし） */
   src: number;
+  /**
+   * 有利さの式の材料（potential.ts の POTENTIAL_FEATURES）。モデルの入力には使わない。
+   * 環境変数 ML_POTENTIAL_FEATURES=1 のときだけ付ける（係数の当てはめ用）
+   */
+  pf?: number[];
 }
 
 /** prompt で選択を求めている効果の文脈 */
@@ -136,7 +171,7 @@ export interface PromptContext {
 }
 
 export interface CandidateSpec {
-  kind: ActionKind;
+  kind: CandidateKind;
   /** 参照するカード（エンティティとして登録されていなければ追加される） */
   card?: Card;
   /** 2つ目に参照するカード（進化元など） */
@@ -151,29 +186,51 @@ const oneHot = (n: number, i: number): number[] => {
   return v;
 };
 
-function cardBP(card: Card): number {
-  if (card instanceof Unit) return card.currentBP;
+/** カタログ上の値（Lv に応じた BP） */
+function catalogBP(card: Card, lv: number = card.lv): number {
   const bp = card.catalog.bp;
   if (!bp) return 0;
-  return bp[Math.min(Math.max(card.lv, 1), 3) - 1] ?? 0;
+  return bp[Math.min(Math.max(lv, 1), 3) - 1] ?? 0;
 }
 
-function entityFeatures(card: Card | undefined, zone: Zone, count: number = 1): number[] {
+/**
+ * ゲームのルール上、カードの状態（BP の増減・行動権・キーワードなど）が意味を持つのはフィールドのユニットだけで、
+ * 手札・トラッシュなどのユニットはただのカードとして扱われる。
+ * エンジンの内部では、フィールドを離れたユニットの BP が 0 に戻っていたり、Delta が残っていたりするため、
+ * フィールド外のカードはカタログの値だけを使う（コストは手札でのみ増減を反映する）。
+ */
+function cardState(card: Card, catalogOnly: boolean): { cost: number; bp: number; lv: number; unit: Unit | undefined } {
+  // 種類ごとに集約したエンティティ（デッキ残り・捨札・相手が見せたカード）はカードの種類を表すので、
+  // 代表に選ばれたインスタンスの状態（Lv・フィールドでの BP 増減など）は使わない。
+  // 相手の伏せゾーン（手札・伏せトリガー）で正体だけが判明しているカードも、Lv やコスト増減は見えないので同じ扱い
+  if (catalogOnly) return { cost: card.catalog.cost, bp: catalogBP(card, 1), lv: 1, unit: undefined };
+  const owner = card.owner;
+  const fieldUnit = card instanceof Unit && owner.field.some(u => u.id === card.id) ? card : undefined;
+  const inHand = owner.hand.some(c => c.id === card.id);
+  return {
+    cost: inHand || fieldUnit ? card.currentCost : card.catalog.cost,
+    bp: fieldUnit ? fieldUnit.currentBP : catalogBP(card),
+    lv: card.lv,
+    unit: fieldUnit,
+  };
+}
+
+function entityFeatures(card: Card | undefined, zone: Zone, count: number = 1, catalogOnly: boolean = false): number[] {
   const z = oneHot(ZONES.length, ZONES.indexOf(zone));
   if (!card) {
     // 伏せカード：ゾーン以外は不明
     return [...z, ...Array.from({ length: ENTITY_DIM - ZONES.length }, () => 0)];
   }
   const cat = card.catalog;
-  const unit = card instanceof Unit ? card : undefined;
-  const intercept = card instanceof Intercept ? card : undefined;
+  const { cost, bp, lv, unit } = cardState(card, catalogOnly);
+  const intercept = !catalogOnly && card instanceof Intercept ? card : undefined;
   return [
     ...z,
     ...oneHot(TYPES.length, TYPES.findIndex(t => t === cat.type)),
     ...oneHot(7, cat.color),
-    card.currentCost / 10,
-    cardBP(card) / 10000,
-    card.lv / 3,
+    cost / 10,
+    bp / 10000,
+    lv / 3,
     unit?.active ? 1 : 0,
     unit?.isBooted ? 1 : 0,
     intercept?.revealed ? 1 : 0,
@@ -209,7 +266,8 @@ export class ObservationBuilder {
     opp?.field.forEach(c => this.add(c, 'oppField'));
     opp?.trigger.forEach(c => {
       // 公開済み・判明済み以外は伏せ情報として扱う
-      if ((c instanceof Intercept && c.revealed) || this.isKnown(c)) this.add(c, 'oppTrigger');
+      if (c instanceof Intercept && c.revealed) this.add(c, 'oppTrigger');
+      else if (this.isKnown(c)) this.add(c, 'oppTrigger', 1, c.id, true);
       else {
         this.hiddenOppTrigger++;
         this.addHidden(c.id, 'oppTrigger');
@@ -219,7 +277,7 @@ export class ObservationBuilder {
     opp?.hand.forEach(c => {
       if (!this.isKnown(c)) return;
       this.knownOppHand++;
-      this.add(c, 'oppHandKnown');
+      this.add(c, 'oppHandKnown', 1, c.id, true);
     });
   }
 
@@ -242,7 +300,7 @@ export class ObservationBuilder {
     return [...ids];
   }
 
-  private add(card: Card, zone: Zone, count: number = 1, key: string = card.id): number {
+  private add(card: Card, zone: Zone, count: number = 1, key: string = card.id, catalogOnly: boolean = false): number {
     const existing = this.index.get(key);
     if (existing !== undefined) return existing;
     if (this.eid.length >= MAX_ENTITIES) return -1;
@@ -250,7 +308,7 @@ export class ObservationBuilder {
     const row = vocab.get(card.catalogId) ?? UNKNOWN_CARD;
     this.eid.push(HOLDOUT.has(card.catalogId) ? UNKNOWN_CARD : row);
     this.fid.push(row);
-    this.ef.push(entityFeatures(card, zone, count));
+    this.ef.push(entityFeatures(card, zone, count, catalogOnly));
     this.index.set(key, i);
     return i;
   }
@@ -264,7 +322,7 @@ export class ObservationBuilder {
       else groups.set(c.catalogId, { card: c, count: 1 });
     }
     // 集約エンティティは個々のカードとは別物として、ゾーン×カード種類をキーにする
-    for (const [catalogId, { card, count }] of groups) this.add(card, zone, count, `${zone}:${catalogId}`);
+    for (const [catalogId, { card, count }] of groups) this.add(card, zone, count, `${zone}:${catalogId}`, true);
   }
 
   private addHidden(id: string, zone: Zone): void {
@@ -315,7 +373,7 @@ export class ObservationBuilder {
     const cref: number[] = [];
     const cref2: number[] = [];
     for (const c of candidates) {
-      const kind = oneHot(ACTION_KINDS.length, ACTION_KINDS.indexOf(c.kind));
+      const kind = oneHot(ACTION_KINDS.length, ACTION_KINDS.findIndex(k => k === c.kind));
       const opt = oneHot(MAX_OPTION_INDEX, c.optionIndex ?? -1);
       const isOpp = c.card && c.card.owner.id !== this.me.id ? 1 : 0;
       cf.push([...kind, ...opt, isOpp]);
