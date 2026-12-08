@@ -186,6 +186,39 @@ describe('マリガン', () => {
     expect(await mull([BLUE.dance, BLUE.haniwa, BLUE.odin, BLUE.tsuku])).toBe('mulliganRetry');
     expect(await mull([BLUE.levi, BLUE.rhada, BLUE.tsuku, BLUE.aion])).toBe('mulliganRetry');
   });
+
+  test('次点の手札は、ベストが来ないまま 7 回引き直すまでは引き直す。引き直せなくなればキープ', async () => {
+    await withBoard(async (req, me) => {
+      const agent = new BlueRoutineAgent();
+      const both: CandidateSpec[] = [{ kind: 'mulliganKeep' }, { kind: 'mulliganRetry' }];
+      const ask = async (ids: string[], specs: CandidateSpec[] = both): Promise<string | undefined> => {
+        me.hand = ids.map(id => make(me, id));
+        const r: DecisionRequest = { ...req, ctx: 'mulligan', specs, n: specs.length, kinds: specs.map(s => s.kind) };
+        return specs[(await agent.decide(r)).index]?.kind;
+      };
+      // 次点（求愛 ＋ マキガイさん）
+      const second = [BLUE.dance, BLUE.makigai, BLUE.levi, BLUE.rhada];
+      for (let i = 0; i < 7; i++) expect(await ask(second)).toBe('mulliganRetry');
+      expect(await ask(second)).toBe('mulliganKeep');
+      // 引き直せない時は何でもキープ
+      expect(await ask([BLUE.odin, BLUE.levi, BLUE.rhada, BLUE.aion], [{ kind: 'mulliganKeep' }])).toBe('mulliganKeep');
+      expect(agent.stats.mulligan).toBe(7);
+    });
+  });
+
+  test('試合では 10 回まで引き直せる（ルーチンはベストの手札が来るまで引き直す）', async () => {
+    const agent = new BlueRoutineAgent();
+    const opp = pool[0];
+    if (!opp) throw new Error('deck pool is empty');
+    let most = 0;
+    for (let i = 0; i < 4; i++) {
+      const before = agent.stats.mulligan;
+      await runGame([BLUE_MONO_DECK, opp], [agent, new GreedyAgent()]);
+      most = Math.max(most, agent.stats.mulligan - before);
+    }
+    expect(most).toBeLessThanOrEqual(10);
+    expect(agent.stats.mulligan).toBeGreaterThan(0);
+  });
 });
 
 describe('ターン内の展開の探索', () => {
@@ -248,6 +281,54 @@ describe('ターン内の展開の探索', () => {
 });
 
 describe('メインフェイズの判断', () => {
+  test('CP 0 で、使える手札を軽減に置いてまで 1CP のユニットは出さない', async () => {
+    await withBoard(async (req, me) => {
+      me.hand = [make(me, BLUE.makigai), make(me, BLUE.yayoi), make(me, BLUE.stella), make(me, BLUE.haniwa)];
+      me.trigger = [];
+      me.field = [];
+      me.cp.current = 0;
+      expect(planBlueTurn(req.core, me).moves).toEqual([]);
+      const spec = await decideMain(new BlueRoutineAgent(), req, me);
+      expect(spec?.kind).not.toBe('triggerSet');
+    });
+  });
+
+  test('手札で腐っているレヴィアタンなら、軽減にしてマキガイさんで引く（捨札にも行く）', async () => {
+    await withBoard((req, me) => {
+      me.hand = [make(me, BLUE.makigai), make(me, BLUE.levi), make(me, BLUE.yayoi)];
+      me.trigger = [];
+      me.field = [];
+      me.cp.current = 0;
+      const moves = planBlueTurn(req.core, me).moves;
+      expect(moves.map(m => blueRoleOf(m.card))).toEqual(['makigai']);
+      expect(moves[0]?.spare && blueRoleOf(moves[0].spare)).toBe('levi');
+    });
+  });
+
+  test('デッキに楽園が残っていれば、ヴォジャノーイは軽減にも使わず温存する', async () => {
+    await withBoard((req, me) => {
+      const vody = make(me, BLUE.vody);
+      me.hand = [make(me, BLUE.yayoi), vody];
+      me.trigger = [];
+      me.field = [];
+      me.cp.current = 1;
+      expect(me.deck.some(c => blueRoleOf(c) === 'paradise')).toBe(true);
+      const moves = planBlueTurn(req.core, me).moves;
+      expect(moves.some(m => m.card === vody || m.spare === vody)).toBe(false);
+    });
+  });
+
+  test('楽園が無ければ、ヴォジャノーイを理由なく出さない', async () => {
+    await withBoard((req, me) => {
+      me.hand = [make(me, BLUE.vody)];
+      me.trigger = [];
+      me.field = [];
+      me.opponent.field = [];
+      me.cp.current = 3;
+      expect(planBlueTurn(req.core, me).moves).toEqual([]);
+    });
+  });
+
   test('青ユニットを出す前に、求愛をトリガーゾーンに置く（サーチしてからドロー）', async () => {
     await withBoard(async (req, me) => {
       me.hand = [make(me, BLUE.makigai), make(me, BLUE.dance)];

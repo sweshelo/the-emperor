@@ -110,7 +110,7 @@ async function runGameUnsafe(
 ): Promise<GameRecord> {
   const maxActionsPerTurn = opts.maxActionsPerTurn ?? 30;
   const maxTotalActions = opts.maxTotalActions ?? 1500;
-  const maxMulligans = opts.maxMulligans ?? 2;
+  const maxMulligans = opts.maxMulligans ?? 10;
   const stallTimeoutMs = opts.stallTimeoutMs ?? 20000;
   const gameId = opts.gameId ?? crypto.randomUUID();
 

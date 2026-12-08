@@ -36,6 +36,8 @@ const BLUE_COLOR = 3;
 export const LEVI_TRASH = 20;
 /** オーディン・マスティマ以外のオーバーライドをする、デッキの残りの下限 */
 const OVERRIDE_DECK_GUARD = 12;
+/** マリガンでベストの手札が来ない時に、次点で妥協するまでの引き直しの回数 */
+const MULLIGAN_SETTLE = 7;
 
 /** カードID */
 export const BLUE = {
@@ -162,6 +164,8 @@ export interface BlueRoutineStats {
   discard: number;
   /** ターン終了時に、相手のターンにレヴィアタンが湧く条件がそろっていた回数 */
   leviReady: number;
+  /** マリガンで引き直した回数 */
+  mulligan: number;
 }
 
 export const emptyBlueStats = (): BlueRoutineStats => ({
@@ -184,6 +188,7 @@ export const emptyBlueStats = (): BlueRoutineStats => ({
   withdraw: 0,
   discard: 0,
   leviReady: 0,
+  mulligan: 0,
 });
 
 // ---------------- デッキ・捨札の計算（§2） ----------------
@@ -196,6 +201,8 @@ export interface BlueCount {
   triggerDeck: number;
   /** デッキのインターセプト（求愛） */
   interceptDeck: number;
+  /** デッキの海底の楽園 */
+  paradiseDeck: number;
   makigaiDeck: number;
   oceanDeck: number;
   blueUnitDeck: number;
@@ -212,6 +219,7 @@ export function countBlue(me: Player): BlueCount {
     bigDeck: deck.filter(c => c instanceof Unit && c.catalog.cost >= 7).length,
     triggerDeck: deck.filter(c => c.catalog.type === 'trigger').length,
     interceptDeck: deck.filter(c => c.catalog.type === 'intercept').length,
+    paradiseDeck: deck.filter(c => blueRoleOf(c) === 'paradise').length,
     makigaiDeck: deck.filter(c => blueRoleOf(c) === 'makigai').length,
     oceanDeck: deck.filter(c => isOcean(c) && isUnitCard(c)).length,
     blueUnitDeck: deck.filter(c => isBlue(c) && isUnitCard(c)).length,
@@ -265,7 +273,8 @@ export function fodderScore(card: Card, me: Player, dc: BlueCount): number {
     case 'haniwa':
       return same >= 2 ? 47 : 18;
     case 'vody':
-      return same >= 2 ? 46 : 16;
+      // デッキに楽園が残っているなら、楽園で 2 枚引く時のために温存する
+      return same >= 2 ? 46 : dc.paradiseDeck > 0 ? 9 : 16;
     case 'yayoi':
       return same >= 2 ? 41 : 12;
     case 'stella':
@@ -300,6 +309,14 @@ const W = {
   leviReady: 1.0,
   /** 相手の手札を 1 枚捨てさせる */
   handHit: 0.6,
+  /** トリガーゾーンに残った軽減 1 枚（次のターンに使える） */
+  mitLeft: 0.25,
+  /** 楽園が反応しないのにヴォジャノーイを出す */
+  vodyIdle: 0.3,
+  /** デッキに楽園が残っている時の、ヴォジャノーイを温存する価値（楽園と組めば 2 枚引ける） */
+  vodyHold: 0.3,
+  /** 手札を軽減に置く（手札が 1 枚減る。カード自体の価値は KEEP で別に数える） */
+  spare: 0.4,
 } as const;
 
 /** 手札に残しておく価値（使うとその分を引く） */
@@ -311,6 +328,11 @@ const KEEP: Partial<Record<BlueRole, number>> = {
   rhada: 0.35,
   yayoi: 0.15,
   stella: 0.15,
+  // 1CP で相手の手札を削れる
+  haniwa: 0.3,
+  // 楽園・求愛・進化元のための札。理由なく出さない
+  vody: 0.25,
+  makigai: 0.2,
 };
 
 interface SimOpp {
@@ -365,6 +387,15 @@ interface PlanCtx {
   canOverride: boolean;
   /** 次のターンの開始時に引く枚数（デッキに残しておきたい枚数） */
   reserve: number;
+  /** デッキの楽園 */
+  paradiseDeck: number;
+}
+
+/** 手札に残しておく価値 */
+function keepValue(card: Card): number {
+  const role = blueRoleOf(card);
+  if (!role) return 0.05;
+  return KEEP[role] ?? 0.08;
 }
 
 const killValue = (o: SimOpp): number => 1 + Math.min(o.cost, 7) * 0.15 + (o.lv >= 3 ? 0.3 : 0);
@@ -457,20 +488,22 @@ function simPlay(src: SimState, move: BluePlanMove, ctx: PlanCtx, me: Player, dc
     s.mit--;
     s.blueTrash++;
   } else if (cost > s.cp && cost - 1 <= s.cp) {
+    // 手札から軽減を置く：手札が 1 枚減るので、出す価値がそれを上回る時だけ（理由なく軽減してまで出さない）
     const spare = move.spare;
     if (!spare || !s.hand.includes(spare)) return undefined;
     s.hand = s.hand.filter(c => c !== spare);
     s.handN--;
     s.blueTrash++;
-    const sr = blueRoleOf(spare);
-    s.score -= (sr ? (KEEP[sr] ?? 0.08) : 0.05);
+    s.score -= W.spare + keepValue(spare);
     cost -= 1;
   }
   if (cost > s.cp) return undefined;
   s.cp -= cost;
   s.hand = s.hand.filter(c => c !== card);
   s.handN--;
-  s.score -= role ? (KEEP[role] ?? 0.08) : 0.08;
+  s.score -= keepValue(card);
+  // 楽園がゾーンに無いまま、デッキに楽園が残っているヴォジャノーイを出す（温存した方が良い）
+  if (role === 'vody' && s.paradise === 0 && ctx.paradiseDeck > 0) s.score -= W.vodyHold;
 
   // Lv（オーディン・マスティマは重ねた後の Lv で数える）
   let lv = card.lv;
@@ -570,7 +603,7 @@ function simPlay(src: SimState, move: BluePlanMove, ctx: PlanCtx, me: Player, dc
   if (s.paradise > 0 && isOcean(card)) {
     simDraw(s, s.paradise * 2, ctx);
     s.paradise = 0;
-  }
+  } else if (role === 'vody' && lv < 3) s.score -= W.vodyIdle;
   // インターセプト：求愛（青ユニットが出た → トリガーを 1 枚）
   if (s.dance > 0 && isBlue(card) && s.triggerDeck > 0 && s.handN < MAX_HAND) {
     s.dance--;
@@ -601,6 +634,8 @@ function simMoves(s: SimState, me: Player, dc: BlueCount): BluePlanMove[] {
 function simTerminal(s: SimState, start: SimState, ctx: PlanCtx): number {
   let v = s.score + bodyValue(s.field) - bodyValue(start.field);
   v += (s.blueTrash - start.blueTrash) * W.trash;
+  // 使わずに残った軽減は次のターンに使える（1CP のユニットで自動的に使ってしまう手を避ける）
+  v += (s.mit - start.mit) * W.mitLeft;
   if (ctx.leviTrash > 0 && start.blueTrash < LEVI_TRASH && s.blueTrash >= LEVI_TRASH) v += W.leviReady;
   return v;
 }
@@ -677,6 +712,7 @@ export function planBlueTurn(
   const ctx: PlanCtx = {
     round: core.round,
     leviTrash: dc.leviTrash,
+    paradiseDeck: dc.paradiseDeck,
     canOverride: dc.deck > 0,
     reserve: core.room.rule.system.draw.top,
   };
@@ -700,6 +736,8 @@ export class BlueRoutineAgent implements Agent {
   private recoverTarget: Card | undefined;
   /** このターンのターン終了の判定で数えた（leviReady を 1 ターン 1 回にする） */
   private leviCounted = false;
+  /** この試合で引き直した回数 */
+  private mulligans = 0;
 
   constructor(
     personality: BluePersonality = STRICT_BLUE_PERSONALITY,
@@ -713,6 +751,7 @@ export class BlueRoutineAgent implements Agent {
       this.lastGame = req.gameId;
       this.stats.games++;
       this.turnKey = '';
+      this.mulligans = 0;
     }
     const me = req.core.players.find(p => p.id === req.playerId);
     if (!me) return { index: 0 };
@@ -758,15 +797,23 @@ export class BlueRoutineAgent implements Agent {
     const keep = req.specs.findIndex(s => s.kind === 'mulliganKeep');
     const retry = req.specs.findIndex(s => s.kind === 'mulliganRetry');
     if (retry < 0) return keep;
+    const tries = this.mulligans;
+    this.mulligans++;
     const has = (r: BlueRole): boolean => me.hand.some(c => blueRoleOf(c) === r);
     // オーディン・マスティマは返す
-    if (has('odin') || has('mastima')) return retry;
+    if (has('odin') || has('mastima')) {
+      this.stats.mulligan++;
+      return retry;
+    }
     // ベスト：求愛＋はにわ、トリガー＋（ステラ or ヴォジャノーイ）
     const trigger = has('tetra') || has('paradise');
     if ((has('dance') && has('haniwa')) || (trigger && (has('stella') || has('vody')))) return keep;
-    // 次点：求愛・トリガーのどれか ＋ コスト 2 以下の青ユニット
+    // 次点：求愛・トリガーのどれか ＋ コスト 2 以下の青ユニット。ベストが来ないまま何度も引き直した時だけ妥協する
+    // （ベストは 1 回あたり約 18%。7 回引き直せば 8 回の手札のうち 1 回は来る見込みが約 79%）
     const cheap = me.hand.some(c => isBlue(c) && isUnitCard(c) && !(c instanceof Evolve) && c.catalog.cost <= 2);
-    return (trigger || has('dance')) && cheap ? keep : retry;
+    if (tries >= MULLIGAN_SETTLE && (trigger || has('dance')) && cheap) return keep;
+    this.stats.mulligan++;
+    return retry;
   }
 
   // ---------------- メインフェイズ（§3） ----------------

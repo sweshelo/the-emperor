@@ -138,7 +138,7 @@ async function main(): Promise<void> {
       displayMs: Number(args['display-ms']),
       quietMs: Number(args['quiet-ms']),
       maxActionsPerTurn: 30,
-      maxMulligans: 2,
+      maxMulligans: 10,
     },
     send,
     agent
