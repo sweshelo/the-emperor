@@ -137,6 +137,91 @@ function pickDamageTarget(targets: Unit[], dmg: number): Unit | undefined {
   return (killable.length ? killable : pool).sort(byBP)[0];
 }
 
+/** ブロックの評価に使うユニットの要約 */
+export interface BattleUnit {
+  id: string;
+  bp: number;
+  /** 失った・倒した時の価値 */
+  value: number;
+}
+
+/**
+ * 連続するアタックを、ブロック側が「勝てるブロック」だけをし、ライフが尽きる時だけ受け止めるとして進める。
+ * ブロックしたユニットは行動権を失わないので、勝ち残れば次のアタックもブロックできる。
+ * アタックは BP の高い順に来ると仮定する。score はブロック側から見た損得（倒した価値 − 失った価値 − 受けたダメージ）。
+ */
+export function simulateAttacks(
+  attackers: BattleUnit[],
+  blockers: BattleUnit[],
+  life: number
+): { hp: number; score: number; alive: BattleUnit[] } {
+  let score = 0;
+  let hp = life;
+  let alive = [...blockers];
+  for (const att of [...attackers].sort((a, b) => b.bp - a.bp)) {
+    if (hp <= 0) break;
+    const win = alive.filter(u => u.bp > att.bp).sort((a, b) => a.bp - b.bp)[0];
+    const chump = hp <= 1 ? [...alive].sort((a, b) => a.value - b.value)[0] : undefined;
+    const b = win ?? chump;
+    if (b) {
+      if (b.bp >= att.bp) score += att.value;
+      if (b.bp <= att.bp) {
+        score -= b.value;
+        alive = alive.filter(u => u.id !== b.id);
+      }
+      continue;
+    }
+    hp--;
+    score -= hp <= 2 ? 1.5 : 1;
+  }
+  return { hp, score, alive };
+}
+
+/**
+ * 相手ターンのブロック判断を、このターンの残りのアタックまで見て評価する（大きいほど良い）。
+ * - blocker: 今のアタックをブロックするユニット（undefined はブロックしない）
+ * - others: このあとアタックしてくる相手のユニット
+ */
+export function evaluateBlock(
+  blocker: BattleUnit | undefined,
+  attacker: BattleUnit,
+  mine: BattleUnit[],
+  others: BattleUnit[],
+  life: number
+): number {
+  let score = 0;
+  let hp = life;
+  let alive = [...mine];
+  if (blocker) {
+    if (blocker.bp >= attacker.bp) score += attacker.value;
+    if (blocker.bp <= attacker.bp) {
+      score -= blocker.value;
+      alive = alive.filter(u => u.id !== blocker.id);
+    }
+  } else {
+    hp--;
+    score -= hp <= 2 ? 1.5 : 1;
+  }
+  const rest = simulateAttacks(others, alive, hp);
+  score += rest.score;
+  if (rest.hp <= 0) score -= 1000;
+  return score;
+}
+
+/** ブロック・反撃の評価に使うユニットの価値（コスト・進化・複製を考える） */
+const unitValue = (u: Unit): number => 0.6 + 0.1 * (u.catalog.cost + (u instanceof Evolve ? 3 : 0) - (u.isCopy ? 1 : 0));
+const toBattle = (u: Unit): BattleUnit => ({ id: u.id, bp: u.currentBP, value: unitValue(u) });
+/** 相手の次のターンにアタックできるか（【攻撃禁止】【呪縛】・ウィルスは除く） */
+const canAttackNextTurn = (u: Unit): boolean =>
+  !u.hasKeyword('攻撃禁止') && !u.hasKeyword('呪縛') && !(u.catalog.species?.includes('ウィルス') ?? false);
+
+/** 1 ターンの中で順に実行する行動（行動指針ブロック） */
+interface PlanStep {
+  kind: 'triggerSet' | 'drive' | 'evolve';
+  /** 手札のカードのインスタンス ID */
+  cardId: string;
+}
+
 export class RoutineAgent implements Agent {
   readonly name = 'routine';
   readonly record = false;
@@ -151,6 +236,8 @@ export class RoutineAgent implements Agent {
   private sacrificeArmed = '';
   /** アスモデウスで焼き払うと決めたターン */
   private asmoKey = '';
+  /** このターンに順に実行する行動（行動指針ブロック） */
+  private plan: { key: string; steps: PlanStep[] } = { key: '', steps: [] };
   private lastGame = '';
 
   constructor(
@@ -277,6 +364,16 @@ export class RoutineAgent implements Agent {
       this.sacrificeKey = '';
     }
 
+    // ①''' 行動指針ブロック：軽減を使ってリリスを出す手順を立て、順に実行する
+    if (this.plan.key !== key && !onField(RED.lilith)) {
+      const steps = this.planLilith(me);
+      if (steps) this.plan = { key, steps };
+    }
+    if (this.plan.key === key) {
+      const i = this.planStep(req);
+      if (i >= 0) return i;
+    }
+
     // ② 進化元が足りない：カブト姫（なければ安いユニット）
     const hasEvolveCard = inHand(RED.lilith) || inHand(RED.ra);
     const hasBase = field.some(u => baseScore(u) >= 0);
@@ -294,7 +391,8 @@ export class RoutineAgent implements Agent {
     // ③ リリス（トリガーゾーンの空きが 2 枠以上）
     const lilithEvolve = bestEvolve(RED.lilith);
     if (lilithEvolve >= 0 && !onField(RED.lilith)) {
-      if (triggerFree >= 2) {
+      // 軽減に使うカードは召喚と同時にトリガーゾーンから出るので、空きに数える
+      if (triggerFree + (mitigations > 0 ? 1 : 0) >= 2) {
         this.stats.lilith++;
         return lilithEvolve;
       }
@@ -316,7 +414,9 @@ export class RoutineAgent implements Agent {
     const raEvolve = bestEvolve(RED.ra);
     if (raEvolve >= 0 && oppField.length > 0) {
       const target = this.raTarget(me, oppField);
-      if (target.killable || this.rng() >= this.personality.raConserve) {
+      // 反撃でライフが危ない時は、温存せずにアタッカーを減らす
+      const danger = this.counterHp(me, new Set()) <= 2;
+      if (target.killable || danger || this.rng() >= this.personality.raConserve) {
         this.stats.ra++;
         return raEvolve;
       }
@@ -330,7 +430,7 @@ export class RoutineAgent implements Agent {
     const lilith = field.find(u => idOf(u) === RED.lilith && canAttackNow(u));
     if (lilith) {
       const i = attackOf(lilith);
-      if (i >= 0 && this.attackIsSafe(lilith, oppBlockers, 3000)) return i;
+      if (i >= 0 && this.attackIsSafe(lilith, oppBlockers, 3000) && this.attackKeepsSafe(me, lilith)) return i;
     }
 
     // ⑦ 突破・除去
@@ -385,7 +485,7 @@ export class RoutineAgent implements Agent {
       const i = attackOf(u);
       if (i < 0) continue;
       const dmg = idOf(u) === RED.lilith ? 3000 : 0;
-      if (this.attackIsSafe(u, oppBlockers, dmg)) return i;
+      if (this.attackIsSafe(u, oppBlockers, dmg) && this.attackKeepsSafe(me, u)) return i;
     }
 
     // ⑫ トリガーゾーン
@@ -443,6 +543,38 @@ export class RoutineAgent implements Agent {
     const top = cands.sort(by)[0];
     if (top && kali) return { target: top, killable: true };
     return { target: cands.sort((a, b) => a.currentBP - b.currentBP)[0], killable: false };
+  }
+
+  /**
+   * 相手の次のターンの反撃を受けた後のライフ。exhausted はこのターンにアタックして行動権を失う自分のユニット。
+   * アタック済みのユニットは相手のターンにブロックできない。
+   */
+  private counterHp(me: Player, exhausted: Set<string>): number {
+    const attackers = units(me.opponent.field).filter(canAttackNextTurn).map(toBattle);
+    const blockers = units(me.field)
+      .filter(u => u.active && !u.hasKeyword('防御禁止') && !exhausted.has(u.id))
+      .map(toBattle);
+    return simulateAttacks(attackers, blockers, me.life.current).hp;
+  }
+
+  /** このターンのアタックで相手のライフを削り切れる見込み（ブロッカーがおらず、アタッカー数がライフ以上） */
+  private lethalNow(me: Player): boolean {
+    const oppBlockers = units(me.opponent.field).filter(canBlock).length;
+    const attackers = units(me.field).filter(canAttackNow).length;
+    return oppBlockers === 0 && attackers >= me.opponent.life.current;
+  }
+
+  /**
+   * ブロッカーを残すべきか：このアタックで反撃のダメージが増え、ライフが 1 以下まで落ちるならアタックしない。
+   * もともと助からない盤面（残しても 1 以下）では止めない。
+   */
+  private attackKeepsSafe(me: Player, unit: Unit): boolean {
+    if (this.lethalNow(me)) return true;
+    const spent = new Set(units(me.field).filter(u => !u.active).map(u => u.id));
+    const keep = this.counterHp(me, spent);
+    spent.add(unit.id);
+    const go = this.counterHp(me, spent);
+    return go >= 2 || go >= keep;
   }
 
   /** ブロックされても負けないアタックか。dmg はアタック時に相手 1 体へ与えるダメージ */
@@ -656,6 +788,110 @@ export class RoutineAgent implements Agent {
     return specs.findIndex(s => s.kind === 'drive' && idOf(s.card) === RED.asmodeus);
   }
 
+  // ---------------- 行動指針ブロック（リリス） ----------------
+
+  /**
+   * 軽減を使ってこのターンにリリスを出す手順を立てる。例: [軽減をセット, 進化元を出す, 軽減をセット, 進化させる]
+   * 軽減は赤ユニットを出すたびに自動で使われるので、使いたいドライブの直前にセットする。
+   * リリスの登場時効果を活かすため、出した後のトリガーゾーンの空きが 2 枠以上になる手順だけを選ぶ。
+   */
+  private planLilith(me: Player): PlanStep[] | undefined {
+    const lilith = me.hand.find(c => idOf(c) === RED.lilith);
+    if (!lilith) return undefined;
+    const field = units(me.field);
+    const hasBase = field.some(u => baseScore(u) >= 0);
+    const mits0 = me.trigger.filter(c => isRed(c) && isUnitCard(c)).length;
+    const free0 = MAX_TRIGGER - me.trigger.length;
+
+    // 軽減に回してよいカード（要らない順）
+    const penalty: Record<string, number> = {
+      [RED.lilith]: 1, [RED.flamey]: 1, [RED.astaroth]: 2, [RED.asmodeus]: 3, [RED.heatDragon]: 3,
+      [RED.wiener]: 3, [RED.kabuto]: 3, [RED.ra]: 4, [RED.kali]: 6, [RED.feria]: 7,
+    };
+    const spares = (exclude: string[]): Card[] =>
+      me.hand
+        .filter(c => c.id !== lilith.id && !exclude.includes(c.id) && isRed(c) && isUnitCard(c))
+        .sort((a, b) => (penalty[idOf(a)] ?? 5) - (penalty[idOf(b)] ?? 5));
+
+    const baseOptions: (Card | undefined)[] = hasBase
+      ? [undefined]
+      : field.length < MAX_FIELD
+        ? [RED.kabuto, RED.wiener, RED.heatDragon, RED.flamey].flatMap(id => {
+            const c = me.hand.find(h => idOf(h) === id);
+            return c ? [c] : [];
+          })
+        : [];
+    let best: { steps: PlanStep[]; sets: number } | undefined;
+    for (const base of baseOptions) {
+      if (!hasBase && !base) continue;
+      for (const setBeforeBase of base ? [false, true] : [false]) {
+        for (const setBeforeLilith of [false, true]) {
+          const pool = spares(base ? [base.id] : []);
+          let m = mits0;
+          let free = free0;
+          let cp = me.cp.current;
+          let sets = 0;
+          const steps: PlanStep[] = [];
+          const set = (): boolean => {
+            const card = pool.shift();
+            if (!card || free <= 0) return false;
+            steps.push({ kind: 'triggerSet', cardId: card.id });
+            m++;
+            free--;
+            sets++;
+            return true;
+          };
+          const pay = (cost: number): void => {
+            if (m > 0 && cost > 0) {
+              m--;
+              free++;
+              cp -= cost - 1;
+            } else cp -= cost;
+          };
+          if (base) {
+            if (setBeforeBase && !set()) continue;
+            pay(base.catalog.cost);
+            steps.push({ kind: 'drive', cardId: base.id });
+          }
+          if (setBeforeLilith && !set()) continue;
+          pay(lilith.catalog.cost);
+          steps.push({ kind: 'evolve', cardId: lilith.id });
+          if (cp < 0 || free < 2) continue;
+          if (!best || sets < best.sets) best = { steps, sets };
+        }
+      }
+    }
+    return best?.steps;
+  }
+
+  /** 行動指針ブロックの次の一手。候補に無ければ（盤面が変わった等）手順を捨てる */
+  private planStep(req: DecisionRequest): number {
+    const step = this.plan.steps[0];
+    if (!step) return -1;
+    let index = -1;
+    if (step.kind === 'evolve') {
+      let bestScore = -Infinity;
+      req.specs.forEach((s, i) => {
+        if (s.kind !== 'evolve' || s.card?.id !== step.cardId || !(s.card2 instanceof Unit)) return;
+        const sc = baseScore(s.card2);
+        if (sc >= 0 && sc > bestScore) {
+          bestScore = sc;
+          index = i;
+        }
+      });
+      if (index >= 0) this.stats.lilith++;
+    } else {
+      index = req.specs.findIndex(s => s.kind === step.kind && s.card?.id === step.cardId);
+    }
+    if (index < 0) {
+      // このターンは立て直さない（同じ手順を繰り返して、軽減ばかりセットするのを防ぐ）
+      this.plan.steps = [];
+      return -1;
+    }
+    this.plan.steps.shift();
+    return index;
+  }
+
   // ---------------- キルコンボ ----------------
 
   /** フェリア → 赤ユニットを並べる → カーリー → 全員アタック で、ライフを削り切れるか */
@@ -702,7 +938,10 @@ export class RoutineAgent implements Agent {
     if (cp < 0) return false;
     const others = field.filter(u => idOf(u) !== RED.feria && isRed(u) && !u.hasKeyword('攻撃禁止') && (u.active || u.hasKeyword('行動制限'))).length;
     const dmg = 2 + extras + 1 + others;
-    return dmg >= me.opponent.life.current || dmg >= this.personality.comboMinDamage;
+    if (dmg >= me.opponent.life.current) return true;
+    if (dmg < this.personality.comboMinDamage) return false;
+    // 決着しないコンボは全員の行動権を使うので、反撃で負けるならしない
+    return this.counterHp(me, new Set(field.map(u => u.id))) >= 2;
   }
 
   private comboStep(req: DecisionRequest, me: Player): number {
@@ -739,21 +978,25 @@ export class RoutineAgent implements Agent {
   private block(req: DecisionRequest, me: Player): number {
     const pass = req.specs.findIndex(s => s.kind === 'pass');
     const attacker = req.prompt.source instanceof Unit ? req.prompt.source : undefined;
-    const aBP = attacker?.currentBP ?? 0;
-    const value = (u: Unit): number => u.catalog.cost + (u instanceof Evolve ? 3 : 0) + (u.isCopy ? -1 : 0);
     const cands = req.specs.flatMap((s, i) => (s.kind === 'pick' && s.card instanceof Unit ? [{ i, u: s.card }] : []));
-    // 勝てるブロック：一番安いもの
-    const winners = cands.filter(c => c.u.currentBP > aBP).sort((a, b) => value(a.u) - value(b.u));
-    if (winners[0]) return winners[0].i;
-    // 相打ち：相手の方が高価なら
-    const trades = cands.filter(c => c.u.currentBP === aBP && attacker && value(c.u) < value(attacker));
-    if (trades[0]) return trades[0].i;
-    // ライフが危ない時は一番安いユニットで受ける
-    if (me.life.current <= 2) {
-      const chump = [...cands].sort((a, b) => value(a.u) - value(b.u))[0];
-      if (chump) return chump.i;
+    if (!attacker || cands.length === 0) return pass >= 0 ? pass : 0;
+    const bu = toBattle;
+    // このあとアタックしてきそうな相手（行動権があり、アタックできる）
+    const others = units(me.opponent.field)
+      .filter(u => u.id !== attacker.id && canAttackNow(u))
+      .map(bu);
+    const mine = units(me.field).filter(canBlock).map(bu);
+    const life = me.life.current;
+    let best = pass >= 0 ? pass : cands[0]?.i ?? 0;
+    let bestScore = pass >= 0 ? evaluateBlock(undefined, bu(attacker), mine, others, life) : -Infinity;
+    for (const c of cands) {
+      const sc = evaluateBlock(bu(c.u), bu(attacker), mine, others, life);
+      if (sc > bestScore + 1e-9) {
+        bestScore = sc;
+        best = c.i;
+      }
     }
-    return pass >= 0 ? pass : 0;
+    return best;
   }
 
   private intercept(req: DecisionRequest, me: Player): number {
@@ -782,7 +1025,15 @@ export class RoutineAgent implements Agent {
     if (theirs.length > 0 && mine.length === 0) {
       const targets = theirs.map(c => c.u);
       if (sid === RED.ra) return indexOf(this.raTarget(me, targets).target ?? pickDamageTarget(targets, oppCount * 2000));
-      if (sid === RED.lilith) return indexOf(pickDamageTarget(targets, 3000));
+      if (sid === RED.lilith) {
+        // アタック時の 3000 ダメージ：リリスをブロックで倒せる相手がいれば、それを削って安全にする
+        // （attackIsSafe と同じ考え方。ここがずれると相打ちのアタックになる）
+        const lilith = source instanceof Unit ? source : undefined;
+        const threats = lilith ? targets.filter(u => canBlock(u) && u.currentBP >= lilith.currentBP) : [];
+        const top = threats.sort((a, b) => b.currentBP - a.currentBP)[0];
+        if (lilith && top && top.currentBP - 3000 < lilith.currentBP) return indexOf(top);
+        return indexOf(pickDamageTarget(targets, 3000));
+      }
       if (sid === RED.kabuto) return indexOf(pickDamageTarget(targets, 1000));
       // カーリーの起動・人身御供など：一番強いもの
       const strongest = [...targets].sort(
