@@ -57,7 +57,7 @@ const { values: args } = parseArgs({
     deck: { type: 'string', default: process.env.ML_DECKS },
     'deck-name': { type: 'string' },
     policy: { type: 'string', default: 'model' },
-    'think-ms': { type: 'string', default: '800' },
+    'think-ms': { type: 'string', default: '200' },
     'display-ms': { type: 'string', default: '1500' },
     'quiet-ms': { type: 'string', default: '300' },
     // マリガンは制限時間内なら何度でもできる。AI には制限を設けない（暴走の歯止めだけ）
