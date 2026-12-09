@@ -52,6 +52,27 @@ function loadLlmFeatures(dir: string): Map<string, CardTextFeatures> {
   return out;
 }
 
+let llmCache: Map<string, CardTextFeatures> | undefined;
+const ruleCache = new Map<string, CardTextFeatures>();
+
+/**
+ * 1 枚のカードの構造化効果（LLM の出力を優先し、なければルールベースのパーサ）。
+ * 汎用ルーチンがカードの役割を読むのに使う。テキストのないカードは能力なし
+ */
+export function cardTextFeatures(id: string): CardTextFeatures {
+  llmCache ??= loadLlmFeatures(LLM_DIR);
+  const fromLlm = llmCache.get(id);
+  if (fromLlm) return fromLlm;
+  let f = ruleCache.get(id);
+  if (!f) {
+    const c = catalog.get(id);
+    const text = c?.ability ?? '';
+    f = text.trim() ? parseCardText(text, { type: c?.type }) : { abilities: [] };
+    ruleCache.set(id, f);
+  }
+  return f;
+}
+
 let cached: CardTable | undefined;
 
 export function buildCardTable(llmDir: string = LLM_DIR): CardTable {

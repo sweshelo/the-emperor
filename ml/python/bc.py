@@ -39,7 +39,7 @@ from coj_ml import checkpoint, evalsuite  # noqa: E402
 from coj_ml.cards import DEFAULT_CARDS, DEFAULT_EMB, load_card_tables  # noqa: E402
 from coj_ml.evalsuite import EvalSpec  # noqa: E402
 from coj_ml.model import Dims, PolicyValueNet, act, collate, model_device  # noqa: E402
-from coj_ml.selfplay import JSON_BACKEND, Episode, Worker, collect_demos  # noqa: E402
+from coj_ml.selfplay import JSON_BACKEND, Episode, Worker, collect_demos, respawn  # noqa: E402
 from train import resolve_device  # noqa: E402
 
 
@@ -152,7 +152,13 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=2, help="0 で CPU コア数-1")
     ap.add_argument("--games", type=int, default=8, help="1 ラウンド・1 ワーカーあたりのルーチン同士の試合数")
     ap.add_argument("--concurrency", type=int, default=8)
-    ap.add_argument("--pilots", default="", help="手本にするルーチン（カンマ区切り）。省略時は全部")
+    ap.add_argument("--respawn-every", type=int, default=10, help="このラウンドごとに Bun のワーカーを作り直す（長く動かすと遅くなるため）。0 で作り直さない")
+    ap.add_argument(
+        "--pilots",
+        default="",
+        help="手本にするルーチン（カンマ区切り）。`ルーチン@デッキ` でデッキも指定できる"
+        "（例 routine-generic@decks-2）。省略時はデッキの決まったルーチン全部（汎用ルーチンは含まない）",
+    )
     ap.add_argument("--strict", action="store_true", help="ルーチンの性格を固定する（既定は試合ごとに抽選して手本を多様にする）")
     ap.add_argument("--buffer", type=int, default=100_000, help="学習に使う手本の局面数の上限（古いものから捨てる）")
     ap.add_argument("--epochs", type=int, default=2, help="1 ラウンドでバッファ全体を学習する周回数")
@@ -198,7 +204,10 @@ def main() -> None:
     env = checkpoint.vocab_env(ck, out)
     os.environ.update(env)
     salt = int(time.time()) % 100000
-    workers = [Worker(seed=args.seed * 1000 + salt * 100 + i + 1, env=env) for i in range(args.workers)]
+    def worker_seed(i: int, gen: int = 0) -> int:
+        return args.seed * 1000 + salt * 100 + i + 1 + gen * 1_000_003
+
+    workers = [Worker(seed=worker_seed(i), env=env) for i in range(args.workers)]
     # 手本作り（CPU のワーカー）を別スレッドで走らせ、その間に学習（GPU）を進める。
     # 手本はルーチン同士の試合でモデルに依らないので、先に作っておいても結果は変わらない。
     # ワーカーを使う評価とは重ならないよう、評価するラウンドでは先読みしない
@@ -207,12 +216,13 @@ def main() -> None:
     try:
         w0 = workers[0]
         routines = evalsuite.routine_names(w0)
-        pilots = [p for p in args.pilots.split(",") if p] or list(routines)
+        pilots = [p for p in args.pilots.split(",") if p] or [r for r, d in routines.items() if d]
         for p in pilots:
-            if p not in routines:
-                raise SystemExit(f"--pilots に使えないルーチン: {p}（{', '.join(routines)}）")
+            if not evalsuite.is_pilot(p, routines):
+                raise SystemExit(f"--pilots に使えないルーチン: {p}（{', '.join(routines)}。`ルーチン@デッキ` も可）")
+        # 既定の評価: パイロットのデッキが規定のデッキならモデルも同じデッキ（ミラー）、プールならモデルもプールから
         specs = [EvalSpec.parse(s) for s in args.eval_opponents.split(",") if s.strip()] or [
-            EvalSpec(p, routines[p]) for p in pilots
+            EvalSpec(p, d if d in w0.named_decks else None) for p in pilots for d in [evalsuite.pilot_deck(p, routines)]
         ]
         evalsuite.validate(specs, w0)
         if ck and ck.get("dims") != w0.dims:
@@ -254,7 +264,16 @@ def main() -> None:
         infer_model = model if dev.type == "cpu" else copy.deepcopy(model).to("cpu")
         infer = lambda obs, greedy: act(infer_model, obs, greedy)  # noqa: E731
 
+        made = 0  # make_demos を呼んだ回数（ワーカーを作り直す間隔を数える）
+
         def make_demos() -> tuple[list[Sample], list[dict[str, Any]], float]:
+            nonlocal made
+            # 先読みのスレッドで呼ばれるが、評価のラウンドでは先読みしないので、評価とワーカーを取り合わない
+            if args.respawn_every > 0 and made > 0 and made % args.respawn_every == 0:
+                gen = made // args.respawn_every
+                respawn(workers, lambda i: worker_seed(i, gen), env)
+                print(f"workers: 作り直しました（{gen} 回目）", flush=True)
+            made += 1
             t = time.time()
             episodes, results = collect_demos(workers, args.games, pilots, strict=args.strict, concurrency=args.concurrency)
             return to_samples(episodes), results, time.time() - t

@@ -11,6 +11,7 @@ import os
 import queue
 import subprocess
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -145,6 +146,19 @@ class Worker:
             self.proc.wait(timeout=10)
         except Exception:
             self.proc.kill()
+
+
+def respawn(workers: list[Worker], seed_of: Callable[[int], int], env: dict[str, str] | None = None) -> None:
+    """全ワーカーを閉じて作り直し、同じリストの中身を入れ替える（リストを持っている側はそのまま使える）。
+
+    長く動かした Bun のワーカーは、1 判断あたりの CPU 時間とメモリが増えていく
+    （調査は ml/runs/overnight/notes.md）。作り直すと元の速さに戻る。
+    seed_of(i) は i 番目のワーカーの新しいシード。前と同じシードにすると同じ乱数列の試合を繰り返すので変えること。
+    """
+    for w in workers:
+        w.close()
+    with ThreadPoolExecutor(max_workers=max(1, len(workers))) as ex:
+        workers[:] = list(ex.map(lambda i: Worker(seed=seed_of(i), env=env), range(len(workers))))
 
 
 InferFn = Callable[[list[dict[str, Any]], list[bool]], list[dict[str, float]]]

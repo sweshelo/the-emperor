@@ -96,8 +96,12 @@ python3 ml/python/train.py --model-decks red,green --opponent mix --mix self,sel
 
 # 模倣学習: ルーチン同士の試合を手本に学習し、train.py と同じ形式のチェックポイントを作る
 python3 ml/python/bc.py --rounds 40 --workers 12 --games 8 --out ml/runs/bc-rg
-# 続けて PPO（幅・層数はチェックポイントから読む。--lr は再開時にも反映される）
+# 続けて PPO（幅・層数はチェックポイントから読む。--lr と --entropy-coef（既定 0.01）は再開時にも反映される）
 python3 ml/python/train.py --resume ml/runs/bc-rg/latest.pt --model-decks red,green --out ml/runs/ppo-rg ...
+# 汎用ルーチンの手本も混ぜる（`ルーチン@デッキ`。規定のデッキに近いものを外して split-decks.ts で手本用・評価用に分けたプール。docs/generic-routine.md）
+ML_DECKS=ml/data/decks-2-holdout.json python3 ml/python/bc.py --pilots routine-generic@decks-2-train,routine,routine-green,routine-hitomi,routine-blue \
+  --eval-opponents routine:red,routine-green:green,routine-hitomi:hitomi,routine-blue:blue,greedy,routine-generic@decks-2-holdout --out ml/runs/bc-generic-v2
+# bc.py・train.py は 10 ラウンド/反復ごとに Bun のワーカーを作り直す（長く動かすと遅くなるため。--respawn-every 0 で無効）
 
 # 規定のデッキでルーチンと戦わせた対戦表（ミラーのマスが腕前の比較。目標 50%）
 python3 ml/python/eval_suite.py --ckpt ml/runs/ppo-rg/latest.pt --games 50 --workers 4
@@ -132,10 +136,11 @@ python3 ml/python/analyze.py --ckpt ml/runs/exp1/latest.pt --games 4 --opponent 
 | `src/routine-green.ts` | `GreenRoutineAgent`：規定のデッキ（緑単・神風テトラかぐや）を規定のルーチンで回すルール型の相手。回し方は [docs/green-mono-routine.md](docs/green-mono-routine.md) |
 | `src/routine-hitomi.ts` | `HitomiRoutineAgent`：規定のデッキ（ヒトミデメテル・赤緑のアグロ）を規定のルーチンで回すルール型の相手。回し方は [docs/hitomi-demeter-routine.md](docs/hitomi-demeter-routine.md) |
 | `src/routine-blue.ts` | `BlueRoutineAgent`：規定のデッキ（青単・テトラ海洋）を規定のルーチンで回すルール型の相手。回し方は [docs/blue-mono-routine.md](docs/blue-mono-routine.md) |
+| `src/routine-generic.ts` / `src/card-roles.ts` | `GenericRoutineAgent`：どのデッキでも回す汎用ルーチン（模倣学習の手本の出発点）。カードの役割はカードテキストの構造化効果から読む。説明は [docs/generic-routine.md](docs/generic-routine.md) |
 | `src/routine-common.ts` | ルーチンのデッキに依らない部分（ブロック・アタック・リーサルの判断、ユニットを出す前のトリガーのセットと手札の空き、ダメージが通らない相手・ウィルスを対象にしない）。赤単・緑単・ヒトミデメテルから使う。説明は [docs/routine-common.md](docs/routine-common.md) |
 | `src/routine-bench.ts` | ルーチンと greedy を、デッキを固定したまま席を入れ替えて対戦させ、勝率を測る |
 | `src/worker.ts` | Python と JSONL で通信する自己対戦ワーカー。複数試合の推論要求をまとめてバッチ送信。`demo` コマンドでルーチン同士の手本を返す |
-| `src/named-decks.ts` | 名前で指定できる規定のデッキと、それを回すルーチンの対応。**新しい色のデッキとルーチンはここに足す** |
+| `src/named-decks.ts` | 名前で指定できる規定のデッキと、それを回すルーチンの対応。**新しい色のデッキとルーチンはここに足す**。パイロットは `ルーチン名[-strict][@デッキ]` で指定でき（`routine-generic@decks-2` など）、デッキは規定のデッキ・`pool`・`ml/data/<名前>.json` のプール |
 | `src/demo.ts` | `RecordingAgent`：ルーチンの判断を、モデルと同じ観測・候補の並びで記録する（モデルにない discard は除く） |
 | `python/bc.py` | 模倣学習。ルーチン同士の手本を集めながら方策・価値・補助課題を学習する |
 | `python/eval_suite.py` / `python/coj_ml/evalsuite.py` | 規定のデッキでルーチンと戦わせた対戦表（勝率と 95% 信頼区間） |

@@ -8,6 +8,8 @@
  *   routine-green / routine-green-strict は同じく規定の緑単（神風テトラかぐや）
  *   routine-hitomi / routine-hitomi-strict は規定のヒトミデメテル（赤緑のアグロ）
  *   routine-blue / routine-blue-strict は同じく規定の青単（テトラ海洋）
+ *   routine-generic は汎用ルーチン（デッキはプールから）。どのルーチンも `名前@デッキ` でデッキを指定できる
+ *   （例 routine-generic@red、routine-generic@decks-2/赤単。named-decks.ts の parsePilot）
  *   modelDecks: モデルの席のデッキを、この名前（named-decks.ts）から試合ごとに抽選する。省略・空ならプールから
  *   {"cmd":"demo","games":N,"concurrency":C,"pilots":["routine","routine-green"],"strict":false}
  *   … ルーチン同士を戦わせ、両方の席の判断を模倣学習の手本として返す（席ごとに pilots から抽選）
@@ -31,7 +33,7 @@ import { DIMS, VOCAB_IDS, missingFromCatalog, unknownToVocab, type Observation }
 import { runGame } from './game';
 import { GreedyAgent, RandomAgent, type Agent, type DecisionRequest, type DecisionResult } from './agents';
 import { generateDeckPool, loadDeckPool, type DeckList } from './decks';
-import { NAMED_DECKS, ROUTINES, findRoutine, namedDeck } from './named-decks';
+import { NAMED_DECKS, ROUTINES, deckSource, namedDeck, parsePilot } from './named-decks';
 import { RecordingAgent, emptyDemoStats } from './demo';
 import { POTENTIAL_FEATURES } from './potential';
 
@@ -133,26 +135,24 @@ interface DemoCommand {
   strict: boolean;
 }
 
-/** self / random / greedy、または named-decks.ts のルーチン名（`-strict` で性格を固定） */
+/** self / random / greedy、または named-decks.ts のパイロット（`ルーチン名[-strict][@デッキ]`） */
 type Opponent = string;
 const isOpponent = (v: unknown): v is Opponent =>
-  typeof v === 'string' &&
-  (v === 'self' || v === 'random' || v === 'greedy' || findRoutine(v.replace(/-strict$/, '')) !== undefined);
+  typeof v === 'string' && (v === 'self' || v === 'random' || v === 'greedy' || parsePilot(v) !== undefined);
 
-/** ベースラインの相手と、その相手が使うデッキ（undefined ならプールから） */
-function makeBaseline(opponent: Opponent): { agent: Agent; deck?: DeckList } | undefined {
+/** ベースラインの相手の作り方と、その相手が使うデッキ（undefined ならプールから） */
+async function makeBaseline(opponent: Opponent): Promise<{ agent: () => Agent; deck?: () => DeckList } | undefined> {
   switch (opponent) {
     case 'random':
-      return { agent: new RandomAgent() };
+      return { agent: () => new RandomAgent() };
     case 'greedy':
-      return { agent: new GreedyAgent() };
+      return { agent: () => new GreedyAgent() };
     case 'self':
       return undefined;
     default: {
-      const strict = opponent.endsWith('-strict');
-      const def = findRoutine(strict ? opponent.slice(0, -'-strict'.length) : opponent);
-      if (!def) throw new Error(`unknown opponent: ${opponent}`);
-      return { agent: def.make(strict), deck: namedDeck(def.deck) };
+      const pilot = parsePilot(opponent);
+      if (!pilot) throw new Error(`unknown opponent: ${opponent}`);
+      return { agent: () => pilot.def.make(pilot.strict), deck: await deckSource(pilot.deck, pool) };
     }
   }
 }
@@ -180,7 +180,8 @@ function parseDemo(v: Record<string, unknown>): DemoCommand {
   return {
     games: typeof v.games === 'number' ? v.games : 16,
     concurrency: typeof v.concurrency === 'number' ? v.concurrency : 16,
-    pilots: pilots.length > 0 ? pilots : ROUTINES.map(r => r.name),
+    // 省略時はデッキの決まったルーチン全部（汎用ルーチンは `routine-generic@デッキ` で明示する）
+    pilots: pilots.length > 0 ? pilots : ROUTINES.flatMap(r => (r.deck ? [r.name] : [])),
     strict: v.strict === true,
   };
 }
@@ -211,6 +212,7 @@ let gameCounter = 0;
 async function play(cmd: PlayCommand): Promise<void> {
   checkDeckNames(cmd.modelDecks);
   const modelDeck = (): DeckList => (cmd.modelDecks.length > 0 ? namedDeck(pickFrom(cmd.modelDecks)) : pickDeck());
+  const baseline = await makeBaseline(cmd.opponent);
   const t0 = performance.now();
   let started = 0;
   let running = 0;
@@ -220,12 +222,12 @@ async function play(cmd: PlayCommand): Promise<void> {
       const gid = `${ENV.seed}-${gameCounter++}`;
       // 対ベースライン時はモデルの席を交互にする
       const modelSeat = started % 2;
-      const baseline = makeBaseline(cmd.opponent);
+      const opponent = baseline?.agent();
       const seatAgent = (seat: number): Agent =>
-        baseline && seat !== modelSeat ? baseline.agent : new ModelAgent(bridge, seat, cmd.greedy);
+        opponent && seat !== modelSeat ? opponent : new ModelAgent(bridge, seat, cmd.greedy);
       const seatDeck = (seat: number): DeckList => {
         if (!baseline) return modelDeck();
-        if (seat !== modelSeat) return baseline.deck ?? pickDeck();
+        if (seat !== modelSeat) return baseline.deck?.() ?? pickDeck();
         return modelDeck();
       };
       const modelSeats = baseline ? [modelSeat] : [0, 1];
@@ -255,11 +257,15 @@ async function play(cmd: PlayCommand): Promise<void> {
 
 /** ルーチン同士の試合で、両方の席の判断を手本として返す */
 async function demo(cmd: DemoCommand): Promise<void> {
-  const defs = cmd.pilots.map(name => {
-    const def = findRoutine(name);
-    if (!def) throw new Error(`unknown pilot: ${name}（${ROUTINES.map(r => r.name).join(', ')}）`);
-    return def;
-  });
+  // 各パイロットのデッキは先に解決する（ファイルのプールの読み込み・名前の誤りをここで止める）。
+  // strict はパイロット側の -strict か、コマンドの strict
+  const defs = await Promise.all(
+    cmd.pilots.map(async name => {
+      const p = parsePilot(name);
+      if (!p) throw new Error(`unknown pilot: ${name}（${ROUTINES.map(r => r.name).join(', ')}）`);
+      return { label: p.label, make: () => p.def.make(p.strict || cmd.strict), deck: await deckSource(p.deck, pool) };
+    })
+  );
   const t0 = performance.now();
   let started = 0;
   const lane = async (): Promise<void> => {
@@ -267,11 +273,11 @@ async function demo(cmd: DemoCommand): Promise<void> {
       started++;
       const gid = `${ENV.seed}-demo-${gameCounter++}`;
       const pilots = [pickFrom(defs), pickFrom(defs)];
-      const agents = pilots.map(p => new RecordingAgent(p.make(cmd.strict)));
+      const agents = pilots.map(p => new RecordingAgent(p.make()));
       const [a0, a1] = agents;
       const [p0, p1] = pilots;
       if (!a0 || !a1 || !p0 || !p1) throw new Error('unreachable');
-      const rec = await runGame([namedDeck(p0.deck), namedDeck(p1.deck)], [a0, a1], { gameId: gid });
+      const rec = await runGame([p0.deck(), p1.deck()], [a0, a1], { gameId: gid });
       const stats = emptyDemoStats();
       for (const a of agents) {
         stats.recorded += a.stats.recorded;
@@ -286,7 +292,7 @@ async function demo(cmd: DemoCommand): Promise<void> {
         error: rec.error,
         turns: rec.turns,
         decks: rec.decks,
-        pilots: pilots.map(p => p.name),
+        pilots: pilots.map(p => p.label),
         firstPlayer: rec.firstPlayer,
         // 異常終了の試合は勝敗が当てにならないので手本を送らない
         seats: rec.error ? [] : agents.map(a => ({ steps: a.steps })),
@@ -322,7 +328,7 @@ send({
   decks: pool.map(d => d.name),
   pfNames: POTENTIAL_FEATURES,
   namedDecks: Object.keys(NAMED_DECKS),
-  routines: ROUTINES.map(r => ({ name: r.name, deck: r.deck })),
+  routines: ROUTINES.map(r => ({ name: r.name, deck: r.deck ?? '' })),
 });
 
 let current: Promise<void> = Promise.resolve();

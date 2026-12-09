@@ -1,0 +1,111 @@
+/**
+ * カードの役割（デッキに依らない）。汎用ルーチン（routine-generic.ts）が使う。
+ *
+ * 専用ルーチンはカード名ごとの役割表（ROLE_BY_NAME など）を手で書いているが、汎用ルーチンは
+ * カードテキストの構造化効果（card-features.ts の cardTextFeatures：LLM の出力、なければ規則のパーサ）から役割を読む。
+ * 読み違いはあり得る（LLM の効果の種類の一致率は約 88%）ので、役割は「どの段で優先するか」の目安にだけ使い、
+ * 対象の選び方はエンジンの状態（BP・キーワード）で判断する。
+ */
+import type { Card } from '@/package/core/class/card';
+import { cardTextFeatures } from './card-features';
+import type { AbilityFeatures, EffectKind, Timing } from './card-text';
+
+/** 相手のユニットを場から除く・弱らせる効果 */
+const REMOVAL: ReadonlySet<EffectKind> = new Set<EffectKind>(['destroy', 'bounce', 'banish', 'exile', 'damage', 'bpDown', 'deckReturn']);
+/** 相手のユニットの動きを止める効果（除去より弱い） */
+const DISABLE: ReadonlySet<EffectKind> = new Set<EffectKind>(['actionConsume', 'cantBlockOrAttack', 'levelDown', 'keywordRemove']);
+/** 自分の手札・手数が増える効果 */
+const CARD_GAIN: ReadonlySet<EffectKind> = new Set<EffectKind>(['draw', 'search', 'recycle', 'create']);
+/** 自分のユニットを強くする効果 */
+const BUFF: ReadonlySet<EffectKind> = new Set<EffectKind>(['bpUp', 'levelUp', 'keywordGrant', 'actionRecover']);
+
+export interface CardRole {
+  /** 相手のユニットを除去する（ダメージ・破壊・バウンス・BP 減少など） */
+  removal: boolean;
+  /** 除去の量（ダメージ・BP 減少の最大。破壊などは Infinity） */
+  removalAmount: number;
+  /** 除去が相手全体（every）に効く */
+  sweep: boolean;
+  /** 相手の行動権を奪う・アタックやブロックを禁じるなど */
+  disable: boolean;
+  /** 手札が増える枚数の目安 */
+  draws: number;
+  /** 自分のユニットを強くする */
+  buff: boolean;
+  /** 強化の量（BP） */
+  buffAmount: number;
+  /** 相手のライフを削る */
+  burn: boolean;
+  /** 自分のライフを回復する */
+  lifeGain: boolean;
+  /** 持ち主にとって不利な効果（代償など）を含む */
+  cost: boolean;
+  /** 出た時に自分のユニットも含めて場を流す（断罪のメフィストなど。不利な効果として読まれたもの） */
+  wipe: boolean;
+  /** 自分が受けるライフダメージ */
+  selfLifeDamage: number;
+  /** 効果のタイミング（どれか 1 つでも） */
+  timings: ReadonlySet<Timing>;
+  /** 構造化効果があるか（テキストなし・読めなかったカードは false） */
+  known: boolean;
+}
+
+const roleCache = new Map<string, CardRole>();
+
+const towardOpp = (a: AbilityFeatures): boolean => a.side === 'opp' || a.side === 'all';
+const towardMe = (a: AbilityFeatures): boolean => a.side === 'own' || a.side === 'self' || a.side === 'all';
+
+function buildRole(abilities: readonly AbilityFeatures[]): CardRole {
+  const role: CardRole = {
+    removal: false,
+    removalAmount: 0,
+    sweep: false,
+    disable: false,
+    draws: 0,
+    buff: false,
+    buffAmount: 0,
+    burn: false,
+    lifeGain: false,
+    cost: false,
+    wipe: false,
+    selfLifeDamage: 0,
+    timings: new Set(abilities.flatMap(a => a.timings)),
+    known: abilities.length > 0,
+  };
+  for (const a of abilities) {
+    // 不利な効果（代償・ウィルスの妨害）は役割に数えない
+    const useful = a.effects.filter(e => !a.negative.includes(e));
+    if (a.negative.length > 0) role.cost = true;
+    if (a.side === 'all' && a.negative.some(e => REMOVAL.has(e) && e !== 'damage' && e !== 'bpDown')) role.wipe = true;
+    if (a.negative.includes('lifeDamageSelf')) role.selfLifeDamage += Math.max(a.amount, 1);
+    if (towardOpp(a) && useful.some(e => REMOVAL.has(e))) {
+      role.removal = true;
+      const amount = useful.some(e => e === 'damage' || e === 'bpDown') && a.amount > 0 ? a.amount : Infinity;
+      role.removalAmount = Math.max(role.removalAmount, amount);
+      if (a.selection === 'every') role.sweep = true;
+    }
+    if (towardOpp(a) && useful.some(e => DISABLE.has(e))) role.disable = true;
+    if (useful.some(e => CARD_GAIN.has(e))) role.draws += Math.max(a.count, 1);
+    if (towardMe(a) && useful.some(e => BUFF.has(e))) {
+      role.buff = true;
+      if (useful.includes('bpUp')) role.buffAmount = Math.max(role.buffAmount, a.amount);
+    }
+    if (useful.includes('lifeDamageOpp')) role.burn = true;
+    if (useful.includes('lifeGain')) role.lifeGain = true;
+  }
+  return role;
+}
+
+/** カードの役割（カタログ ID ごとにキャッシュ） */
+export function roleOf(c: Card): CardRole {
+  const id = c.catalog.id;
+  let r = roleCache.get(id);
+  if (!r) {
+    r = buildRole(cardTextFeatures(id).abilities);
+    roleCache.set(id, r);
+  }
+  return r;
+}
+
+/** 役割がそのタイミングで働くか */
+export const actsOn = (r: CardRole, ...ts: Timing[]): boolean => ts.some(t => r.timings.has(t));

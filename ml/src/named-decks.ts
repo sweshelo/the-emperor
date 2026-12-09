@@ -5,7 +5,9 @@
  * 新しい色のデッキとルーチンを足すときは、ここに 1 行ずつ足す。
  */
 import type { Agent } from './agents';
-import type { DeckList } from './decks';
+import { join } from 'node:path';
+import { loadDeckPool, type DeckList } from './decks';
+import { GenericRoutineAgent, STRICT_GENERIC_PERSONALITY, sampleGenericPersonality } from './routine-generic';
 import { RED_MONO_DECK, RoutineAgent, STRICT_PERSONALITY, samplePersonality } from './routine';
 import {
   GREEN_MONO_DECK,
@@ -36,8 +38,8 @@ export const NAMED_DECKS: Record<string, DeckList> = {
 export interface RoutineDef {
   /** ワーカーの相手名（`${name}-strict` で性格を固定） */
   name: string;
-  /** このルーチンが回すデッキ（NAMED_DECKS の名前） */
-  deck: string;
+  /** このルーチンが回すデッキ（NAMED_DECKS の名前）。汎用ルーチンは持たない（`name@デッキ` で指定する） */
+  deck?: string;
   /** strict: 性格を固定（評価用）。false: 試合ごとに性格を抽選 */
   make: (strict: boolean) => Agent;
 }
@@ -63,6 +65,10 @@ export const ROUTINES: RoutineDef[] = [
     deck: 'blue',
     make: strict => new BlueRoutineAgent(strict ? STRICT_BLUE_PERSONALITY : sampleBluePersonality()),
   },
+  {
+    name: 'routine-generic',
+    make: strict => new GenericRoutineAgent(strict ? STRICT_GENERIC_PERSONALITY : sampleGenericPersonality()),
+  },
 ];
 
 export function findRoutine(name: string): RoutineDef | undefined {
@@ -73,4 +79,76 @@ export function namedDeck(name: string): DeckList {
   const d = NAMED_DECKS[name];
   if (!d) throw new Error(`unknown deck name: ${name}（${Object.keys(NAMED_DECKS).join(', ')}）`);
   return d;
+}
+
+/**
+ * パイロット（ルーチン × デッキ）の指定。`ルーチン名[-strict][@デッキ]`。
+ * - デッキを省くと、ルーチンの規定のデッキ（汎用ルーチンは pool）
+ * - デッキは NAMED_DECKS の名前、pool（ワーカーのデッキプール = ML_DECKS）、または ml/data/<名前>.json のプール。
+ *   プールは `<プール>/<デッキ名>` で 1 つに固定できる（例 routine-generic@decks-2/赤単）。固定しなければ試合ごとに抽選
+ * - `-strict` は `@` の前でも後でもよい（Python の評価は末尾に付ける）
+ */
+export interface PilotSpec {
+  /** 指定の文字列（そのまま手本の記録に残す） */
+  label: string;
+  def: RoutineDef;
+  strict: boolean;
+  /** デッキの指定 */
+  deck: string;
+}
+
+export function parsePilot(spec: string): PilotSpec | undefined {
+  let rest = spec.trim();
+  let strict = false;
+  if (rest.endsWith('-strict')) {
+    strict = true;
+    rest = rest.slice(0, -'-strict'.length);
+  }
+  const at = rest.indexOf('@');
+  let name = at >= 0 ? rest.slice(0, at) : rest;
+  if (name.endsWith('-strict')) {
+    strict = true;
+    name = name.slice(0, -'-strict'.length);
+  }
+  const def = findRoutine(name);
+  if (!def) return undefined;
+  const deck = at >= 0 ? rest.slice(at + 1) : (def.deck ?? 'pool');
+  if (!deck) return undefined;
+  return { label: spec.trim(), def, strict, deck };
+}
+
+const DATA_DIR = join(import.meta.dir, '..', 'data');
+const poolFiles = new Map<string, Promise<DeckList[]>>();
+
+/**
+ * デッキの指定を、試合ごとにデッキを返す関数に直す。pool はワーカーのデッキプール。
+ * ファイルのプールは loadDeckPool で読む（未実装カードを含むデッキなどは規定どおり除外される）
+ */
+export async function deckSource(deck: string, pool: DeckList[], rng: () => number = Math.random): Promise<() => DeckList> {
+  const named = NAMED_DECKS[deck];
+  if (named) return () => named;
+  const slash = deck.indexOf('/');
+  const poolName = slash >= 0 ? deck.slice(0, slash) : deck;
+  const pick = slash >= 0 ? deck.slice(slash + 1) : undefined;
+  let decks: DeckList[];
+  if (poolName === 'pool') decks = pool;
+  else {
+    let p = poolFiles.get(poolName);
+    if (!p) {
+      p = loadDeckPool(join(DATA_DIR, `${poolName}.json`));
+      poolFiles.set(poolName, p);
+    }
+    decks = await p;
+  }
+  if (pick !== undefined) {
+    const d = decks.find(x => x.name === pick);
+    if (!d) throw new Error(`デッキ ${pick} がプール ${poolName} にありません`);
+    return () => d;
+  }
+  if (decks.length === 0) throw new Error(`デッキのプール ${poolName} が空です`);
+  return () => {
+    const d = decks[Math.floor(rng() * decks.length)];
+    if (!d) throw new Error(`デッキのプール ${poolName} が空です`);
+    return d;
+  };
 }

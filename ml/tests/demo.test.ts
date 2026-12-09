@@ -8,7 +8,7 @@ import { deckProblems } from '../src/decks';
 
 describe('named decks', () => {
   test('ルーチンのデッキがすべてシミュレータで使える', () => {
-    for (const r of ROUTINES) expect(deckProblems(namedDeck(r.deck))).toEqual([]);
+    for (const r of ROUTINES) if (r.deck) expect(deckProblems(namedDeck(r.deck))).toEqual([]);
   });
 });
 
@@ -42,7 +42,7 @@ describe('demo recording', () => {
     for (const [p0, p1] of pairs) {
       const a0 = new RecordingAgent(p0.make(false));
       const a1 = new RecordingAgent(p1.make(false));
-      const rec = await runGame([namedDeck(p0.deck), namedDeck(p1.deck)], [a0, a1]);
+      const rec = await runGame([namedDeck(p0.deck ?? 'red'), namedDeck(p1.deck ?? 'red')], [a0, a1]);
       expect(rec.error).toBeUndefined();
       for (const a of [a0, a1]) {
         expect(a.steps.length).toBeGreaterThan(10);

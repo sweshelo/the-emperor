@@ -47,7 +47,7 @@ def main() -> None:
             raise SystemExit("チェックポイントと現在の観測フォーマットが一致しません。学習時と同じブランチで実行してください。")
         routines = evalsuite.routine_names(workers[0])
         decks = [d for d in args.decks.split(",") if d] or list(workers[0].named_decks)
-        opps = [o for o in args.opponents.split(",") if o] or list(routines)
+        opps = [o for o in args.opponents.split(",") if o] or [r for r, d in routines.items() if d]
         specs = [evalsuite.EvalSpec(o, d) for d in decks for o in opps]
         evalsuite.validate(specs, workers[0])
         infer = lambda obs, greedy: act(model, obs, greedy)  # noqa: E731
@@ -55,14 +55,14 @@ def main() -> None:
         for s in specs:
             res = evalsuite.run(workers, infer, s, args.games, args.concurrency)
             table.setdefault(s.deck or "pool", {})[s.opponent] = res
-            mirror = " (mirror)" if routines.get(s.opponent) == s.deck else ""
-            print(f"model[{s.deck}] vs {s.opponent}[{routines[s.opponent]}]{mirror}: {evalsuite.fmt(res)}  n={res['games']}", flush=True)
+            mirror = " (mirror)" if res["opp_deck"] == s.deck else ""
+            print(f"model[{s.deck}] vs {s.opponent}[{res['opp_deck']}]{mirror}: {evalsuite.fmt(res)}  n={res['games']}", flush=True)
     finally:
         for w in workers:
             w.close()
 
     print()
-    print("model deck \\ routine | " + " | ".join(f"{o} ({routines[o]})" for o in opps))
+    print("model deck \\ routine | " + " | ".join(f"{o} ({evalsuite.pilot_deck(o, routines)})" for o in opps))
     for d in decks:
         print(f"{d} | " + " | ".join(evalsuite.fmt(table[d][o]) for o in opps))
     if args.out:

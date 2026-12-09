@@ -5,14 +5,19 @@
  *
  * デッキはエージェントに付いて回る（席を入れ替えてもデッキはそのエージェントのまま）。
  * 同じデッキの組み合わせで A と B の席を入れ替えて 2 試合ずつ行い、先攻・後攻の差を打ち消す。
- * --a-deck / --b-deck: red（規定の赤単）・green（規定の緑単）・hitomi（ヒトミデメテル）・blue（規定の青単）・pool（ML_DECKS か自動生成の単色デッキからランダム）
- * --a / --b: routine（赤単のルーチン）・routine-green（緑単のルーチン）・routine-hitomi（ヒトミデメテルのルーチン）・routine-blue（青単のルーチン）・greedy・random
+ * --a-deck / --b-deck: red（規定の赤単）・green（規定の緑単）・hitomi（ヒトミデメテル）・blue（規定の青単）・pool（--decks / ML_DECKS か自動生成の単色デッキからランダム）
+ *   ・ml/data/<名前>.json のプール（例 decks-2 はランダム、decks-2/赤単 は 1 つに固定）
+ * --a / --b: routine（赤単のルーチン）・routine-green（緑単のルーチン）・routine-hitomi（ヒトミデメテルのルーチン）・routine-blue（青単のルーチン）
+ *   ・routine-generic（汎用ルーチン）・greedy・random
+ * --per-deck: デッキごとの A の勝率も出す
  */
 import { ENV, log, resolveFromCwd } from './env';
 import { parseArgs } from 'node:util';
 import { runGame } from './game';
 import { GreedyAgent, RandomAgent, type Agent } from './agents';
 import { deckProblems, generateDeckPool, loadDeckPool, type DeckList } from './decks';
+import { deckSource } from './named-decks';
+import { GenericRoutineAgent, STRICT_GENERIC_PERSONALITY, sampleGenericPersonality } from './routine-generic';
 import {
   RED_MONO_DECK,
   RoutineAgent,
@@ -56,6 +61,7 @@ const { values: args } = parseArgs({
     // routine の調整値を試合ごとに抽選する
     noise: { type: 'boolean', default: false },
     decks: { type: 'string', default: process.env.ML_DECKS },
+    'per-deck': { type: 'boolean', default: false },
   },
 });
 
@@ -72,9 +78,12 @@ function makeAgent(kind: string): Agent {
   if (kind === 'routine-blue') {
     return new BlueRoutineAgent(args.noise ? sampleBluePersonality() : STRICT_BLUE_PERSONALITY);
   }
+  if (kind === 'routine-generic') {
+    return new GenericRoutineAgent(args.noise ? sampleGenericPersonality() : STRICT_GENERIC_PERSONALITY);
+  }
   if (kind === 'random') return new RandomAgent();
   if (kind === 'greedy') return new GreedyAgent();
-  throw new Error(`--a / --b は routine / routine-green / routine-hitomi / routine-blue / greedy / random のどれか: ${kind}`);
+  throw new Error(`--a / --b は routine / routine-green / routine-hitomi / routine-blue / routine-generic / greedy / random のどれか: ${kind}`);
 }
 
 async function main(): Promise<void> {
@@ -83,15 +92,9 @@ async function main(): Promise<void> {
     if (problems.length) throw new Error(`規定のデッキ ${deck.name} が使えない: ${problems.join(' / ')}`);
   }
   const pool = args.decks ? await loadDeckPool(resolveFromCwd(args.decks)) : generateDeckPool(ENV.seed % 100000);
-  const pick = (kind: string | undefined): DeckList => {
-    if (kind === 'red') return RED_MONO_DECK;
-    if (kind === 'green') return GREEN_MONO_DECK;
-    if (kind === 'hitomi') return HITOMI_DEMETER_DECK;
-    if (kind === 'blue') return BLUE_MONO_DECK;
-    const d = pool[Math.floor(Math.random() * pool.length)];
-    if (!d) throw new Error('deck pool is empty');
-    return d;
-  };
+  const pickA = await deckSource(args['a-deck'], pool);
+  const pickB = await deckSource(args['b-deck'], pool);
+  const perDeck = new Map<string, { wins: number; games: number }>();
   const nameA = `${args.a}${args.a.startsWith('routine') && args.noise ? '（性格抽選）' : ''}／${args['a-deck']}`;
   const nameB = `${args.b}／${args['b-deck']}`;
   const pairs = Math.ceil(Number(args.games) / 2);
@@ -113,8 +116,8 @@ async function main(): Promise<void> {
   const started = Date.now();
 
   for (let p = 0; p < pairs; p++) {
-    const deckA = pick(args['a-deck']);
-    const deckB = pick(args['b-deck']);
+    const deckA = pickA();
+    const deckB = pickB();
     for (const seatA of [0, 1]) {
       const agentA = makeAgent(args.a);
       const agentB = makeAgent(args.b);
@@ -135,6 +138,10 @@ async function main(): Promise<void> {
       games++;
       turns += rec.turns;
       if (rec.winner === seatA) wins++;
+      const pd = perDeck.get(deckA.name) ?? { wins: 0, games: 0 };
+      pd.games++;
+      if (rec.winner === seatA) pd.wins++;
+      perDeck.set(deckA.name, pd);
       if (rec.winner === rec.firstPlayer) firstWins++;
       reasons.set(rec.reason, (reasons.get(rec.reason) ?? 0) + 1);
     }
@@ -153,6 +160,9 @@ async function main(): Promise<void> {
     firstPlayerWinRate: Number((firstWins / Math.max(games, 1)).toFixed(3)),
     avgTurns: Number((turns / Math.max(games, 1)).toFixed(1)),
     reasons: Object.fromEntries(reasons),
+    perDeckA: args['per-deck']
+      ? Object.fromEntries([...perDeck.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([k, v]) => [k, `${v.wins}/${v.games}`]))
+      : undefined,
     routinePerGame:
       stats.games > 0
         ? Object.fromEntries(

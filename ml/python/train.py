@@ -30,7 +30,7 @@ from coj_ml.evalsuite import EvalSpec  # noqa: E402
 from coj_ml.cards import DEFAULT_CARDS, DEFAULT_EMB, load_card_tables  # noqa: E402
 from coj_ml.model import Dims, PolicyValueNet, act  # noqa: E402
 from coj_ml.ppo import Potential, PPOConfig, update  # noqa: E402
-from coj_ml.selfplay import JSON_BACKEND, Worker, play, summarize  # noqa: E402
+from coj_ml.selfplay import JSON_BACKEND, Worker, play, respawn, summarize  # noqa: E402
 
 
 def resolve_device(name: str) -> torch.device:
@@ -51,6 +51,7 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=2, help="0 で CPU コア数-1")
     ap.add_argument("--games", type=int, default=32, help="1イテレーション・1ワーカーあたりの試合数")
     ap.add_argument("--concurrency", type=int, default=16, help="1ワーカー内の同時試合数")
+    ap.add_argument("--respawn-every", type=int, default=10, help="この反復数ごとに Bun のワーカーを作り直す（長く動かすと遅くなるため）。0 で作り直さない")
     ap.add_argument(
         "--opponent",
         default="self",
@@ -88,6 +89,12 @@ def main() -> None:
     )
     ap.add_argument("--layers", type=int, default=None, help="Transformer の層数。新規は 4。再開時はチェックポイントの値")
     ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument(
+        "--entropy-coef",
+        type=float,
+        default=PPOConfig.entropy_coef,
+        help="エントロピー項の係数。下げると方策が決まった手に寄りやすい（再開時にもこの値を使う）",
+    )
     ap.add_argument("--cards", default=str(DEFAULT_CARDS), help="カードの特徴表（なければ自動で書き出す）")
     ap.add_argument("--card-emb", default=str(DEFAULT_EMB), help="テキスト埋め込み（embed_cards.py の出力）")
     ap.add_argument("--no-text", action="store_true", help="テキスト埋め込みを使わない")
@@ -161,7 +168,10 @@ def main() -> None:
         env["ML_POTENTIAL_FEATURES"] = "1"  # 観測に有利さの式の材料（obs["pf"]）を付けさせる
     # 特徴表の書き出し（export-cards.ts）も同じ語彙で行うよう、子プロセス全体に渡す
     os.environ.update(env)
-    workers = [Worker(seed=args.seed * 1000 + run_salt * 100 + i + 1, env=env) for i in range(args.workers)]
+    def worker_seed(i: int, gen: int = 0) -> int:
+        return args.seed * 1000 + run_salt * 100 + i + 1 + gen * 1_000_003
+
+    workers = [Worker(seed=worker_seed(i), env=env) for i in range(args.workers)]
     if ck and ck.get("dims") != workers[0].dims:
         for w in workers:
             w.close()
@@ -201,7 +211,7 @@ def main() -> None:
     model = PolicyValueNet(dims, d=args.d, layers=args.layers, text_dim=text_dim, id_dropout=args.id_dropout)
     model.set_card_tables(struct, text)
     model.to(train_dev)
-    cfg = PPOConfig(lr=args.lr)
+    cfg = PPOConfig(lr=args.lr, entropy_coef=args.entropy_coef)
     opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
     start = 0
     total_games = 0
@@ -272,6 +282,10 @@ def main() -> None:
             if time.time() > deadline:
                 print("time budget reached", flush=True)
                 break
+            if args.respawn_every > 0 and it > start and (it - start) % args.respawn_every == 0:
+                gen = (it - start) // args.respawn_every
+                respawn(workers, lambda i: worker_seed(i, gen), env)
+                print(f"workers: 作り直しました（{gen} 回目）", flush=True)
             t0 = time.time()
             opponent = args.opponent
             if opponent == "mix":
