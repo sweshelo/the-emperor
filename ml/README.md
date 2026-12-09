@@ -151,6 +151,10 @@ python3 ml/python/analyze.py --ckpt ml/runs/exp1/latest.pt --games 4 --opponent 
 | `python/fit_potential.py` | 自己対戦の局面と勝敗から「有利さの式」（`src/potential.ts`）の係数をロジスティック回帰で当てはめる |
 | `src/evaluator.ts` | 判断の候補（選択肢、メインの操作のどのカードで行うか）を再生して有利さの式で採点し、一番良いものを選ぶ評価器。相手のブロック・インターセプトは 1 段読む（`eval-bench.ts --prompt-only` / `--shallow` で狭められる） |
 | `src/eval-bench.ts` / `python/eval_bench.py` | 両側に model / greedy / random と評価器の有無を選んで対戦させ、勝率を測る |
+| `src/fixed-eval.ts` / `python/fixed_eval.py` | 固定評価。デッキの組とシードを固定し、席を入れ替えて勝率と悪手の率を測る。前のモデルとは同じ条件の対で比べる（[下記](#固定評価と悪手の物差し)） |
+| `src/blunders.ts` | 悪手の判定（リーサルの見逃し・殴り忘れ・負ける見込みのアタックとブロックなど）。固定評価の物差しと安全網で共通 |
+| `src/guard.ts` | `GuardAgent`（明らかな悪手を別の手に替える安全網）と `AuditAgent`（悪手を数える記録係） |
+| `src/stats.ts` | 勝率の信頼区間（Wilson）と、同じ条件での対の比較（McNemar） |
 | `src/stdio-model.ts` / `python/coj_ml/stdio_server.py` | Bun のスクリプトに、Python のモデルが標準入出力で推論を返す仕組み（対戦・評価で共通） |
 
 ### 有利さの式による差分報酬
@@ -230,6 +234,40 @@ bun run ml/src/live/main.ts --deck ml/data/decks-2.json --deck-name 赤単 --pol
 （コスト・BP・色などの特徴量は使われます）。語彙が保存されていない古いチェックポイントでは、現在のカタログから作った語彙を使い、
 入力次元が合わない場合は起動を止めます（次元情報に語彙の指紋 `vocabHash` が入っているため、カードが増減していれば検出できます）。
 
+## 固定評価と悪手の物差し
+
+学習の良し悪しを、運の差に埋もれずに測るための評価です（`src/fixed-eval.ts`）。
+
+- **試合条件を固定**: デッキの組（`--matchups red:red,green:green`。省略時は B のルーチンのデッキでミラー）× シード（`--seeds`）× 席 2 つ。
+  1 試合ごとに乱数をシードし直すので、同じエージェントどうしなら同じ試合が再現されます
+- **対の比較**: 2 つのモデルを同じ相手・同じ条件で測り、条件ごとの勝敗の対で比べます（`--summary 新.jsonl --vs 旧.jsonl`）。
+  独立に 2 回測るより誤差がずっと小さくなります（greedy と greedy＋安全網の 300 試合で、差の 95% 信頼区間が ±1.2%）
+- **悪手の率**: 両側の判断を `src/blunders.ts` で判定し、100 判断あたりの数と、種類ごとの 1 試合あたりの数を出します
+
+| 悪手の種類 | 重さ | 内容 |
+| --- | --- | --- |
+| `missedLethal` | 悪手 | このターンのアタックで削り切れる見込みなのに、ターンを終えた |
+| `exposedLethal` | 悪手 | リーサルでないのにアタックし、ブロッカーが減って相手の次のターンに負ける見込みになった |
+| `fatalBlock` | 悪手 | ブロックの選び方で、このターンに負ける見込みになった（別の選び方なら助かった） |
+| `idleAttacker` | 悪手／疑い | ブロックで止められず反撃の心配もないユニットを残してターンを終えた（相手に伏せトリガーがあれば疑い） |
+| `withdraw` | 疑い | 撤退（悪手とは限らないので数えるだけ） |
+
+判定は、相手は勝てるブロックだけをし、ライフが尽きる時だけ受け止めるという見積もり（`routine-common.ts` と同じ）で、伏せトリガー・インターセプト・効果は読みません。
+
+```sh
+# モデルを使わない組み合わせ（ルーチンの名前は named-decks.ts の ROUTINES。新しいルーチンを足せばそのまま相手に使える）
+bun run ml/src/fixed-eval.ts --a greedy --b routine-green --seeds 50 --out runs/eval/greedy-green.jsonl
+# モデル（安全網つき）を 4 つの規定のデッキのミラーで。--jobs でプロセスを並べる（試合条件は変わらない）
+python ml/python/fixed_eval.py --ckpt ml/runs/bc/latest.pt --jobs 4 --out runs/eval/bc.jsonl \
+    -- --a model+guard --b routine --matchups red:red --seeds 100
+# 集計と、前のモデルとの対の比較
+bun run ml/src/fixed-eval.ts --summary runs/eval/bc.jsonl --vs runs/eval/old.jsonl
+```
+
+エージェントは `model` / `greedy` / `random` / ルーチンの名前に、`+eval`（評価器）・`+guard`（安全網）を付けて指定します。
+モデルの安全網あり・なしを同じ条件で測ると、安全網がどれだけ勝率を変えるか（`model+guard` と `model` の対の比較）と、
+モデル自身の悪手の率（`model` の `blundersPer100`）が分かります。
+
 ## 対戦サーバで学習済みモデルと対戦する
 
 学習途中のチェックポイントでも、the-fool のサーバ上で人と対戦させられます（学習を止める必要はありません）。
@@ -248,8 +286,10 @@ PowerShell では `$env:ML_DECKS="ml/data/pool.json"` を先に実行してく�
 | `--server` | 接続先（既定 `ws://localhost:5000`。環境変数 `GAME_SERVER_URL` でも可） |
 | `--room` | 参加するルーム ID。省略すると既定のルールでルームを作り、ID を表示して相手を待つ |
 | `--deck` / `--deck-name` | デッキ一覧（既定は `ML_DECKS`、なければ自動生成の単色デッキ）と、その中から使うデッキ名（省略時はランダム） |
-| `--think-ms` | 行動を送る前に待つ時間（既定 800ms。人が盤面を追えるように） |
+| `--think-ms` | 行動を送る前に待つ時間（既定 200ms。人が盤面を追いにくければ増やす） |
 | `--sample` | 最善手ではなく方策の確率に従って選ぶ |
+| `--guard` | 明らかな悪手（リーサルの見逃し・殴り忘れ・負ける見込みのアタックとブロック）を、モデルの次に確率の高い悪手でない手に替える |
+| `--eval` | 評価器でメインの操作のどのカードで行うかを選び直す（`--potential`、既定 `ml/runs/potential/coef.json`）。効果の選択肢の場面は対象外 |
 
 選んだ手・評価値（V(s)、-1〜+1 の勝率見込み）・上位候補の確率がターミナルに表示されます。
 モデルを使わずに接続だけ試すときは `bun run ml/src/live/main.ts --room <ID> --policy greedy` です。
@@ -317,7 +357,7 @@ JSON 専用のエンコーダを別に書かないことで、学習時と対戦
 | `unit` / `card` / `option` | `System.prompt`（効果の対象選択など） | 選択肢（＋キャンセル可能ならパス）。複数枚選択は1枚ずつ自己回帰的に選ぶ |
 | `block` | 相手のアタック | ブロック可能ユニット＋ブロックしない |
 | `intercept` | スタック解決中の非ターンプレイヤー | 発動可能なインターセプト＋発動しない |
-| `mulligan` | ゲーム開始時 | 確定 / 引き直し（最大2回） |
+| `mulligan` | ゲーム開始時 | 確定 / 引き直し（事実上無制限。COJ では制限時間内なら何度でも引き直せるため。`MAX_MULLIGANS` は暴走の歯止め） |
 
 候補が1つしかない決定はモデルに問い合わせずに即決します。
 

@@ -5,6 +5,12 @@ import type { Core } from '@/package/core/index';
 import type { CandidateSpec, DecisionContext, Observation, PromptContext } from './encode';
 import type { Knowledge } from './knowledge';
 
+/**
+ * マリガンの引き直しの上限。COJ では制限時間内なら何度でも引き直せるので、AI には事実上の制限を設けない
+ * （人は判断があるので 6 回ほどが限度だが、AI へのハンデとして制限しない）。方策が引き直しを選び続ける暴走の歯止めだけ
+ */
+export const MAX_MULLIGANS = 100;
+
 export interface DecisionRequest {
   /** 試合ID（GameOptions.gameId） */
   gameId: string;
@@ -34,6 +40,8 @@ export interface DecisionResult {
   index: number;
   logp?: number;
   value?: number;
+  /** 候補ごとの選択確率（モデルのみ）。安全網が別の手に替える時、次に良い手を選ぶのに使う */
+  probs?: number[];
 }
 
 export interface Agent {
