@@ -14,7 +14,7 @@ import { Card, Evolve, Unit } from '@/package/core/class/card';
 import type { Core } from '@/package/core/index';
 import type { Agent, DecisionRequest, DecisionResult } from './agents';
 import type { CandidateSpec } from './encode';
-import { actsOn, roleOf } from './card-roles';
+import { actsOn, roleOf, type CardRole } from './card-roles';
 import { activeStacks } from './stack-tracker';
 import {
   MAX_FIELD,
@@ -70,6 +70,20 @@ const isTrap = (c: Card): boolean => c.catalog.type === 'trigger' || c.catalog.t
 
 /** 相手のユニットの脅威（除去・ブロックの対象選びに使う）。Lv2 はオーバークロック寸前なので重く見る */
 const threatValue = (u: Unit): number => unitValue(u) + (u.lv === 2 ? 0.5 : 0) + u.currentBP / 10000;
+
+/**
+ * 自分のユニットを代償として場から離す時の損（小さいほど失ってよい）。
+ * Lv・進化・オーバーライドで積んだものは手札に戻っても失われるので重く見る。ウィルスは損なし
+ */
+function lossCost(u: Unit): number {
+  if (isVirus(u)) return -1;
+  return u.catalog.cost * 0.5 + (u.lv - 1) * 1.5 + (u instanceof Evolve ? 1.5 : 0) + u.currentBP / 10000;
+}
+
+/** 与えるのが【スピードムーブ】だけの効果（行動制限のないユニットには意味がない） */
+const grantsOnlySpeedMove = (r: CardRole): boolean => r.grants.has('スピードムーブ') && r.buffAmount === 0 && !r.removal && r.draws === 0;
+/** 【スピードムーブ】でアタックできるようになるユニット */
+const needsSpeedMove = (u: Unit): boolean => u.active && u.hasKeyword('行動制限') && !u.hasKeyword('攻撃禁止') && !isVirus(u);
 
 /** 手札のカードを残す価値（捨てる・軽減に使う・相手に選ばせる時は小さいものから） */
 export function keepValue(c: Card): number {
@@ -168,9 +182,11 @@ export function planGenericTurn(me: Player, personality: GenericPersonality, dep
       if (!evolve && s.field >= MAX_FIELD) continue;
       const mit = s.mitigation.get(color) ?? 0;
       const cost = card.currentCost - (mit > 0 ? 1 : 0);
-      // 軽減を置いて出す（今は軽減がなく、トリガーゾーンに空きがある時）
+      // 軽減を置いて出す（今は軽減がなく、トリガーゾーンに空きがある時）。
+      // 軽減は手札を 1 枚捨てる行為なので、コスト 1 以下のユニットには使わない（壁が 1 体もいない時を除く。それでも 1 コストは壁として弱い）
+      const spareWorth = card.currentCost >= 2 || (s.field === 0 && realUnits(me.opponent.field).length > 0);
       const spare =
-        mit === 0 && s.trigger < MAX_TRIGGER
+        spareWorth && mit === 0 && s.trigger < MAX_TRIGGER
           ? s.hand
               .filter(c => c.id !== card.id && isUnitCard(c) && sameColor(c, card))
               .sort((a, b) => keepValue(a) - keepValue(b))[0]
@@ -212,6 +228,8 @@ export class GenericRoutineAgent implements Agent {
   readonly record = false;
   private lastGame = '';
   private mulligans = 0;
+  /** 直前の判断の理由（対戦のログに出す。ルーチンの改善用） */
+  private why = '';
 
   constructor(
     private readonly personality: GenericPersonality = STRICT_GENERIC_PERSONALITY,
@@ -225,8 +243,17 @@ export class GenericRoutineAgent implements Agent {
     }
     const me = req.core.players.find(p => p.id === req.playerId);
     if (!me) return { index: 0 };
+    this.why = '';
     const index = this.choose(req, me);
-    return { index: index >= 0 && index < req.n ? index : this.fallback(req) };
+    const ok = index >= 0 && index < req.n;
+    const note = ok ? this.why : '該当する段なし';
+    return { index: ok ? index : this.fallback(req), ...(note ? { note } : {}) };
+  }
+
+  /** i が有効な手なら理由を記録してそのまま返す */
+  private tag(i: number, why: string): number {
+    if (i >= 0) this.why = why;
+    return i;
   }
 
   private fallback(req: DecisionRequest): number {
@@ -278,9 +305,11 @@ export class GenericRoutineAgent implements Agent {
     const second = early[1];
     const hasFirst = first !== undefined && first <= cp1;
     const hasSecond = hasFirst && second !== undefined && second <= cp1 + 1;
-    if (tries < MULLIGAN_STRICT) return hasSecond ? keep : retry;
-    if (tries < MULLIGAN_SETTLE) return hasFirst ? keep : retry;
-    return first !== undefined && first <= cp1 + 1 ? keep : retry;
+    const status = `${tries + 1} 回目・序盤のユニットのコスト ${early.slice(0, 3).join('/') || 'なし'}・1 手目の CP ${cp1}`;
+    if (tries < MULLIGAN_STRICT) return this.tag(hasSecond ? keep : retry, `${status}: 1・2 手目がそろう${hasSecond ? '' : 'まで引き直す'}`);
+    if (tries < MULLIGAN_SETTLE) return this.tag(hasFirst ? keep : retry, `${status}: 1 手目がある${hasFirst ? '' : 'まで引き直す'}`);
+    const any = first !== undefined && first <= cp1 + 1;
+    return this.tag(any ? keep : retry, `${status}: 何か出せる${any ? '' : 'まで引き直す'}`);
   }
 
   // ---------------- メインフェイズ ----------------
@@ -293,36 +322,43 @@ export class GenericRoutineAgent implements Agent {
     const lethal = lethalAttacker(me);
     if (lethal) {
       const i = find(s => s.kind === 'attack' && s.card?.id === lethal.id);
-      if (i >= 0) return i;
+      if (i >= 0) return this.tag(i, '① リーサル');
     }
 
     // ② オーバーライド（Lv が上がり 1 枚引く。デッキが尽きそうな時はしない）
     if (me.deck.length > 5) {
       const i = find(s => s.kind === 'override');
-      if (i >= 0) return i;
+      if (i >= 0) return this.tag(i, '② オーバーライド');
     }
 
     // ③ 除去・ドロー系のジョーカー（相手の場を減らしてから展開する）
     const early = this.jokerStep(req, me, 'early');
-    if (early >= 0) return early;
+    if (early >= 0) return this.tag(early, '③ 除去・ドロー系のジョーカー');
 
     // ④ ユニットを出す（除去を先に。出す前にトリガーゾーンと手札の空きを準備する）
     const plan = planGenericTurn(me, this.personality);
     const move = plan.moves[0];
     if (move) {
       const i = this.playStep(req, me, move);
-      if (i >= 0) return i;
+      const steps = plan.moves.map(m => `${m.kind === 'evolve' ? '進化' : '召喚'} ${m.card.catalog.name}${m.spare ? `（軽減 ${m.spare.catalog.name}）` : ''}`);
+      if (i >= 0) return this.tag(i, `④ 展開の計画: ${steps.join(' → ')}`);
     }
 
     // ⑤ 強化系などのジョーカー（盤面がそろってから）
     const late = this.jokerStep(req, me, 'late');
-    if (late >= 0) return late;
+    if (late >= 0) return this.tag(late, '⑤ 強化系などのジョーカー');
 
     // ⑥ 起動（代償だけの能力は使わない）
     for (const [i, s] of specs.entries()) {
       if (s.kind !== 'boot' || !s.card) continue;
       const r = roleOf(s.card);
-      if (!r.cost || r.removal || r.draws > 0 || r.buff) return i;
+      if (r.ownLoss) {
+        const self = s.card;
+        const fodder = units(me.field).filter(u => u.id !== self.id && lossCost(u) <= 1);
+        if (fodder.length === 0) continue;
+        return this.tag(i, `⑥ 起動（代償に ${pickOwnLoss(fodder, lossCost)?.catalog.name ?? ''} を場から離す）`);
+      }
+      if (!r.cost || r.removal || r.draws > 0 || r.buff) return this.tag(i, '⑥ 起動');
     }
 
     // ⑦ アタック：ブロックされても負けず、反撃でライフが危なくならないものだけ（BP の高い順）
@@ -331,22 +367,25 @@ export class GenericRoutineAgent implements Agent {
       const i = find(s => s.kind === 'attack' && s.card?.id === u.id);
       if (i < 0) continue;
       const safe = attackThreats(u, oppBlockers, 0).length === 0 || this.rng() < this.personality.riskyAttack;
-      if (safe && attackKeepsSafe(me, u)) return i;
+      if (safe && attackKeepsSafe(me, u)) return this.tag(i, '⑦ 安全なアタック');
     }
 
     // ⑧ 場が埋まっていて、出したいユニットが手札にあるなら、アタック済みの弱いユニットを撤退させる
     const withdraw = this.withdrawStep(req, me);
-    if (withdraw >= 0) return withdraw;
+    if (withdraw >= 0) return this.tag(withdraw, '⑧ 場が埋まっているので撤退');
 
     // ⑨ トリガー・インターセプトをトリガーゾーンに置く（軽減用に 1 枠残すこともある）
     const trap = this.trapStep(req, me);
-    if (trap >= 0) return trap;
+    if (trap >= 0) return this.tag(trap, '⑨ トリガー・インターセプトを置く');
 
     // ⑩ 次のドローで手札が溢れるなら、価値の低いカードをトリガーゾーンに置く
     const room = this.overflowStep(req, me);
-    if (room >= 0) return room;
+    if (room >= 0) return this.tag(room, '⑩ 手札が溢れるので置く');
 
-    return find(s => s.kind === 'turnEnd');
+    return this.tag(
+      find(s => s.kind === 'turnEnd'),
+      'ターン終了（ほかにすることがない）'
+    );
   }
 
   /** 計画の 1 手目を実行する：軽減を置く → 引くトリガー・手札の空き → 出す */
@@ -392,6 +431,7 @@ export class GenericRoutineAgent implements Agent {
           : opp.some(u => u.catalog.cost >= 3 || u.lv >= 2 || u.currentBP >= 5000) || opp.length >= 3;
       } else if (r.burn) worth = true;
       else if (r.draws > 0) worth = me.hand.length <= 4;
+      else if (grantsOnlySpeedMove(r)) worth = mine.some(needsSpeedMove);
       else if (r.buff) worth = mine.length >= 2;
       else if (r.lifeGain) worth = me.life.current <= 5;
       else worth = mine.length >= 1;
@@ -450,17 +490,19 @@ export class GenericRoutineAgent implements Agent {
     const pass = req.specs.findIndex(s => s.kind === 'pass');
     const blocker = req.specs[i]?.card;
     const attacker = req.prompt.source;
-    if (pass < 0 || !(blocker instanceof Unit) || !(attacker instanceof Unit)) return i;
-    if (blocker.hasKeyword('不滅') || blocker.currentBP >= attacker.currentBP) return i;
-    if (me.life.current <= 1) return i;
-    if (attacker.lv === 2 || attacker.hasKeyword('貫通')) return pass;
+    if (pass < 0 || !(blocker instanceof Unit) || !(attacker instanceof Unit)) return this.tag(i, 'chooseBlock');
+    if (blocker.hasKeyword('不滅') || blocker.currentBP >= attacker.currentBP) return this.tag(i, 'chooseBlock: 負けないブロック');
+    if (me.life.current <= 1) return this.tag(i, 'chooseBlock: ライフ 1 なので受ける');
+    if (attacker.lv === 2 || attacker.hasKeyword('貫通')) return this.tag(pass, '相手が Lv2・貫通なので負けるブロックはしない');
     // 受けた後、このターンの残りのアタックを勝てるブロックだけで受けたときのライフ
     const others = units(me.opponent.field)
       .filter(u => u.id !== attacker.id && canAttackNow(u))
       .map(toBattle);
     const mine = units(me.field).filter(canBlock).map(toBattle);
     const after = simulateAttacks(others, mine, me.life.current - 1).hp;
-    return after >= 3 ? pass : i;
+    return after >= 3
+      ? this.tag(pass, `負けるブロックはしない（残りのアタック後のライフ ${after}）`)
+      : this.tag(i, `チャンプブロック（受けないと残りのアタック後のライフ ${after}）`);
   }
 
   // ---------------- 相手ターン・自分のターンのインターセプト ----------------
@@ -487,7 +529,9 @@ export class GenericRoutineAgent implements Agent {
       return { i, v: 0 };
     });
     const best = scored.filter(s => s.v > 0).sort((a, b) => b.v - a.v)[0];
-    return best ? best.i : pass >= 0 ? pass : 0;
+    const label = ['', '回復', 'ドロー', '足止め', '負けている戦闘の強化', '除去'];
+    if (best) return this.tag(best.i, `インターセプト: ${label[best.v] ?? ''}`);
+    return this.tag(pass >= 0 ? pass : 0, `インターセプトを使わない（候補 ${cands.length}、効く場面なし）`);
   }
 
   /** 解決中の戦闘（自分のユニットと相手のユニット） */
@@ -524,6 +568,8 @@ export class GenericRoutineAgent implements Agent {
       if (mine.length > 0) return index(pickOwnLoss(mine, keep));
       return index([...theirs].sort((a, b) => threatValue(a) - threatValue(b))[0]);
     }
+    // 代償として自分のユニットを場から離す（手札に戻す・破壊する等）：失っても痛くないものを選ぶ
+    if (r?.ownLoss && theirs.length === 0 && mine.length > 0) return index(pickOwnLoss(mine, lossCost));
     const harmful = r ? r.removal || r.disable || !r.buff : true;
     if (theirs.length > 0 && (harmful || mine.length === 0)) {
       const amount = r?.removalAmount ?? Infinity;
@@ -531,6 +577,10 @@ export class GenericRoutineAgent implements Agent {
       return index(target);
     }
     if (mine.length === 0) return index(theirs[0]);
+    if (r && grantsOnlySpeedMove(r)) {
+      const sick = mine.filter(needsSpeedMove).sort((a, b) => b.currentBP - a.currentBP)[0];
+      if (sick) return index(sick);
+    }
     if (r?.buff) {
       const inBattle = this.battle(req.core, me)?.mine;
       const fighting = inBattle && mine.find(u => u.id === inBattle.id);

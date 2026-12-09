@@ -42,6 +42,8 @@ function canBoot(core: Core, unit: Unit): boolean {
 }
 
 function canJoker(core: Core, player: Player, joker: Joker): boolean {
+  // ジョーカーは 1 ターンに 1 回（Joker.isAvailable と同じ。サーバーの JokerDrive は確かめない）
+  if (core.histories.some(h => h.action === 'joker')) return false;
   const isInHand = player.hand.some(c => c.id === joker.id);
   if (!isInHand) {
     const gauge = joker.catalog.gauge;

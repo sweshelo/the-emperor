@@ -14,11 +14,17 @@ import {
   sampleGenericPersonality,
 } from '../src/routine-generic';
 import type { CandidateSpec } from '../src/encode';
+import { enumerateMainActions } from '../src/actions';
+import { Joker } from '@/package/core/class/card/Joker';
 
 const pool = generateDeckPool(1);
 /** 効果を持たない赤のユニット（コスト 3・BP 6000 と コスト 2・BP 5000） */
 const DOZER = '1-0-009';
 const CLAW = '1-1-002';
+/** コスト 1 の赤のユニット */
+const SWORD = '1-0-002';
+/** 轟戦機ヴァルドライバー（起動：このユニット以外の自分のユニットを手札に戻し、CP+1・自身の基本BP+1000） */
+const VALDRIVER = '2-2-024';
 
 /** 実際の試合の最初のメインフェイズで盤面を借りて check を実行する（盤面は check の後に元に戻す） */
 async function withBoard(check: (req: DecisionRequest, me: Player) => void | Promise<void>): Promise<void> {
@@ -140,6 +146,18 @@ describe('ターン内の展開', () => {
     });
   });
 
+  test('コスト 1 のユニットを出すためには軽減を使わない', async () => {
+    await withBoard((_req, me) => {
+      me.hand = [new Unit(me, DOZER), new Unit(me, SWORD), new Unit(me, DOZER)];
+      me.trigger = [];
+      me.field = [new Unit(me, CLAW)];
+      me.opponent.field = [];
+      me.cp.current = 3;
+      const moves = planGenericTurn(me, STRICT_GENERIC_PERSONALITY).moves;
+      expect(moves.some(m => m.card.catalog.id === SWORD && m.spare)).toBe(false);
+    });
+  });
+
   test('場が 5 体なら出さない', async () => {
     await withBoard((_req, me) => {
       me.hand = [new Unit(me, CLAW)];
@@ -190,6 +208,50 @@ describe('ブロック', () => {
       me.life.current = 1;
       const res = await new GenericRoutineAgent().decide(blockReq(req, mine, attacker));
       expect(res.index).toBe(0);
+    });
+  });
+});
+
+describe('効果の対象', () => {
+  test('代償として自分のユニットを手札に戻す時は、失っても痛くないユニットを選ぶ', async () => {
+    await withBoard(async (req, me) => {
+      const source = new Unit(me, VALDRIVER);
+      const strong = new Unit(me, DOZER);
+      strong.lv = 2;
+      const cheap = new Unit(me, SWORD);
+      me.field = [source, strong, cheap];
+      const specs: CandidateSpec[] = [
+        { kind: 'pick', card: strong },
+        { kind: 'pick', card: cheap },
+      ];
+      const unitReq: DecisionRequest = { ...req, ctx: 'unit', specs, n: specs.length, kinds: specs.map(s => s.kind), prompt: { source, event: 'boot' } };
+      const res = await new GenericRoutineAgent().decide(unitReq);
+      expect(specs[res.index]?.card?.id).toBe(cheap.id);
+    });
+  });
+});
+
+describe('ジョーカー', () => {
+  test('1 ターンに 1 回しか使えない（使った後は候補に出ない）', async () => {
+    await withBoard((req, me) => {
+      const savedGauge = me.joker.gauge;
+      const savedJokers = me.joker.card;
+      // インサイトストライフ（THE EMPRESS）：自分のユニットが場にいれば使える
+      const empress = new Joker(me, 'インサイトストライフ');
+      me.joker.card = [empress];
+      me.joker.gauge = 100;
+      me.field = [new Unit(me, DOZER)];
+      me.cp.current = 7;
+      const jokers = (): number => enumerateMainActions(req.core, me).filter(a => a.spec.kind === 'joker').length;
+      try {
+        expect(jokers()).toBeGreaterThan(0);
+        req.core.histories.push({ card: empress, action: 'joker', generation: empress.generation });
+        expect(jokers()).toBe(0);
+      } finally {
+        req.core.histories = req.core.histories.filter(h => h.action !== 'joker');
+        me.joker.gauge = savedGauge;
+        me.joker.card = savedJokers;
+      }
     });
   });
 });

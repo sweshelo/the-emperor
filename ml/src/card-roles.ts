@@ -44,6 +44,10 @@ export interface CardRole {
   wipe: boolean;
   /** 自分が受けるライフダメージ */
   selfLifeDamage: number;
+  /** 代償として自分のユニットを場から離す（自分のユニットを選んで手札に戻す・破壊する等） */
+  ownLoss: boolean;
+  /** 自分のユニットに与えるキーワード（【スピードムーブ】など） */
+  grants: ReadonlySet<string>;
   /** 効果のタイミング（どれか 1 つでも） */
   timings: ReadonlySet<Timing>;
   /** 構造化効果があるか（テキストなし・読めなかったカードは false） */
@@ -69,6 +73,8 @@ function buildRole(abilities: readonly AbilityFeatures[]): CardRole {
     cost: false,
     wipe: false,
     selfLifeDamage: 0,
+    ownLoss: false,
+    grants: new Set(abilities.flatMap(a => (a.side === 'own' || a.side === 'self') && a.effects.includes('keywordGrant') ? a.keywords : [])),
     timings: new Set(abilities.flatMap(a => a.timings)),
     known: abilities.length > 0,
   };
@@ -77,6 +83,7 @@ function buildRole(abilities: readonly AbilityFeatures[]): CardRole {
     const useful = a.effects.filter(e => !a.negative.includes(e));
     if (a.negative.length > 0) role.cost = true;
     if (a.side === 'all' && a.negative.some(e => REMOVAL.has(e) && e !== 'damage' && e !== 'bpDown')) role.wipe = true;
+    if (a.side === 'own' && a.negative.some(e => REMOVAL.has(e) && e !== 'damage' && e !== 'bpDown')) role.ownLoss = true;
     if (a.negative.includes('lifeDamageSelf')) role.selfLifeDamage += Math.max(a.amount, 1);
     if (towardOpp(a) && useful.some(e => REMOVAL.has(e))) {
       role.removal = true;
