@@ -10,7 +10,8 @@
  * エントリポイントでは必ず最初に import すること。
  */
 
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { appendFileSync, mkdirSync } from 'node:fs';
 
 // URL#pathname は Windows で `/C:/...` になるため、import.meta.dir（OS ネイティブのパス）を使う
 const theFoolDir = join(import.meta.dir, '..', '..', 'the-fool');
@@ -71,8 +72,18 @@ const seed = Number(process.env.ML_SEED ?? Date.now() % 2147483647);
 Math.random = mulberry32(seed);
 
 /** stderr へのログ（console は抑制しているため） */
+let logFile: string | undefined;
+
+/** log の出力をファイルにも追記する（対戦のログを後で読むため） */
+export function setLogFile(path: string): void {
+  mkdirSync(dirname(path), { recursive: true });
+  logFile = path;
+}
+
 export function log(...args: unknown[]): void {
-  process.stderr.write(args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ') + '\n');
+  const line = args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ') + '\n';
+  process.stderr.write(line);
+  if (logFile) appendFileSync(logFile, line);
 }
 
 export const ENV = { theFoolDir, originalCwd, seed, verbose };

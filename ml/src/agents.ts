@@ -36,6 +36,8 @@ export interface DecisionResult {
   value?: number;
   /** 候補ごとの選択確率（モデルのみ）。安全網が別の手に替える時、次に良い手を選ぶのに使う */
   probs?: number[];
+  /** 判断の理由（ルーチンのみ。対戦のログに出す） */
+  note?: string;
 }
 
 export interface Agent {

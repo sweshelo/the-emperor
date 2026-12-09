@@ -218,7 +218,8 @@ export class LivePlayer {
     });
     const index = Math.min(Math.max(res.index, 0), specs.length - 1);
     const value = res.value !== undefined ? ` 評価値 ${res.value >= 0 ? '+' : ''}${res.value.toFixed(2)}` : '';
-    log(`[${ctx}] ${describe(specs[index])}${value}（候補 ${specs.length}）`);
+    const note = res.note ? ` ← ${res.note}` : '';
+    log(`[${ctx}] ${describe(specs[index])}${value}（候補 ${specs.length}）${note}`);
     return index;
   }
 

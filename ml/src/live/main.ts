@@ -11,6 +11,9 @@
  * --policy routine-green / routine-green-noise は規定の緑単（神風テトラかぐや）を規定のルーチンで回す。
  * --policy routine-hitomi / routine-hitomi-noise は規定のヒトミデメテルを規定のルーチンで回す。
  * --policy routine-blue / routine-blue-noise は規定の青単（テトラ海洋）を規定のルーチンで回す。
+ * --policy routine-generic / routine-generic-noise は汎用ルーチン。デッキは --deck のプール（既定 ml/data/decks-2.json、
+ *   未実装カードを含むデッキは除く）から --deck-name で選ぶ（省略で抽選）。規定のデッキ（red など）の名前も可。
+ *   判断ごとに理由（どの段で選んだか）をログに出し、ログを ml/runs/live/ に保存する（--log-file で変更）。
  * --room を省略すると、既定のルールでルームを作って ID を表示し、相手の参加を待つ。
  *
  * --guard: 明らかな悪手（リーサルの見逃し・殴り忘れ・負ける見込みのアタックとブロック。src/blunders.ts）を別の手に替える。
@@ -19,7 +22,7 @@
  *   対戦では操作の直前の盤面を保存できないため評価しない。
  * どちらを付けても、試合の終わりに悪手の判定の数を表示する（付けなければ数えるだけ）。
  */
-import { ENV, log, resolveFromCwd } from '../env';
+import { ENV, log, resolveFromCwd, setLogFile } from '../env';
 import { parseArgs } from 'node:util';
 import { config } from '@/config';
 import { GreedyAgent, RandomAgent, type Agent } from '../agents';
@@ -37,6 +40,7 @@ import {
   sampleHitomiPersonality,
 } from '../routine-hitomi';
 import { BLUE_MONO_DECK, BlueRoutineAgent, STRICT_BLUE_PERSONALITY, sampleBluePersonality } from '../routine-blue';
+import { GenericRoutineAgent, STRICT_GENERIC_PERSONALITY, sampleGenericPersonality } from '../routine-generic';
 import { connectStdioModel } from '../stdio-model';
 import { NAMED_DECKS, namedDeck } from '../named-decks';
 import { deckProblems, generateDeckPool, loadDeckPool, type DeckList } from '../decks';
@@ -64,6 +68,7 @@ const { values: args } = parseArgs({
     eval: { type: 'boolean', default: false },
     potential: { type: 'string' },
     samples: { type: 'string', default: '4' },
+    'log-file': { type: 'string' },
   },
 });
 
@@ -80,6 +85,8 @@ async function makeBaseAgent(): Promise<Agent> {
   if (args.policy === 'routine-hitomi-noise') return new HitomiRoutineAgent(sampleHitomiPersonality());
   if (args.policy === 'routine-blue') return new BlueRoutineAgent(STRICT_BLUE_PERSONALITY);
   if (args.policy === 'routine-blue-noise') return new BlueRoutineAgent(sampleBluePersonality());
+  if (args.policy === 'routine-generic') return new GenericRoutineAgent(STRICT_GENERIC_PERSONALITY);
+  if (args.policy === 'routine-generic-noise') return new GenericRoutineAgent(sampleGenericPersonality());
   return connectStdioModel();
 }
 
@@ -100,7 +107,23 @@ async function makeAgent(): Promise<{ agent: AuditAgent; guard?: GuardAgent }> {
 
 // ---- デッキ ----
 
+const isGeneric = args.policy?.startsWith('routine-generic') ?? false;
+const GENERIC_POOL = join(import.meta.dir, '..', '..', 'data', 'decks-2.json');
+
 async function pickDeck(): Promise<DeckList> {
+  if (isGeneric) {
+    const named = args['deck-name'];
+    if (named && Object.hasOwn(NAMED_DECKS, named)) return namedDeck(named);
+    const path = args.deck ? resolveFromCwd(args.deck) : GENERIC_POOL;
+    // loadDeckPool は未実装カードを含むデッキ・枚数の足りないデッキを除く
+    const pool = await loadDeckPool(path);
+    const deck = named ? pool.find(d => d.name === named) : pool[Math.floor(Math.random() * pool.length)];
+    if (!deck) {
+      const names = pool.map(d => d.name).join(', ');
+      throw new Error(named ? `デッキ ${named} が ${path} にありません（使えるデッキ: ${names}）` : `${path} に使えるデッキがありません`);
+    }
+    return deck;
+  }
   if (args.policy?.startsWith('routine-green') && !args.deck) return GREEN_MONO_DECK;
   if (args.policy?.startsWith('routine-hitomi') && !args.deck) return HITOMI_DEMETER_DECK;
   if (args.policy?.startsWith('routine-blue') && !args.deck) return BLUE_MONO_DECK;
@@ -115,6 +138,14 @@ async function pickDeck(): Promise<DeckList> {
   const problems = deckProblems(deck);
   if (problems.length) throw new Error(`デッキ ${deck.name} は使えません: ${problems.slice(0, 3).join(' / ')}`);
   return deck;
+}
+
+/** ml/runs/live/<日時>-<方策>.log */
+function defaultLogFile(): string {
+  const d = new Date();
+  const p = (n: number): string => String(n).padStart(2, '0');
+  const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+  return join(import.meta.dir, '..', '..', 'runs', 'live', `${stamp}-${args.policy ?? 'model'}.log`);
 }
 
 // ---- 接続 ----
@@ -149,6 +180,11 @@ function openRoom(ws: WebSocket, name: string): Promise<string> {
 }
 
 async function main(): Promise<void> {
+  const logFile = args['log-file'] ?? (isGeneric ? defaultLogFile() : undefined);
+  if (logFile) {
+    setLogFile(resolveFromCwd(logFile));
+    log(`[live] ログ: ${resolveFromCwd(logFile)}`);
+  }
   const deck = await pickDeck();
   const { agent, guard } = await makeAgent();
   const playerId = args.id ?? `ml-${crypto.randomUUID().slice(0, 8)}`;

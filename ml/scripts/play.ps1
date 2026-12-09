@@ -9,6 +9,8 @@
     routine-green    規定の緑単ルーチン（routine-green-noise で性格を抽選）
     routine-hitomi   規定のヒトミデメテルのルーチン（routine-hitomi-noise で性格を抽選）
     routine-blue     規定の青単（テトラ海洋）のルーチン（routine-blue-noise で性格を抽選）
+    routine-generic  汎用ルーチン。デッキは ml/data/decks-2.json から抽選（--deck-name 名前 で固定、--deck で別のプール）。
+                     判断の理由つきのログを ml/runs/live/ に保存する（routine-generic-noise で性格を抽選）
     greedy / random  モデルなしで接続を試す
   -Room（2 つ目の位置引数）を省略すると、ルームを作って ID を表示し、相手の参加を待つ。
   接続先は環境変数 GAME_SERVER_URL（既定 ws://localhost:5000）か --server。
@@ -26,11 +28,11 @@
 [CmdletBinding(PositionalBinding = $false)]
 param(
   [Parameter(Position = 0)]
-  [ValidateSet('model', 'routine', 'routine-noise', 'routine-green', 'routine-green-noise', 'routine-hitomi', 'routine-hitomi-noise', 'routine-blue', 'routine-blue-noise', 'greedy', 'random')]
+  [ValidateSet('model', 'routine', 'routine-noise', 'routine-green', 'routine-green-noise', 'routine-hitomi', 'routine-hitomi-noise', 'routine-blue', 'routine-blue-noise', 'routine-generic', 'routine-generic-noise', 'greedy', 'random')]
   [string]$Policy = 'model',
   [Parameter(Position = 1)][string]$Room = '',
   [string]$Ckpt = '',   # モデルのチェックポイント（環境変数 CKPT でも可）
-  [string]$Deck = '',   # モデルのデッキ: red / green / hitomi / blue（既定 red。ML_DECKS のプールの名前も可。環境変数 DECK でも可）
+  [string]$Deck = '',   # モデル・汎用ルーチンのデッキ: red / green / hitomi / blue（モデルの既定 red。プールのデッキ名も可。環境変数 DECK でも可）
   [string]$Name = '',   # 表示名（既定 model なら ML、ルーチンなら ルーチン）
   [switch]$Sample,      # 最善手ではなく方策の確率に従って選ぶ
   [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest
@@ -57,7 +59,12 @@ try {
     Invoke-Native $Py $argList
   } else {
     if (-not $Name) { if ($Policy -in @('greedy', 'random')) { $Name = $Policy } else { $Name = 'ルーチン' } }
-    $argList = @('run', 'ml/src/live/main.ts', '--policy', $Policy, '--name', $Name) + $roomArgs + @($Rest)
+    $deckArgs = @()
+    if ($Policy -like 'routine-generic*') {
+      if (-not $Deck) { $Deck = Get-EnvOr 'DECK' '' }
+      if ($Deck) { $deckArgs = @('--deck-name', $Deck) }
+    }
+    $argList = @('run', 'ml/src/live/main.ts', '--policy', $Policy, '--name', $Name) + $deckArgs + $roomArgs + @($Rest)
     Invoke-Native 'bun' $argList
   }
 } finally {

@@ -315,6 +315,19 @@ bun run ml/src/live/main.ts --policy routine --name ルーチン --room <ルー�
 `--policy routine-blue`（`routine-blue-noise`）で、規定の青単・テトラ海洋（[docs/blue-mono-routine.md](docs/blue-mono-routine.md)）を回す相手になります。
 サーバからは効果の起点イベントが届かないため、インターセプト（神風・一葉・トリトリ）は「自分のターンに出たユニットへの反応」とみなして判断します。
 
+### 汎用ルーチンと対戦する（ルーチンの改善用）
+
+`--policy routine-generic`（`routine-generic-noise`）で、汎用ルーチン（[docs/generic-routine.md](docs/generic-routine.md)）が参加します。
+デッキは `ml/data/decks-2.json` から抽選します（未実装カードを含むデッキは除く）。`--deck-name 赤単` で固定、`--deck <プール>` で別のプール、`--deck-name red` で規定のデッキ。
+判断ごとに理由（どの段で選んだか）を `← ④ 展開の計画: 召喚 A → 召喚 B` のように表示し、ログを `ml/runs/live/<日時>-routine-generic.log` に保存します（`--log-file` で変更）。
+おかしな手があったら、このログの該当行を添えて直す場所を探します。
+
+```sh
+bun run ml/src/live/main.ts --policy routine-generic --name 汎用                 # ルームを作って待つ（デッキは抽選）
+bun run ml/src/live/main.ts --policy routine-generic --deck-name バアル --room <ルームID>
+.\ml\scripts\play.ps1 routine-generic -Deck バアル                                  # PowerShell（sh は DECK=バアル ml/scripts/play.sh routine-generic）
+```
+
 `--room` を省略すると、ルームを作って ID を表示し、参加を待ちます。
 サーバ（the-fool）を手元で動かす場合は、`PORT=5000 bun run src/index.ts` のようにポートを指定してください（指定しないと Bun の既定の 3000 番で起動します）。
 
