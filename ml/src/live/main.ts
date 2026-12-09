@@ -25,7 +25,7 @@
 import { ENV, log, resolveFromCwd, setLogFile } from '../env';
 import { parseArgs } from 'node:util';
 import { config } from '@/config';
-import { GreedyAgent, RandomAgent, type Agent } from '../agents';
+import { GreedyAgent, MAX_MULLIGANS, RandomAgent, type Agent } from '../agents';
 import { RED_MONO_DECK, RoutineAgent, STRICT_PERSONALITY, samplePersonality } from '../routine';
 import {
   GREEN_MONO_DECK,
@@ -61,9 +61,11 @@ const { values: args } = parseArgs({
     deck: { type: 'string', default: process.env.ML_DECKS },
     'deck-name': { type: 'string' },
     policy: { type: 'string', default: 'model' },
-    'think-ms': { type: 'string', default: '800' },
+    'think-ms': { type: 'string', default: '200' },
     'display-ms': { type: 'string', default: '1500' },
     'quiet-ms': { type: 'string', default: '300' },
+    // マリガンは制限時間内なら何度でもできる。AI には制限を設けない（暴走の歯止めだけ）
+    'max-mulligans': { type: 'string', default: String(MAX_MULLIGANS) },
     guard: { type: 'boolean', default: false },
     eval: { type: 'boolean', default: false },
     potential: { type: 'string' },
@@ -205,7 +207,7 @@ async function main(): Promise<void> {
       displayMs: Number(args['display-ms']),
       quietMs: Number(args['quiet-ms']),
       maxActionsPerTurn: 30,
-      maxMulligans: 10,
+      maxMulligans: Number(args['max-mulligans']),
     },
     send,
     agent

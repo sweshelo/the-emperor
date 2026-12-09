@@ -16,7 +16,7 @@ import {
   type Observation,
   type PromptContext,
 } from './encode';
-import type { Agent } from './agents';
+import { MAX_MULLIGANS, type Agent } from './agents';
 import { activeStacks, installStackTracker } from './stack-tracker';
 import { Knowledge } from './knowledge';
 import { deckProblems, type DeckList } from './decks';
@@ -49,6 +49,10 @@ export interface GameOptions {
   gameId?: string;
   maxActionsPerTurn?: number;
   maxTotalActions?: number;
+  /**
+   * マリガンの引き直しの上限。COJ では制限時間内なら何度でも引き直せるので、AI には事実上の制限を設けない。
+   * 方策が引き直しを選び続けて試合が始まらない事態だけを防ぐ値（既定 MAX_MULLIGANS）
+   */
   maxMulligans?: number;
   /** 進行が無い状態がこの時間続いたら打ち切る（ミリ秒、実時間） */
   stallTimeoutMs?: number;
@@ -110,7 +114,7 @@ async function runGameUnsafe(
 ): Promise<GameRecord> {
   const maxActionsPerTurn = opts.maxActionsPerTurn ?? 30;
   const maxTotalActions = opts.maxTotalActions ?? 1500;
-  const maxMulligans = opts.maxMulligans ?? 10;
+  const maxMulligans = opts.maxMulligans ?? MAX_MULLIGANS;
   const stallTimeoutMs = opts.stallTimeoutMs ?? 20000;
   const gameId = opts.gameId ?? crypto.randomUUID();
 
