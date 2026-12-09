@@ -12,7 +12,6 @@
  * | fatalBlock | blunder | ブロックの選び方で、このターンに負ける見込みになった（別の選び方なら助かった） |
  * | idleAttacker | blunder / suspect | 相手にブロックで止められず、反撃の心配もないユニットを残してターンを終えた（殴り忘れ）。相手に伏せトリガーがあれば suspect |
  * | withdraw | suspect | 撤退した（意図がある場合もあるので数えるだけ） |
- * | mulliganRetry | suspect | マリガンで引き直した（繰り返す癖を見るため数えるだけ） |
  */
 import type { Player } from '@/package/core/class/Player';
 import { Unit } from '@/package/core/class/card';
@@ -35,7 +34,6 @@ export const BLUNDER_KINDS = [
   'fatalBlock',
   'idleAttacker',
   'withdraw',
-  'mulliganRetry',
 ] as const;
 export type BlunderKind = (typeof BLUNDER_KINDS)[number];
 
@@ -155,8 +153,6 @@ export function judgeDecision(req: DecisionRequest, index: number): Blunder | un
       return judgeMain(req, me, index);
     case 'block':
       return judgeBlock(req, me, index);
-    case 'mulligan':
-      return req.specs[index]?.kind === 'mulliganRetry' ? { kind: 'mulliganRetry', severity: 'suspect' } : undefined;
     default:
       return undefined;
   }
@@ -170,7 +166,6 @@ export const emptyBlunderCounts = (): BlunderCounts => ({
   fatalBlock: 0,
   idleAttacker: 0,
   withdraw: 0,
-  mulliganRetry: 0,
 });
 
 /** 悪手の数え上げ（判断の総数と、種類ごと・重さごとの数） */

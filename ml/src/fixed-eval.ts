@@ -133,7 +133,6 @@ const zero = (): BlunderCounts => ({
   fatalBlock: 0,
   idleAttacker: 0,
   withdraw: 0,
-  mulliganRetry: 0,
 });
 
 export interface Summary {
