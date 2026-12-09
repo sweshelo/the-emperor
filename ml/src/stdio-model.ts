@@ -52,6 +52,7 @@ export class StdioModel implements Agent {
     const res = await this.request({ t: 'infer', obs });
     const index = typeof res.a === 'number' ? res.a : 0;
     const value = typeof res.v === 'number' ? res.v : undefined;
+    const probs = Array.isArray(res.p) ? res.p.map((p: unknown) => (typeof p === 'number' ? p : 0)) : undefined;
     if (this.verbose && Array.isArray(res.p)) {
       // 上位の候補と確率（なぜその手を選んだかの手がかり）
       const top = res.p
@@ -61,7 +62,7 @@ export class StdioModel implements Agent {
         .map(({ p, i }) => `${req.kinds[i] ?? '?'}#${i} ${(p * 100).toFixed(0)}%`);
       log(`  候補上位: ${top.join(' / ')}`);
     }
-    return { index, value };
+    return { index, value, probs };
   }
 }
 

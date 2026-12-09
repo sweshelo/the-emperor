@@ -12,8 +12,14 @@
  * --policy routine-hitomi / routine-hitomi-noise は規定のヒトミデメテルを規定のルーチンで回す。
  * --policy routine-blue / routine-blue-noise は規定の青単（テトラ海洋）を規定のルーチンで回す。
  * --room を省略すると、既定のルールでルームを作って ID を表示し、相手の参加を待つ。
+ *
+ * --guard: 明らかな悪手（リーサルの見逃し・殴り忘れ・負ける見込みのアタックとブロック。src/blunders.ts）を別の手に替える。
+ * --eval: 評価器（src/evaluator.ts）でメインの操作のどのカードで行うかを選び直す。影 Core の上で試すので不正にはならない。
+ *   有利さの式の係数が要る（--potential、既定 ml/runs/potential/coef.json）。効果の選択肢の場面は、
+ *   対戦では操作の直前の盤面を保存できないため評価しない。
+ * どちらを付けても、試合の終わりに悪手の判定の数を表示する（付けなければ数えるだけ）。
  */
-import { ENV, log } from '../env';
+import { ENV, log, resolveFromCwd } from '../env';
 import { parseArgs } from 'node:util';
 import { config } from '@/config';
 import { GreedyAgent, RandomAgent, type Agent } from '../agents';
@@ -35,6 +41,12 @@ import { connectStdioModel } from '../stdio-model';
 import { NAMED_DECKS, namedDeck } from '../named-decks';
 import { deckProblems, generateDeckPool, loadDeckPool, type DeckList } from '../decks';
 import { LivePlayer, type OutMessage } from './player';
+import { join } from 'node:path';
+import { existsSync } from 'node:fs';
+import { EvaluatorAgent } from '../evaluator';
+import { loadPotential } from '../potential';
+import { AuditAgent, GuardAgent } from '../guard';
+import { BLUNDER_KINDS } from '../blunders';
 
 const { values: args } = parseArgs({
   options: {
@@ -48,12 +60,16 @@ const { values: args } = parseArgs({
     'think-ms': { type: 'string', default: '800' },
     'display-ms': { type: 'string', default: '1500' },
     'quiet-ms': { type: 'string', default: '300' },
+    guard: { type: 'boolean', default: false },
+    eval: { type: 'boolean', default: false },
+    potential: { type: 'string' },
+    samples: { type: 'string', default: '4' },
   },
 });
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
 
-async function makeAgent(): Promise<Agent> {
+async function makeBaseAgent(): Promise<Agent> {
   if (args.policy === 'greedy') return new GreedyAgent();
   if (args.policy === 'random') return new RandomAgent();
   if (args.policy === 'routine') return new RoutineAgent(STRICT_PERSONALITY);
@@ -65,6 +81,21 @@ async function makeAgent(): Promise<Agent> {
   if (args.policy === 'routine-blue') return new BlueRoutineAgent(STRICT_BLUE_PERSONALITY);
   if (args.policy === 'routine-blue-noise') return new BlueRoutineAgent(sampleBluePersonality());
   return connectStdioModel();
+}
+
+/** 評価器・安全網を重ね、最後に悪手の判定を数える記録係を被せる */
+async function makeAgent(): Promise<{ agent: AuditAgent; guard?: GuardAgent }> {
+  let agent = await makeBaseAgent();
+  if (args.eval) {
+    const p = args.potential ? resolveFromCwd(args.potential) : join(import.meta.dir, '..', '..', 'runs', 'potential', 'coef.json');
+    if (!existsSync(p)) throw new Error(`--eval には有利さの式の係数が要ります（--potential、既定 ${p}。fit_potential.py で作る）`);
+    agent = new EvaluatorAgent(agent, () => undefined, { potential: loadPotential(p), samples: Number(args.samples) });
+  }
+  const guard = args.guard ? new GuardAgent(agent, true) : undefined;
+  const audit = new AuditAgent(guard ?? agent, (req, index, b) => {
+    log(`  [audit] ${b.severity === 'blunder' ? '悪手' : '疑い'} ${b.kind}: ${req.specs[index]?.kind ?? '?'}`);
+  });
+  return { agent: audit, guard };
 }
 
 // ---- デッキ ----
@@ -119,7 +150,7 @@ function openRoom(ws: WebSocket, name: string): Promise<string> {
 
 async function main(): Promise<void> {
   const deck = await pickDeck();
-  const agent = await makeAgent();
+  const { agent, guard } = await makeAgent();
   const playerId = args.id ?? `ml-${crypto.randomUUID().slice(0, 8)}`;
   const ws = await connect(args.server);
   log(`[live] ${args.server} に接続しました（seed ${ENV.seed}）`);
@@ -162,6 +193,11 @@ async function main(): Promise<void> {
 
   const result = await player.done;
   ended = true;
+  const count = (c: Record<string, number>): string => BLUNDER_KINDS.filter(k => (c[k] ?? 0) > 0).map(k => `${k} ${c[k]}`).join('、') || 'なし';
+  log(
+    `[live] 判断 ${agent.tally.decisions}、悪手 ${count(agent.tally.blunders)}、疑い ${count(agent.tally.suspects)}` +
+      (guard ? `、安全網が直した ${count(guard.stats.fixed)}` : '')
+  );
   ws.close();
   process.exit(result.winner === playerId ? 0 : 2);
 }
