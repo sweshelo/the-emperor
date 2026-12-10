@@ -22,6 +22,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from .aux import deck_loss, hidden_loss, pad_ids
 from .model import PolicyValueNet, collate, model_device
 from .selfplay import Episode
 
@@ -37,6 +38,8 @@ class PPOConfig:
     value_coef: float = 0.5
     entropy_coef: float = 0.01
     aux_coef: float = 0.2
+    # 補助課題（belief）: 相手の残りカード全体の構成の予測
+    deck_coef: float = 0.1
     max_grad_norm: float = 1.0
 
 
@@ -101,6 +104,7 @@ def update(
     advs_l: list[float] = []
     rets_l: list[float] = []
     auxs: list[list[int]] = []
+    decks: list[list[int]] = []
     phi_abs: list[float] = []
     for ep in episodes:
         phis = [potential.phi(s.obs) for s in ep.steps] if potential is not None and beta else None
@@ -114,6 +118,7 @@ def update(
             advs_l.append(a_)
             rets_l.append(r_)
             auxs.append(s.aux)
+            decks.append(s.aux_deck)
     N = len(obs)
     if N == 0:
         return {}
@@ -126,18 +131,12 @@ def update(
     adv_all = torch.tensor(advs_l, device=dev)
     adv_all = (adv_all - adv_all.mean()) / (adv_all.std() + 1e-8)
     ret_all = torch.tensor(rets_l, device=dev)
-    # 補助課題の正解（相手の非公開カードの ID 一覧）を -1 埋めの表にしておく
-    K = max(1, max(len(x) for x in auxs))
-    aux_np = np.full((N, K), -1, dtype=np.int64)
-    for i, x in enumerate(auxs):
-        if x:
-            aux_np[i, : len(x)] = x
-    aux_idx = torch.from_numpy(aux_np).to(dev)
-    has_aux_all = aux_idx[:, 0] >= 0
-    vocab = model.dims.vocab
+    # 補助課題の正解（相手の非公開カード・残りカード全体の ID 一覧）を -1 埋めの表にしておく
+    aux_idx = pad_ids(auxs, dev)
+    deck_idx = pad_ids(decks, dev)
 
     model.train()
-    sums = torch.zeros(6, device=dev)  # policy, value, entropy, clipfrac, aux_loss, aux_recall10
+    sums = torch.zeros(8, device=dev)  # policy, value, entropy, clipfrac, aux_loss, aux_recall10, deck_loss, deck_mass
     n_mb = 0
     for _ in range(cfg.epochs):
         perm = torch.randperm(N, device=dev)
@@ -158,7 +157,7 @@ def update(
             adv = adv_all[idx]
             ret = ret_all[idx]
 
-            logits, value, hidden = model.forward_all(b)
+            logits, value, hidden, deck = model.forward_all(b)
             logp_all = F.log_softmax(logits, dim=-1)
             logp = logp_all.gather(1, a.unsqueeze(1)).squeeze(1)
             p = logp_all.exp()
@@ -167,23 +166,10 @@ def update(
             ratio = (logp - old_logp).exp()
             pl = -torch.min(ratio * adv, ratio.clamp(1 - cfg.clip, 1 + cfg.clip) * adv).mean()
             vl = F.mse_loss(value, ret)
-            # 補助課題: 相手の非公開カードの多ラベル分類（正解はシミュレータが知っている）
-            has_aux = has_aux_all[idx]
-            if bool(has_aux.any()):
-                ai = aux_idx[idx][has_aux]
-                valid = (ai >= 0).to(hidden.dtype)
-                h = hidden[has_aux]
-                target = torch.zeros(h.size(0), vocab, device=dev, dtype=hidden.dtype)
-                target.scatter_add_(1, ai.clamp(min=0), valid).clamp_(max=1.0)
-                al = F.binary_cross_entropy_with_logits(h, target)
-                with torch.no_grad():
-                    top = h.topk(10, dim=-1).indices
-                    hit = target.gather(1, top).sum(-1)
-                    recall = (hit / target.sum(-1).clamp(min=1)).mean()
-            else:
-                al = torch.zeros((), device=dev)
-                recall = torch.zeros((), device=dev)
-            loss = pl + cfg.value_coef * vl - cfg.entropy_coef * entropy + cfg.aux_coef * al
+            # 補助課題: 相手の非公開カードの多ラベル分類と、残りカード全体の構成（正解はシミュレータが知っている）
+            al, recall = hidden_loss(hidden, aux_idx[idx])
+            dl, dmass = deck_loss(deck, deck_idx[idx])
+            loss = pl + cfg.value_coef * vl - cfg.entropy_coef * entropy + cfg.aux_coef * al + cfg.deck_coef * dl
 
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -192,9 +178,9 @@ def update(
 
             with torch.no_grad():
                 clipfrac = ((ratio - 1).abs() > cfg.clip).float().mean()
-                sums += torch.stack([pl, vl, entropy, clipfrac, al, recall]).detach()
+                sums += torch.stack([pl, vl, entropy, clipfrac, al, recall, dl, dmass]).detach()
             n_mb += 1
-    keys = ("policy_loss", "value_loss", "entropy", "clipfrac", "aux_loss", "aux_recall10")
+    keys = ("policy_loss", "value_loss", "entropy", "clipfrac", "aux_loss", "aux_recall10", "deck_loss", "deck_mass")
     out: dict[str, Any] = dict(zip(keys, (sums / max(n_mb, 1)).cpu().tolist()))
     out["samples"] = N
     if phi_abs:

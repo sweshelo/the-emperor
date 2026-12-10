@@ -162,7 +162,7 @@ async function runGameUnsafe(
     const obs = builder.build(ctx, specs, prompt);
     if (WITH_POTENTIAL_FEATURES) obs.pf = potentialFeatures(core, playerId);
     // 補助課題の正解ラベル（観測とは別に渡す。判断の入力には使わない）
-    const aux = agent.wantsAux ? builder.hiddenTargets() : undefined;
+    const aux = agent.wantsAux ? builder.auxTargets() : undefined;
     pending++;
     try {
       const res = await agent.decide({

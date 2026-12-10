@@ -221,10 +221,10 @@ bun run ml/src/live/main.ts --deck ml/data/decks-2.json --deck-name 赤単 --pol
 
 クラウドで長時間回す手順は [cloud/README.md](cloud/README.md) を参照してください。
 
-## 観測フォーマット（v2 / v3）
+## 観測フォーマット（v2 / v3。v5 は「相手デッキの推定」）
 
 `encode.ts` の `OBS_VERSION`。入力の形が変わるとチェックポイントの互換が無くなるため、
-`train.py` / `analyze.py` は次元が一致しない場合に停止します（別の `--out` で学習し直す）。
+`train.py` / `analyze.py` は次元が一致しない場合に停止します（別の `--out` で学習し直すか、`--upgrade-obs` で引き継ぐ）。
 
 | 追加 | 内容 | 狙い |
 | --- | --- | --- |
@@ -240,6 +240,37 @@ bun run ml/src/live/main.ts --deck ml/data/decks-2.json --deck-name 赤単 --pol
 
 解決中のスタックは `the-fool` の `resolveStack` が pop してから解決するため `core.stack` に残りません。
 エンジンを改変せずに文脈を取るため、`src/stack-tracker.ts` で `Stack.prototype.resolve` を包んで追跡しています。
+
+## 相手デッキの推定（観測 v5・信念トークン）
+
+相手の公開情報から主軸を推定し、それに応じた動き（ジョカが来そうなら盤面を 3 体以下に、オベロンが来そうなら BP3000 以下を残さない、など）を
+**手書きのルールではなく学習で**身につけるための仕組みです。
+
+| 追加 | 内容 |
+| --- | --- |
+| 観測 v5 | 紫ゲージ（両者）、消滅ゾーン（両者、種類ごとに集約）、相手のジョーカー。ジョーカーで公開されるのはキャラクターと要求ゲージ量だけなので、使われるまでは同じキャラ・ゲージ量の候補を全て `count = 1/候補数` で並べる（相手のジョーカーの使用は対戦サーバの Sync に含まれず対戦時に再現できないので、使われても判明扱いにしない） |
+| 補助課題（残りカード全体） | 相手の「まだ正体を知らない残りカード全体」（手札・伏せ・山札）の構成を当てる。これが主軸の推定そのもの。ログの `deck_mass` は実際に残っているカードに置いた確率の合計（1 に近いほど当てている） |
+| 信念トークン（`--belief`） | 上の予測確率でカードの表現（ID・効果構造・テキスト）を重み付け平均し、状態に足す。方策は「全体破壊のカードが残っていそう」をカードの効果として参照できる。予測は補助課題だけで学び、方策の勾配では動かさない |
+| 主軸（`src/archetypes.ts`） | 学習には使わず、相手のプールの絞り込み（`<プール>#joka`）と評価の内訳だけに使う。ジョカ・オベロン・ヘブンズドラゴン・ライブオンステージ。`#<カードID>` でも指定できる |
+| 行動の物差し（`src/threat-probe.ts`） | fixed-eval で、相手の主軸ごとに A の勝率と、ターン終了時の盤面（平均ユニット数・4 体以上の割合・BP3000 以下・Lv2 以上）を集計する |
+
+古いチェックポイント（v4。例 ppo-v8）は、そのまま対戦・評価・再開できます（チェックポイントの版を環境変数 `ML_OBS_VERSION` でワーカーに渡し、古い形の観測を作る。
+v4 の観測がこの変更の前と同じであることは、12 試合の全観測のハッシュで確かめています）。
+新しい形に引き継ぐときは `--upgrade-obs`（と `--belief`）を付けます。足した列（紫ゲージ・ゾーンの印など）と信念トークンの重みは 0 で始まります。
+ただし新しく加わるカード（消滅ゾーン・相手のジョーカーの候補）はトークンとして Transformer に入るので、引き継いだ直後の判断も少しは変わりえます
+（盤面・手札などの既存の情報の扱いは引き継がれます）。オプティマイザの状態は作り直します。
+
+```sh
+# 1. 相手が主軸のカードを使ってくる状況を増やす（プールに無い主軸は、キーカードを差し込んだデッキを合成）
+bun run ml/src/archetype-decks.ts --pool ml/data/decks-2-train.json --min 8 --out ml/data/archetypes.json
+# 2. ppo-v8 を v5 + 信念トークンで引き継ぎ、主軸のデッキを混ぜた相手で PPO
+python3 ml/python/train.py --resume ml/runs/ppo-v8/ckpt_0119.pt --upgrade-obs --belief --out ml/runs/ppo-v9 \
+  --model-decks red,green,hitomi,blue,decks-2-train*4 --opponent mix \
+  --mix self,routine-generic@mirror,routine-generic@archetypes,routine-generic@decks-2-train,self,routine-generic@archetypes,routine,routine-green
+# 3. 主軸ごとの勝率と盤面の残し方を、引き継ぐ前後で比べる
+python3 ml/python/fixed_eval.py --ckpt ml/runs/ppo-v9/latest.pt -- --a model --b routine-generic \
+  --matchups decks-2-holdout:archetypes,decks-2-holdout:decks-2-holdout --seeds 100 --out runs/eval/v9-arch.jsonl
+```
 
 ## 語彙（カードID ↔ 埋め込み）の固定
 

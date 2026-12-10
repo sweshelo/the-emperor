@@ -6,7 +6,7 @@ import { runGame } from '../src/game';
 import { GreedyAgent, RandomAgent } from '../src/agents';
 import { deckProblems, generateDeckPool, isValidDeck, loadDeckPool } from '../src/decks';
 import catalog from '@/game-data/catalog';
-import { DIMS, VOCAB_SIZE } from '../src/encode';
+import { DIMS, GLOBAL_COLUMNS, VOCAB_SIZE } from '../src/encode';
 import { buildCardTable } from '../src/card-features';
 import { CARD_TEXT_DIM } from '../src/card-text';
 
@@ -183,15 +183,17 @@ describe('knowledge and auxiliary labels (v3)', () => {
     const [a, b] = pool;
     if (!a || !b) throw new Error('deck pool is empty');
     const greedy = new GreedyAgent();
-    // g の末尾2つ: 判明済み相手手札/7, 未判明の伏せトリガー/4
+    // 判明済み相手手札/7（列の位置は名前から引く。v5 で末尾に列が増えた）
+    const knownCol = GLOBAL_COLUMNS.indexOf('g:knownOppHand');
+    const oppHandCol = GLOBAL_COLUMNS.indexOf('g:oppHand');
     let violated = false;
     const spy = {
       name: 'spy',
       record: false,
       decide: async (req: Parameters<GreedyAgent['decide']>[0]) => {
         const g = req.obs.g;
-        const known = Math.round((g[g.length - 2] ?? 0) * 7);
-        const oppHand = Math.round((g[9] ?? 0) * 7);
+        const known = Math.round((g[knownCol] ?? 0) * 7);
+        const oppHand = Math.round((g[oppHandCol] ?? 0) * 7);
         if (known > oppHand) violated = true;
         return greedy.decide(req);
       },

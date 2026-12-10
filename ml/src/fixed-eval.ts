@@ -19,6 +19,8 @@
  * B のデッキを mirror にすると A と同じデッキ（例 decks-2-holdout:mirror は、手本に無いデッキどうしのミラー）。
  * 省略時は、B がルーチンならそのデッキのミラー、それ以外は pool:pool。
  * 悪手の判定は blunders.ts。両側の判断を数える（相手のルーチンの悪手率も物差しの確認になる）。
+ * 相手（B）のデッキの主軸（archetypes.ts）ごとに、A の勝率とターン終了時の盤面の残し方（threat-probe.ts）も集計する。
+ * 例 --matchups decks-2-holdout:decks-2#joka,decks-2-holdout:decks-2#oberon で主軸を指定して当てられる。
  *
  * stdout は推論のやり取りに使うことがあるので、試合ごとの結果は --out（JSON Lines）に、ログと集計は stderr に出す。
  */
@@ -38,6 +40,8 @@ import { connectStdioModel, type StdioModel } from './stdio-model';
 import { AuditAgent, GuardAgent } from './guard';
 import { BLUNDER_KINDS, totalOf, type BlunderCounts, type BlunderTally } from './blunders';
 import { paired, wilson } from './stats';
+import { archetypeLabel } from './archetypes';
+import { TurnEndProbe, addTurnEndStats, emptyTurnEndStats, type TurnEndStats } from './threat-probe';
 
 // ---------------- エージェントの指定 ----------------
 
@@ -87,6 +91,10 @@ interface SideRecord {
   blunders: BlunderCounts;
   suspects: BlunderCounts;
   guardFixed?: BlunderCounts;
+  /** デッキの主軸（archetypes.ts。当てはまらなければ other） */
+  archetype?: string;
+  /** ターン終了時の盤面の残し方 */
+  turnEnd?: TurnEndStats;
 }
 
 export interface FixedEvalRecord {
@@ -143,6 +151,14 @@ export interface Summary {
   winRateA: number;
   ci95: [number, number];
   byMatchup: Record<string, { games: number; winRateA: number; ci95: [number, number] }>;
+  /**
+   * B のデッキの主軸ごとの A の勝率と、A のターン終了時の盤面（平均ユニット数・4 体以上の割合・
+   * BP3000 以下 / Lv2 以上のユニットの平均数）。主軸に応じて盤面の残し方を変えているかを見る
+   */
+  byArchetypeB: Record<
+    string,
+    { games: number; winRateA: number; ci95: [number, number]; field: number; field4: number; lowBp: number; lv2: number }
+  >;
   /** 100 判断あたりの明らかな悪手の数（A / B） */
   blundersPer100: { a: number; b: number };
   /** 1 試合あたりの悪手・疑いの数（種類ごと） */
@@ -159,6 +175,23 @@ export function summarize(records: readonly FixedEvalRecord[]): Summary {
     const rs = ok.filter(r => r.matchup === m);
     const w = wilson(rs.filter(r => r.won).length, rs.length);
     byMatchup[m] = { games: rs.length, winRateA: w.rate, ci95: [w.lo, w.hi] };
+  }
+  const byArchetypeB: Summary['byArchetypeB'] = {};
+  for (const arch of new Set(ok.map(r => r.b.archetype ?? 'other'))) {
+    const rs = ok.filter(r => (r.b.archetype ?? 'other') === arch);
+    const w = wilson(rs.filter(r => r.won).length, rs.length);
+    const t = emptyTurnEndStats();
+    for (const r of rs) addTurnEndStats(t, r.a.turnEnd);
+    const per = (x: number): number => Number((x / Math.max(t.turns, 1)).toFixed(3));
+    byArchetypeB[arch] = {
+      games: rs.length,
+      winRateA: w.rate,
+      ci95: [w.lo, w.hi],
+      field: per(t.field),
+      field4: per(t.field4),
+      lowBp: per(t.lowBp),
+      lv2: per(t.lv2),
+    };
   }
   const side = (pick: (r: FixedEvalRecord) => SideRecord) => {
     const t: BlunderTally = { decisions: 0, blunders: zero(), suspects: zero() };
@@ -188,6 +221,7 @@ export function summarize(records: readonly FixedEvalRecord[]): Summary {
     winRateA: ci.rate,
     ci95: [ci.lo, ci.hi],
     byMatchup,
+    byArchetypeB,
     blundersPer100: { a: per100(A.t), b: per100(B.t) },
     perGameA: { blunders: perGame(A.t.blunders), suspects: perGame(A.t.suspects), guardFixed: perGame(A.fixed) },
     perGameB: { blunders: perGame(B.t.blunders), suspects: perGame(B.t.suspects) },
@@ -199,6 +233,15 @@ function printSummary(s: Summary): void {
   log(`  A の勝率 ${pct(s.winRateA)}（95% 信頼区間 ${pct(s.ci95[0])}〜${pct(s.ci95[1])}）`);
   for (const [m, v] of Object.entries(s.byMatchup)) {
     log(`  ${m}: ${pct(v.winRateA)}（${pct(v.ci95[0])}〜${pct(v.ci95[1])}、${v.games} 試合）`);
+  }
+  if (Object.keys(s.byArchetypeB).length > 1 || !s.byArchetypeB.other) {
+    log('  B の主軸ごと（A の勝率 / A のターン終了時: 平均ユニット数・4 体以上の割合・BP3000 以下・Lv2 以上）:');
+    for (const [arch, v] of Object.entries(s.byArchetypeB)) {
+      log(
+        `    ${arch}: ${pct(v.winRateA)}（${pct(v.ci95[0])}〜${pct(v.ci95[1])}、${v.games} 試合）` +
+          ` / ${v.field} 体・4 体以上 ${pct(v.field4)}・BP3000 以下 ${v.lowBp}・Lv2 以上 ${v.lv2}`
+      );
+    }
   }
   log(`  明らかな悪手（100 判断あたり）: A ${s.blundersPer100.a} / B ${s.blundersPer100.b}`);
   const line = (c: BlunderCounts): string =>
@@ -309,15 +352,16 @@ async function run(args: Cli): Promise<void> {
       for (const seatA of [0, 1]) {
         const room = new HeadlessRoom('fixed-eval');
         const recorder = specA.eval || specB.eval ? new WindowRecorder(room) : undefined;
-        const build = (spec: AgentSpec): { audit: AuditAgent; guard?: GuardAgent } => {
+        const build = (spec: AgentSpec): { audit: AuditAgent; guard?: GuardAgent; probe: TurnEndProbe } => {
           let ag = baseAgent(spec);
           if (spec.eval && potential) ag = new EvaluatorAgent(ag, () => recorder, { potential, samples: Number(args.samples) });
           const guard = spec.guard ? new GuardAgent(ag) : undefined;
-          return { audit: new AuditAgent(guard ?? ag), guard };
+          const audit = new AuditAgent(guard ?? ag);
+          return { audit, guard, probe: new TurnEndProbe(audit) };
         };
         const A = build(specA);
         const B = build(specB);
-        const agents: [Agent, Agent] = seatA === 0 ? [A.audit, B.audit] : [B.audit, A.audit];
+        const agents: [Agent, Agent] = seatA === 0 ? [A.probe, B.probe] : [B.probe, A.probe];
         const decks: [DeckList, DeckList] = seatA === 0 ? [deckA, deckB] : [deckB, deckA];
         Math.random = mulberry32(seed);
         const rec = await runGame(decks, agents, { room, stallTimeoutMs: specA.eval || specB.eval ? 300_000 : 60_000 });
@@ -339,6 +383,8 @@ async function run(args: Cli): Promise<void> {
             blunders: A.audit.tally.blunders,
             suspects: A.audit.tally.suspects,
             guardFixed: A.guard?.stats.fixed,
+            archetype: archetypeLabel(deckA),
+            turnEnd: A.probe.stats,
           },
           b: {
             agent: args.b,
@@ -347,6 +393,8 @@ async function run(args: Cli): Promise<void> {
             blunders: B.audit.tally.blunders,
             suspects: B.audit.tally.suspects,
             guardFixed: B.guard?.stats.fixed,
+            archetype: archetypeLabel(deckB),
+            turnEnd: B.probe.stats,
           },
         };
         records.push(r);

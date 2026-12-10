@@ -17,16 +17,13 @@ import torch
 import torch.nn.functional as F
 
 from . import checkpoint
-from .model import Dims, PolicyValueNet, collate
+from .model import PolicyValueNet, collate
 from .selfplay import ML_DIR, _dumps_line, _loads
 
 
 def load_model(ckpt_path: str) -> tuple[PolicyValueNet, dict[str, Any]]:
     ck = checkpoint.load(ckpt_path)
-    dims = Dims.from_json(ck["dims"])
-    a = ck.get("args", {})
-    model = PolicyValueNet(dims, d=a.get("d", 64), layers=a.get("layers", 2), text_dim=ck.get("text_dim", 0))
-    model.load_state_dict(ck["model"])
+    model = checkpoint.build_model(ck)
     model.eval()
     return model, ck
 

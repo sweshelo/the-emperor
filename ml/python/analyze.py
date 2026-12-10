@@ -17,7 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from coj_ml import checkpoint  # noqa: E402
-from coj_ml.model import Dims, PolicyValueNet, act  # noqa: E402
+from coj_ml.model import act  # noqa: E402
 from coj_ml.selfplay import Worker, play  # noqa: E402
 
 # ml/src/encode.ts と同じ並び
@@ -44,11 +44,8 @@ def main() -> None:
     args = ap.parse_args()
 
     ck = checkpoint.load(args.ckpt)
-    dims = Dims.from_json(ck["dims"])
     # 解析に使うワーカーの観測フォーマットと一致しているかは Worker 起動後に確認する
-    a = ck.get("args", {})
-    model = PolicyValueNet(dims, d=a.get("d", 64), layers=a.get("layers", 2), text_dim=ck.get("text_dim", 0))
-    model.load_state_dict(ck["model"])
+    model = checkpoint.build_model(ck)
 
     w = Worker(seed=12345, env=checkpoint.vocab_env(ck, Path(args.ckpt).parent))
     if w.dims != ck["dims"]:
