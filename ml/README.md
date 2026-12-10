@@ -306,6 +306,7 @@ PowerShell では `$env:ML_DECKS="ml/data/pool.json"` を先に実行してく�
 | `--sample` | 最善手ではなく方策の確率に従って選ぶ |
 | `--guard` | 明らかな悪手（リーサルの見逃し・殴り忘れ・負ける見込みのアタックとブロック）を、モデルの次に確率の高い悪手でない手に替える |
 | `--eval` | 評価器でメインの操作のどのカードで行うかを選び直す（`--potential`、既定 `ml/runs/potential/coef.json`）。効果の選択肢の場面は対象外 |
+| `--search` | メインの合法手をすべて影 Core で試して選び直す（`ml/src/search.ts`）。各候補を打ったあと残りの手番をモデルで、相手の次の手番を簡単な方策で進め、その盤面を有利さの式（`--potential`、無ければ既定の式）で比べる。モデルの手より良い手が見つかったときだけ替える。`--search-samples`（既定 2）/ `--search-steps`（既定 10）/ `--search-max`（既定 0＝全部）/ `--search-budget-ms`（既定 10000） |
 
 選んだ手・評価値（V(s)、-1〜+1 の勝率見込み）・上位候補の確率がターミナルに表示されます。
 モデルを使わずに接続だけ試すときは `bun run ml/src/live/main.ts --room <ID> --policy greedy` です。

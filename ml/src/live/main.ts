@@ -20,7 +20,13 @@
  * --eval: 評価器（src/evaluator.ts）でメインの操作のどのカードで行うかを選び直す。影 Core の上で試すので不正にはならない。
  *   有利さの式の係数が要る（--potential、既定 ml/runs/potential/coef.json）。効果の選択肢の場面は、
  *   対戦では操作の直前の盤面を保存できないため評価しない。
- * どちらを付けても、試合の終わりに悪手の判定の数を表示する（付けなければ数えるだけ）。
+ * --search: メインの操作の合法手をすべて試して選び直す（src/search.ts）。各候補を打ったあと、残りの手番をモデル（方策）で、
+ *   相手の次の手番を簡単な方策で進め、その盤面を有利さの式で比べる。モデルの手より良い手が見つかったときだけ替える。
+ *   --search-samples（伏せ札の埋め直し、既定 2）/ --search-steps（候補のあとに進める手数、既定 10）/
+ *   --search-max（試す候補の上限、既定 0＝全部）/ --search-budget-ms（1 判断の時間の上限、既定 10000）/
+ *   --search-margin（モデルの手よりこれだけ点数が高いときだけ替える）。
+ *   有利さの式の係数（--potential）がなければ既定の式を使う。
+ * どれを付けても、試合の終わりに悪手の判定の数を表示する（付けなければ数えるだけ）。
  */
 import { ENV, log, resolveFromCwd, setLogFile } from '../env';
 import { parseArgs } from 'node:util';
@@ -41,14 +47,15 @@ import {
 } from '../routine-hitomi';
 import { BLUE_MONO_DECK, BlueRoutineAgent, STRICT_BLUE_PERSONALITY, sampleBluePersonality } from '../routine-blue';
 import { GenericRoutineAgent, STRICT_GENERIC_PERSONALITY, sampleGenericPersonality } from '../routine-generic';
-import { connectStdioModel } from '../stdio-model';
+import { connectStdioModel, StdioModel } from '../stdio-model';
 import { NAMED_DECKS, namedDeck } from '../named-decks';
 import { deckProblems, generateDeckPool, loadDeckPool, type DeckList } from '../decks';
 import { LivePlayer, type OutMessage } from './player';
 import { join } from 'node:path';
 import { existsSync } from 'node:fs';
 import { EvaluatorAgent } from '../evaluator';
-import { loadPotential } from '../potential';
+import { loadPotential, POTENTIAL_FEATURES } from '../potential';
+import { DEFAULT_SEARCH, SearchAgent, fallbackPotential } from '../search';
 import { AuditAgent, GuardAgent } from '../guard';
 import { BLUNDER_KINDS } from '../blunders';
 
@@ -68,6 +75,12 @@ const { values: args } = parseArgs({
     'max-mulligans': { type: 'string', default: String(MAX_MULLIGANS) },
     guard: { type: 'boolean', default: false },
     eval: { type: 'boolean', default: false },
+    search: { type: 'boolean', default: false },
+    'search-samples': { type: 'string', default: String(DEFAULT_SEARCH.samples) },
+    'search-steps': { type: 'string', default: String(DEFAULT_SEARCH.rolloutSteps) },
+    'search-max': { type: 'string', default: String(DEFAULT_SEARCH.maxCandidates) },
+    'search-budget-ms': { type: 'string', default: String(DEFAULT_SEARCH.budgetMs) },
+    'search-margin': { type: 'string', default: String(DEFAULT_SEARCH.margin) },
     potential: { type: 'string' },
     samples: { type: 'string', default: '4' },
     'log-file': { type: 'string' },
@@ -93,10 +106,31 @@ async function makeBaseAgent(): Promise<Agent> {
 }
 
 /** 評価器・安全網を重ね、最後に悪手の判定を数える記録係を被せる */
-async function makeAgent(): Promise<{ agent: AuditAgent; guard?: GuardAgent }> {
+async function makeAgent(): Promise<{ agent: AuditAgent; guard?: GuardAgent; search?: SearchAgent }> {
   let agent = await makeBaseAgent();
+  const p = args.potential ? resolveFromCwd(args.potential) : join(import.meta.dir, '..', '..', 'runs', 'potential', 'coef.json');
+  let search: SearchAgent | undefined;
+  if (args.search) {
+    let pot = existsSync(p) ? loadPotential(p) : undefined;
+    if (!pot) {
+      log(`[live] 有利さの式の係数 ${p} がないので、既定の式で探索します（fit_potential.py か fit-potential-routines.ts で作れます）`);
+      pot = fallbackPotential(POTENTIAL_FEATURES);
+    }
+    // 続きの手番はログを出さない同じ方策で進める。ルーチンは状態を持つので別の実体を使う
+    const base = agent;
+    const rollout = base instanceof StdioModel ? base.quiet() : args.policy === 'model' ? base : await makeBaseAgent();
+    search = new SearchAgent(base, {
+      potential: pot,
+      rollout,
+      samples: Number(args['search-samples']),
+      rolloutSteps: Number(args['search-steps']),
+      maxCandidates: Number(args['search-max']),
+      budgetMs: Number(args['search-budget-ms']),
+      margin: Number(args['search-margin']),
+    });
+    agent = search;
+  }
   if (args.eval) {
-    const p = args.potential ? resolveFromCwd(args.potential) : join(import.meta.dir, '..', '..', 'runs', 'potential', 'coef.json');
     if (!existsSync(p)) throw new Error(`--eval には有利さの式の係数が要ります（--potential、既定 ${p}。fit_potential.py で作る）`);
     agent = new EvaluatorAgent(agent, () => undefined, { potential: loadPotential(p), samples: Number(args.samples) });
   }
@@ -104,7 +138,7 @@ async function makeAgent(): Promise<{ agent: AuditAgent; guard?: GuardAgent }> {
   const audit = new AuditAgent(guard ?? agent, (req, index, b) => {
     log(`  [audit] ${b.severity === 'blunder' ? '悪手' : '疑い'} ${b.kind}: ${req.specs[index]?.kind ?? '?'}`);
   });
-  return { agent: audit, guard };
+  return { agent: audit, guard, search };
 }
 
 // ---- デッキ ----
@@ -188,7 +222,7 @@ async function main(): Promise<void> {
     log(`[live] ログ: ${resolveFromCwd(logFile)}`);
   }
   const deck = await pickDeck();
-  const { agent, guard } = await makeAgent();
+  const { agent, guard, search } = await makeAgent();
   const playerId = args.id ?? `ml-${crypto.randomUUID().slice(0, 8)}`;
   const ws = await connect(args.server);
   log(`[live] ${args.server} に接続しました（seed ${ENV.seed}）`);
@@ -234,7 +268,11 @@ async function main(): Promise<void> {
   const count = (c: Record<string, number>): string => BLUNDER_KINDS.filter(k => (c[k] ?? 0) > 0).map(k => `${k} ${c[k]}`).join('、') || 'なし';
   log(
     `[live] 判断 ${agent.tally.decisions}、悪手 ${count(agent.tally.blunders)}、疑い ${count(agent.tally.suspects)}` +
-      (guard ? `、安全網が直した ${count(guard.stats.fixed)}` : '')
+      (guard ? `、安全網が直した ${count(guard.stats.fixed)}` : '') +
+      (search
+        ? `、探索 ${search.stats.searched} 回（替えた ${search.stats.overridden}、時間切れ ${search.stats.truncated}、` +
+          `平均 ${(search.stats.ms / Math.max(1, search.stats.searched) / 1000).toFixed(1)}s）`
+        : '')
   );
   ws.close();
   process.exit(result.winner === playerId ? 0 : 2);

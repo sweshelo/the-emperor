@@ -47,13 +47,22 @@ export class StdioModel implements Agent {
     });
   }
 
-  async decide(req: DecisionRequest): Promise<DecisionResult> {
+  /** ログを出さずに同じモデルで推論するエージェント（探索の中で続きの手番を進めるのに使う） */
+  quiet(): Agent {
+    return { name: 'model', record: false, decide: req => this.infer(req, false) };
+  }
+
+  decide(req: DecisionRequest): Promise<DecisionResult> {
+    return this.infer(req, this.verbose);
+  }
+
+  private async infer(req: DecisionRequest, verbose: boolean): Promise<DecisionResult> {
     const obs: Observation = req.obs;
     const res = await this.request({ t: 'infer', obs });
     const index = typeof res.a === 'number' ? res.a : 0;
     const value = typeof res.v === 'number' ? res.v : undefined;
     const probs = Array.isArray(res.p) ? res.p.map((p: unknown) => (typeof p === 'number' ? p : 0)) : undefined;
-    if (this.verbose && Array.isArray(res.p)) {
+    if (verbose && Array.isArray(res.p)) {
       // 上位の候補と確率（なぜその手を選んだかの手がかり）
       const top = res.p
         .map((p: unknown, i) => ({ p: typeof p === 'number' ? p : 0, i }))

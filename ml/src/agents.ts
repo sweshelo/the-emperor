@@ -76,6 +76,9 @@ export class GreedyAgent implements Agent {
   readonly name = 'greedy';
   readonly record = false;
 
+  /** @param firstOfTies 同点の候補から先頭を選ぶ（乱数を使わない。探索の中で続きの手番を進めるのに使う） */
+  constructor(private firstOfTies = false) {}
+
   private static readonly PRIORITY: Record<string, number> = {
     joker: 6,
     evolve: 5,
@@ -103,7 +106,7 @@ export class GreedyAgent implements Agent {
         bestIdx.push(i);
       } else if (p === best) bestIdx.push(i);
     });
-    const index = bestIdx[Math.floor(Math.random() * bestIdx.length)] ?? 0;
+    const index = (this.firstOfTies ? bestIdx[0] : bestIdx[Math.floor(Math.random() * bestIdx.length)]) ?? 0;
     return { index };
   }
 }

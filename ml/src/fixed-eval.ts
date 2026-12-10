@@ -13,7 +13,8 @@
  * そのため、2 つのモデルを同じ相手・同じ条件で測った結果は、条件ごとの勝敗の対で比べられる（--vs）。
  *
  * --a / --b のエージェント: model / greedy / random / ルーチンの名前（named-decks.ts の ROUTINES。性格は固定）。
- * 後ろに +eval（評価器）・+guard（悪手の安全網）を付けられる（例 model+eval+guard）。
+ * 後ろに +eval（評価器）・+search（メインの合法手の全探索。search.ts）・+guard（悪手の安全網）を付けられる（例 model+search+guard）。
+ * +search の設定は --search-samples / --search-steps / --search-max / --search-budget-ms / --search-margin。
  * --matchups: 「A のデッキ:B のデッキ」をカンマ区切りで。デッキは named-decks.ts の名前、pool
  * （ML_DECKS か自動生成デッキ）、ml/data/<名前>.json のプール、`<プール>/<デッキ名>` のどれか。プールからはシードで決まる 1 つを使う。
  * B のデッキを mirror にすると A と同じデッキ（例 decks-2-holdout:mirror は、手本に無いデッキどうしのミラー）。
@@ -33,8 +34,9 @@ import { deckProblems, generateDeckPool, loadDeckPool, type DeckList } from './d
 import { MIRROR_DECK, NAMED_DECKS, ROUTINES, deckCandidates, findRoutine, namedDeck } from './named-decks';
 import { WindowRecorder } from './sandbox';
 import { EvaluatorAgent } from './evaluator';
-import { loadPotential, type Potential } from './potential';
-import { connectStdioModel, type StdioModel } from './stdio-model';
+import { loadPotential, POTENTIAL_FEATURES, type Potential } from './potential';
+import { connectStdioModel, StdioModel } from './stdio-model';
+import { DEFAULT_SEARCH, SearchAgent, fallbackPotential } from './search';
 import { AuditAgent, GuardAgent } from './guard';
 import { BLUNDER_KINDS, totalOf, type BlunderCounts, type BlunderTally } from './blunders';
 import { paired, wilson } from './stats';
@@ -45,14 +47,17 @@ export interface AgentSpec {
   base: string;
   eval: boolean;
   guard: boolean;
+  search: boolean;
 }
 
 export function parseAgentSpec(s: string): AgentSpec {
   const [base = '', ...mods] = s.split('+').map(x => x.trim());
-  for (const m of mods) if (m !== 'eval' && m !== 'guard') throw new Error(`エージェントの修飾は +eval / +guard だけ: ${s}`);
+  for (const m of mods) {
+    if (m !== 'eval' && m !== 'guard' && m !== 'search') throw new Error(`エージェントの修飾は +eval / +guard / +search だけ: ${s}`);
+  }
   const known = ['model', 'greedy', 'random', ...ROUTINES.map(r => r.name)];
   if (!known.includes(base)) throw new Error(`エージェントは ${known.join(' / ')} のどれか: ${base}`);
-  return { base, eval: mods.includes('eval'), guard: mods.includes('guard') };
+  return { base, eval: mods.includes('eval'), guard: mods.includes('guard'), search: mods.includes('search') };
 }
 
 export interface Matchup {
@@ -241,6 +246,11 @@ const parseCli = () =>
       decks: { type: 'string', default: process.env.ML_DECKS },
       potential: { type: 'string' },
       samples: { type: 'string', default: '4' },
+      'search-samples': { type: 'string', default: String(DEFAULT_SEARCH.samples) },
+      'search-steps': { type: 'string', default: String(DEFAULT_SEARCH.rolloutSteps) },
+      'search-max': { type: 'string', default: String(DEFAULT_SEARCH.maxCandidates) },
+      'search-budget-ms': { type: 'string', default: String(DEFAULT_SEARCH.budgetMs) },
+      'search-margin': { type: 'string', default: String(DEFAULT_SEARCH.margin) },
       summary: { type: 'string' },
       vs: { type: 'string' },
     },
@@ -264,11 +274,33 @@ async function run(args: Cli): Promise<void> {
   let model: StdioModel | undefined;
   if (specA.base === 'model' || specB.base === 'model') model = await connectStdioModel(false);
   let potential: Potential | undefined;
-  if (specA.eval || specB.eval) {
+  if (specA.eval || specB.eval || specA.search || specB.search) {
     const p = args.potential ? resolveFromCwd(args.potential) : join(import.meta.dir, '..', 'runs', 'potential', 'coef.json');
-    if (!existsSync(p)) throw new Error(`+eval には有利さの式の係数が要る（--potential、既定 ${p}。fit_potential.py で作る）`);
-    potential = loadPotential(p);
+    if (existsSync(p)) potential = loadPotential(p);
+    else if (specA.eval || specB.eval) throw new Error(`+eval には有利さの式の係数が要る（--potential、既定 ${p}。fit_potential.py で作る）`);
+    else {
+      log(`[fixed-eval] 有利さの式の係数 ${p} がないので、既定の式で探索します`);
+      potential = fallbackPotential(POTENTIAL_FEATURES);
+    }
   }
+  const searchOpts = (base: Agent): Agent => {
+    if (!potential) throw new Error('potential not loaded');
+    // 続きの手番はログを出さない同じエージェントで進める（モデルなら確率のログを抑える）
+    // 貪欲は同点を乱数で選ぶので、続きの手番では先頭を選ぶ版を使う（候補ごとの続き方の運の差を減らす）
+    // ルーチンは手番の中の状態を持つので、続きの手番には別の実体を使う（本物の判断の状態を乱さない）
+    const routine = findRoutine(base.name);
+    const rollout =
+      base instanceof StdioModel ? base.quiet() : base instanceof GreedyAgent ? new GreedyAgent(true) : routine ? routine.make(true) : base;
+    return new SearchAgent(base, {
+      potential,
+      rollout,
+      samples: Number(args['search-samples']),
+      rolloutSteps: Number(args['search-steps']),
+      maxCandidates: Number(args['search-max']),
+      budgetMs: Number(args['search-budget-ms']),
+      margin: Number(args['search-margin']),
+    });
+  };
 
   const baseAgent = (spec: AgentSpec): Agent => {
     if (spec.base === 'model') {
@@ -311,6 +343,7 @@ async function run(args: Cli): Promise<void> {
         const recorder = specA.eval || specB.eval ? new WindowRecorder(room) : undefined;
         const build = (spec: AgentSpec): { audit: AuditAgent; guard?: GuardAgent } => {
           let ag = baseAgent(spec);
+          if (spec.search) ag = searchOpts(ag);
           if (spec.eval && potential) ag = new EvaluatorAgent(ag, () => recorder, { potential, samples: Number(args.samples) });
           const guard = spec.guard ? new GuardAgent(ag) : undefined;
           return { audit: new AuditAgent(guard ?? ag), guard };
@@ -320,7 +353,7 @@ async function run(args: Cli): Promise<void> {
         const agents: [Agent, Agent] = seatA === 0 ? [A.audit, B.audit] : [B.audit, A.audit];
         const decks: [DeckList, DeckList] = seatA === 0 ? [deckA, deckB] : [deckB, deckA];
         Math.random = mulberry32(seed);
-        const rec = await runGame(decks, agents, { room, stallTimeoutMs: specA.eval || specB.eval ? 300_000 : 60_000 });
+        const rec = await runGame(decks, agents, { room, stallTimeoutMs: specA.eval || specB.eval || specA.search || specB.search ? 300_000 : 60_000 });
         const r: FixedEvalRecord = {
           key: `${mu.a}:${mu.b}/${seed}/${seatA}`,
           matchup: `${mu.a}:${mu.b}`,

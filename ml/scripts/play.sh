@@ -19,9 +19,10 @@
 #   NAME=...             表示名（既定 model なら ML、ルーチンなら ルーチン）
 #   GAME_SERVER_URL=ws://localhost:5000
 #   SAMPLE=1             最善手ではなく方策の確率に従って選ぶ
-#   SEARCH=1             試合中に候補を影 Core で実際に試してから選ぶ（--eval）＋明らかな悪手を直す（--guard）。
-#                        --eval は ml/runs/potential/coef.json（fit_potential.py で作る）が要る。どちらか片方だけなら
-#                        引数に --guard / --eval を直接書く
+#   SEARCH=1             試合中にメインの合法手をすべて影 Core で試し、相手の次の手番まで進めて比べてから選ぶ（--search）
+#                        ＋明らかな悪手を直す（--guard）。有利さの式は ml/runs/potential/coef.json（無ければ既定の式）。
+#                        探索の設定は引数で: --search-samples 2 --search-steps 10 --search-max 0 --search-budget-ms 10000
+#                        （旧来の、同じ種類の中でカードだけ選び直す評価器は --eval）
 # 例: ml/scripts/play.sh model abcd1234
 #     DECK=green ml/scripts/play.sh            # 緑単のモデルがルームを作って待つ
 #     ml/scripts/play.sh routine-green abcd1234 # 緑単ルーチンを参加させる
@@ -45,7 +46,7 @@ if [ "$POLICY" = "model" ]; then
   [ -f "$CKPT" ] || { echo "チェックポイントが見つかりません: ${CKPT:-（未指定）}（CKPT=... で指定）" >&2; exit 1; }
   EXTRA=()
   [ -n "${SAMPLE:-}" ] && EXTRA=(--sample)
-  [ -n "${SEARCH:-}" ] && EXTRA+=(--eval --guard)
+  [ -n "${SEARCH:-}" ] && EXTRA+=(--search --guard)
   run "$PY" ml/python/play_live.py --ckpt "$CKPT" ${EXTRA[@]+"${EXTRA[@]}"} \
     --deck-name "${DECK:-red}" --name "${NAME:-ML}" ${ROOM[@]+"${ROOM[@]}"} "$@"
 else
