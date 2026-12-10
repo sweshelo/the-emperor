@@ -157,7 +157,17 @@ export interface Summary {
    */
   byArchetypeB: Record<
     string,
-    { games: number; winRateA: number; ci95: [number, number]; field: number; field4: number; lowBp: number; lv2: number }
+    {
+      games: number;
+      winRateA: number;
+      ci95: [number, number];
+      field: number;
+      field4: number;
+      lowBp: number;
+      lv2: number;
+      /** B が主軸のキーカードを使えた回数（1 試合あたり、主軸ごと） */
+      keyUsedB: Record<string, number>;
+    }
   >;
   /** 100 判断あたりの明らかな悪手の数（A / B） */
   blundersPer100: { a: number; b: number };
@@ -182,6 +192,10 @@ export function summarize(records: readonly FixedEvalRecord[]): Summary {
     const w = wilson(rs.filter(r => r.won).length, rs.length);
     const t = emptyTurnEndStats();
     for (const r of rs) addTurnEndStats(t, r.a.turnEnd);
+    const tb = emptyTurnEndStats();
+    for (const r of rs) addTurnEndStats(tb, r.b.turnEnd);
+    const keyUsedB: Record<string, number> = {};
+    for (const [k, v] of Object.entries(tb.keyUsed ?? {})) keyUsedB[k] = Number((v / Math.max(rs.length, 1)).toFixed(2));
     const per = (x: number): number => Number((x / Math.max(t.turns, 1)).toFixed(3));
     byArchetypeB[arch] = {
       games: rs.length,
@@ -191,6 +205,7 @@ export function summarize(records: readonly FixedEvalRecord[]): Summary {
       field4: per(t.field4),
       lowBp: per(t.lowBp),
       lv2: per(t.lv2),
+      keyUsedB,
     };
   }
   const side = (pick: (r: FixedEvalRecord) => SideRecord) => {
@@ -239,7 +254,12 @@ function printSummary(s: Summary): void {
     for (const [arch, v] of Object.entries(s.byArchetypeB)) {
       log(
         `    ${arch}: ${pct(v.winRateA)}（${pct(v.ci95[0])}〜${pct(v.ci95[1])}、${v.games} 試合）` +
-          ` / ${v.field} 体・4 体以上 ${pct(v.field4)}・BP3000 以下 ${v.lowBp}・Lv2 以上 ${v.lv2}`
+          ` / ${v.field} 体・4 体以上 ${pct(v.field4)}・BP3000 以下 ${v.lowBp}・Lv2 以上 ${v.lv2}` +
+          (Object.keys(v.keyUsedB).length
+            ? ` / B のキーカード使用（1 試合あたり）${Object.entries(v.keyUsedB)
+                .map(([k, n]) => `${k} ${n}`)
+                .join('、')}`
+            : '')
       );
     }
   }
