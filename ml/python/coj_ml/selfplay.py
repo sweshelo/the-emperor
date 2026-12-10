@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from .aux import split_aux
+from .aux_labels import split_aux
 
 try:
     # 観測の JSON は大きく、読み込みが Python 側の処理時間の多くを占めるので、あれば高速な orjson を使う

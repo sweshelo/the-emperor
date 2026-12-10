@@ -22,7 +22,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .aux import deck_loss, hidden_loss, pad_ids
+from .aux_labels import deck_loss, hidden_loss, pad_ids
 from .model import PolicyValueNet, collate, model_device
 from .selfplay import Episode
 

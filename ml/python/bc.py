@@ -36,7 +36,7 @@ import torch.nn.functional as F
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from coj_ml import checkpoint, evalsuite  # noqa: E402
-from coj_ml.aux import deck_loss, hidden_loss, pad_ids  # noqa: E402
+from coj_ml.aux_labels import deck_loss, hidden_loss, pad_ids  # noqa: E402
 from coj_ml.cards import DEFAULT_CARDS, DEFAULT_EMB, load_card_tables  # noqa: E402
 from coj_ml.evalsuite import EvalSpec  # noqa: E402
 from coj_ml.model import Dims, PolicyValueNet, act, collate, model_device  # noqa: E402
