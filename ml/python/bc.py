@@ -157,7 +157,8 @@ def main() -> None:
         "--pilots",
         default="",
         help="手本にするルーチン（カンマ区切り）。`ルーチン@デッキ` でデッキも指定できる"
-        "（例 routine-generic@decks-2）。省略時はデッキの決まったルーチン全部（汎用ルーチンは含まない）",
+        "（例 routine-generic@decks-2）。末尾の *N で重みを付けられる（例 routine-generic@decks-2-train*4）。"
+        "デッキを mirror にすると、もう一方の席と同じデッキで戦う。省略時はデッキの決まったルーチン全部（汎用ルーチンは含まない）",
     )
     ap.add_argument("--strict", action="store_true", help="ルーチンの性格を固定する（既定は試合ごとに抽選して手本を多様にする）")
     ap.add_argument("--buffer", type=int, default=100_000, help="学習に使う手本の局面数の上限（古いものから捨てる）")
@@ -220,9 +221,14 @@ def main() -> None:
         for p in pilots:
             if not evalsuite.is_pilot(p, routines):
                 raise SystemExit(f"--pilots に使えないルーチン: {p}（{', '.join(routines)}。`ルーチン@デッキ` も可）")
+            problem = evalsuite.deck_problem(evalsuite.pilot_deck(p, routines), w0, allow_mirror=True)
+            if problem:
+                raise SystemExit(f"--pilots の {p}: {problem}")
         # 既定の評価: パイロットのデッキが規定のデッキならモデルも同じデッキ（ミラー）、プールならモデルもプールから
+        # 重み（*N）を外し、同じパイロットは 1 回だけ評価する
+        eval_pilots = list(dict.fromkeys(evalsuite.split_weight(p)[0] for p in pilots))
         specs = [EvalSpec.parse(s) for s in args.eval_opponents.split(",") if s.strip()] or [
-            EvalSpec(p, d if d in w0.named_decks else None) for p in pilots for d in [evalsuite.pilot_deck(p, routines)]
+            EvalSpec(p, d if d in w0.named_decks else None) for p in eval_pilots for d in [evalsuite.pilot_deck(p, routines)]
         ]
         evalsuite.validate(specs, w0)
         if ck and ck.get("dims") != w0.dims:

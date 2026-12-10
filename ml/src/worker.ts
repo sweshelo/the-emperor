@@ -10,9 +10,13 @@
  *   routine-blue / routine-blue-strict は同じく規定の青単（テトラ海洋）
  *   routine-generic は汎用ルーチン（デッキはプールから）。どのルーチンも `名前@デッキ` でデッキを指定できる
  *   （例 routine-generic@red、routine-generic@decks-2/赤単。named-decks.ts の parsePilot）
- *   modelDecks: モデルの席のデッキを、この名前（named-decks.ts）から試合ごとに抽選する。省略・空ならプールから
+ *   modelDecks: モデルの席のデッキを、この一覧から試合ごとに抽選する。省略・空ならプールから。
+ *   項目は規定のデッキの名前（red など）、pool、ml/data/<名前>.json のプール（試合ごとにその中から抽選）、
+ *   `<プール>/<デッキ名>` のどれでもよく、末尾の `*N` で重みを付けられる（例 ["red","green","hitomi","blue","decks-2-train*4"]）
+ *   相手のパイロットのデッキを mirror にすると、その試合のモデルと同じデッキで戦う（例 routine-generic@mirror）
  *   {"cmd":"demo","games":N,"concurrency":C,"pilots":["routine","routine-green"],"strict":false}
- *   … ルーチン同士を戦わせ、両方の席の判断を模倣学習の手本として返す（席ごとに pilots から抽選）
+ *   … ルーチン同士を戦わせ、両方の席の判断を模倣学習の手本として返す（席ごとに pilots から抽選。`*N` で重み）
+ *   mirror のパイロットは、もう一方の席のデッキを使う（両方 mirror ならワーカーのプールから 1 つ選んで両方に）
  *   {"t":"act","res":[{"a":0}, ...]}       … 直前の infer に対する応答（送信順）
  *   {"cmd":"quit"}
  *
@@ -33,7 +37,7 @@ import { DIMS, VOCAB_IDS, missingFromCatalog, unknownToVocab, type Observation }
 import { runGame } from './game';
 import { GreedyAgent, RandomAgent, type Agent, type DecisionRequest, type DecisionResult } from './agents';
 import { generateDeckPool, loadDeckPool, type DeckList } from './decks';
-import { NAMED_DECKS, ROUTINES, deckSource, namedDeck, parsePilot } from './named-decks';
+import { MIRROR_DECK, NAMED_DECKS, ROUTINES, deckSource, expandWeighted, parsePilot } from './named-decks';
 import { RecordingAgent, emptyDemoStats } from './demo';
 import { POTENTIAL_FEATURES } from './potential';
 
@@ -122,7 +126,7 @@ interface PlayCommand {
   concurrency: number;
   opponent: Opponent;
   greedy: boolean;
-  /** モデルの席のデッキ（名前）。空ならプールから */
+  /** モデルの席のデッキの指定（重み `*N` を含む）。空ならプールから */
   modelDecks: string[];
 }
 
@@ -140,8 +144,11 @@ type Opponent = string;
 const isOpponent = (v: unknown): v is Opponent =>
   typeof v === 'string' && (v === 'self' || v === 'random' || v === 'greedy' || parsePilot(v) !== undefined);
 
+/** 相手の席のデッキ: 試合ごとに返す関数、または mirror（モデルと同じデッキ） */
+type SeatDeck = (() => DeckList) | typeof MIRROR_DECK;
+
 /** ベースラインの相手の作り方と、その相手が使うデッキ（undefined ならプールから） */
-async function makeBaseline(opponent: Opponent): Promise<{ agent: () => Agent; deck?: () => DeckList } | undefined> {
+async function makeBaseline(opponent: Opponent): Promise<{ agent: () => Agent; deck?: SeatDeck } | undefined> {
   switch (opponent) {
     case 'random':
       return { agent: () => new RandomAgent() };
@@ -152,17 +159,14 @@ async function makeBaseline(opponent: Opponent): Promise<{ agent: () => Agent; d
     default: {
       const pilot = parsePilot(opponent);
       if (!pilot) throw new Error(`unknown opponent: ${opponent}`);
-      return { agent: () => pilot.def.make(pilot.strict), deck: await deckSource(pilot.deck, pool) };
+      const deck = pilot.deck === MIRROR_DECK ? MIRROR_DECK : await deckSource(pilot.deck, pool);
+      return { agent: () => pilot.def.make(pilot.strict), deck };
     }
   }
 }
 
 const stringList = (v: unknown): string[] =>
   Array.isArray(v) ? v.flatMap(x => (typeof x === 'string' && x.trim() ? [x.trim()] : [])) : [];
-
-function checkDeckNames(names: string[]): void {
-  for (const n of names) namedDeck(n);
-}
 
 function parsePlay(v: Record<string, unknown>): PlayCommand {
   const opponent: Opponent = isOpponent(v.opponent) ? v.opponent : 'self';
@@ -181,7 +185,7 @@ function parseDemo(v: Record<string, unknown>): DemoCommand {
     games: typeof v.games === 'number' ? v.games : 16,
     concurrency: typeof v.concurrency === 'number' ? v.concurrency : 16,
     // 省略時はデッキの決まったルーチン全部（汎用ルーチンは `routine-generic@デッキ` で明示する）
-    pilots: pilots.length > 0 ? pilots : ROUTINES.flatMap(r => (r.deck ? [r.name] : [])),
+    pilots: pilots.length > 0 ? expandWeighted(pilots) : ROUTINES.flatMap(r => (r.deck ? [r.name] : [])),
     strict: v.strict === true,
   };
 }
@@ -210,8 +214,9 @@ const pickFrom = <T>(xs: T[]): T => {
 let gameCounter = 0;
 
 async function play(cmd: PlayCommand): Promise<void> {
-  checkDeckNames(cmd.modelDecks);
-  const modelDeck = (): DeckList => (cmd.modelDecks.length > 0 ? namedDeck(pickFrom(cmd.modelDecks)) : pickDeck());
+  // 名前の誤り・ファイルの読み込みはここで止める（重みは同じ項目を並べて表す）
+  const modelSources = await Promise.all(expandWeighted(cmd.modelDecks).map(d => deckSource(d, pool)));
+  const modelDeck = (): DeckList => (modelSources.length > 0 ? pickFrom(modelSources)() : pickDeck());
   const baseline = await makeBaseline(cmd.opponent);
   const t0 = performance.now();
   let started = 0;
@@ -225,15 +230,18 @@ async function play(cmd: PlayCommand): Promise<void> {
       const opponent = baseline?.agent();
       const seatAgent = (seat: number): Agent =>
         opponent && seat !== modelSeat ? opponent : new ModelAgent(bridge, seat, cmd.greedy);
-      const seatDeck = (seat: number): DeckList => {
-        if (!baseline) return modelDeck();
-        if (seat !== modelSeat) return baseline.deck?.() ?? pickDeck();
-        return modelDeck();
-      };
+      // 自己対戦は両方の席がモデルのデッキ。対ベースラインは相手のデッキ（mirror ならモデルと同じ）
+      const mine = modelDeck();
+      const other = !baseline
+        ? modelDeck()
+        : baseline.deck === MIRROR_DECK
+          ? mine
+          : (baseline.deck?.() ?? pickDeck());
+      const decks: [DeckList, DeckList] = baseline && modelSeat === 1 ? [other, mine] : [mine, other];
       const modelSeats = baseline ? [modelSeat] : [0, 1];
       running++;
       bridge.waitingCapacity = Math.max(1, cmd.opponent === 'self' ? running : Math.ceil(running / 2));
-      const rec = await runGame([seatDeck(0), seatDeck(1)], [seatAgent(0), seatAgent(1)], { gameId: gid });
+      const rec = await runGame(decks, [seatAgent(0), seatAgent(1)], { gameId: gid });
       running--;
       bridge.waitingCapacity = Math.max(1, running);
       send({
@@ -255,6 +263,17 @@ async function play(cmd: PlayCommand): Promise<void> {
   send({ t: 'done', games: cmd.games, seconds: (performance.now() - t0) / 1000 });
 }
 
+/** 2 つの席のデッキを決める。mirror の席はもう一方の席と同じデッキ。両方 mirror ならプールから 1 つ選んで両方に使う */
+function pairDecks(a: SeatDeck, b: SeatDeck): [DeckList, DeckList] {
+  if (a !== MIRROR_DECK && b !== MIRROR_DECK) return [a(), b()];
+  if (a !== MIRROR_DECK) {
+    const d = a();
+    return [d, d];
+  }
+  const d = b !== MIRROR_DECK ? b() : pickDeck();
+  return [d, d];
+}
+
 /** ルーチン同士の試合で、両方の席の判断を手本として返す */
 async function demo(cmd: DemoCommand): Promise<void> {
   // 各パイロットのデッキは先に解決する（ファイルのプールの読み込み・名前の誤りをここで止める）。
@@ -263,7 +282,8 @@ async function demo(cmd: DemoCommand): Promise<void> {
     cmd.pilots.map(async name => {
       const p = parsePilot(name);
       if (!p) throw new Error(`unknown pilot: ${name}（${ROUTINES.map(r => r.name).join(', ')}）`);
-      return { label: p.label, make: () => p.def.make(p.strict || cmd.strict), deck: await deckSource(p.deck, pool) };
+      const deck: SeatDeck = p.deck === MIRROR_DECK ? MIRROR_DECK : await deckSource(p.deck, pool);
+      return { label: p.label, make: () => p.def.make(p.strict || cmd.strict), deck };
     })
   );
   const t0 = performance.now();
@@ -277,7 +297,7 @@ async function demo(cmd: DemoCommand): Promise<void> {
       const [a0, a1] = agents;
       const [p0, p1] = pilots;
       if (!a0 || !a1 || !p0 || !p1) throw new Error('unreachable');
-      const rec = await runGame([p0.deck(), p1.deck()], [a0, a1], { gameId: gid });
+      const rec = await runGame(pairDecks(p0.deck, p1.deck), [a0, a1], { gameId: gid });
       const stats = emptyDemoStats();
       for (const a of agents) {
         stats.recorded += a.stats.recorded;

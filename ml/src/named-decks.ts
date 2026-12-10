@@ -71,6 +71,32 @@ export const ROUTINES: RoutineDef[] = [
   },
 ];
 
+/**
+ * 相手の席のデッキに使う特別な名前。その試合のモデル（または相手のパイロット）と同じデッキを使う（ミラー）。
+ * 例 routine-generic@mirror は、モデルが何のデッキを引いても汎用ルーチンが同じデッキで戦う
+ */
+export const MIRROR_DECK = 'mirror';
+
+/**
+ * 末尾の `*N` を重みとして取り出す（例 decks-2-train*3 → decks-2-train, 3）。
+ * デッキ・パイロットの一覧は、ここで項目を N 回並べたものとして抽選する
+ */
+export function splitWeight(spec: string): { spec: string; weight: number } {
+  const m = /^(.*)\*(\d+)$/.exec(spec.trim());
+  if (!m || m[1] === undefined || m[2] === undefined) return { spec: spec.trim(), weight: 1 };
+  const weight = Number(m[2]);
+  if (!Number.isInteger(weight) || weight < 1) throw new Error(`重みは 1 以上の整数です: ${spec}`);
+  return { spec: m[1].trim(), weight };
+}
+
+/** 重み付きの一覧を、項目を重みの数だけ並べた一覧に直す */
+export function expandWeighted(specs: string[]): string[] {
+  return specs.flatMap(s => {
+    const { spec, weight } = splitWeight(s);
+    return Array.from({ length: weight }, () => spec);
+  });
+}
+
 export function findRoutine(name: string): RoutineDef | undefined {
   return ROUTINES.find(r => r.name === name);
 }
@@ -87,6 +113,7 @@ export function namedDeck(name: string): DeckList {
  * - デッキは NAMED_DECKS の名前、pool（ワーカーのデッキプール = ML_DECKS）、または ml/data/<名前>.json のプール。
  *   プールは `<プール>/<デッキ名>` で 1 つに固定できる（例 routine-generic@decks-2/赤単）。固定しなければ試合ごとに抽選
  * - `-strict` は `@` の前でも後でもよい（Python の評価は末尾に付ける）
+ * - デッキに mirror（MIRROR_DECK）を書くと、その試合の相手（モデル）と同じデッキを使う。deckSource には渡さず、呼び出し側で扱う
  */
 export interface PilotSpec {
   /** 指定の文字列（そのまま手本の記録に残す） */
@@ -121,12 +148,13 @@ const DATA_DIR = join(import.meta.dir, '..', 'data');
 const poolFiles = new Map<string, Promise<DeckList[]>>();
 
 /**
- * デッキの指定を、試合ごとにデッキを返す関数に直す。pool はワーカーのデッキプール。
+ * デッキの指定を、候補のデッキの一覧に直す（規定のデッキと `<プール>/<デッキ名>` は 1 つ）。pool はワーカーのデッキプール。
  * ファイルのプールは loadDeckPool で読む（未実装カードを含むデッキなどは規定どおり除外される）
  */
-export async function deckSource(deck: string, pool: DeckList[], rng: () => number = Math.random): Promise<() => DeckList> {
+export async function deckCandidates(deck: string, pool: DeckList[]): Promise<DeckList[]> {
+  if (deck === MIRROR_DECK) throw new Error(`${MIRROR_DECK} は相手のパイロットのデッキにだけ使えます（モデルのデッキには使えません）`);
   const named = NAMED_DECKS[deck];
-  if (named) return () => named;
+  if (named) return [named];
   const slash = deck.indexOf('/');
   const poolName = slash >= 0 ? deck.slice(0, slash) : deck;
   const pick = slash >= 0 ? deck.slice(slash + 1) : undefined;
@@ -143,12 +171,18 @@ export async function deckSource(deck: string, pool: DeckList[], rng: () => numb
   if (pick !== undefined) {
     const d = decks.find(x => x.name === pick);
     if (!d) throw new Error(`デッキ ${pick} がプール ${poolName} にありません`);
-    return () => d;
+    return [d];
   }
   if (decks.length === 0) throw new Error(`デッキのプール ${poolName} が空です`);
+  return decks;
+}
+
+/** デッキの指定を、試合ごとにデッキを返す関数に直す（プールなら試合ごとに抽選） */
+export async function deckSource(deck: string, pool: DeckList[], rng: () => number = Math.random): Promise<() => DeckList> {
+  const decks = await deckCandidates(deck, pool);
   return () => {
     const d = decks[Math.floor(rng() * decks.length)];
-    if (!d) throw new Error(`デッキのプール ${poolName} が空です`);
+    if (!d) throw new Error(`デッキの指定 ${deck} の候補が空です`);
     return d;
   };
 }

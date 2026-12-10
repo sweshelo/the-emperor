@@ -19,7 +19,7 @@ param(
   [double]$Hours = -1,      # この時間で打ち切る（既定 0 = 無制限）
   [int]$Workers = 0,        # 対戦ワーカー数（既定 CPU コア数-2、最大 12）
   [int]$Games = 0,          # 1 イテレーション・1 ワーカーあたりの試合数（既定 11）
-  [string]$Decks = '',      # モデルのデッキ（既定 red,green）
+  [string]$Decks = '',      # モデルのデッキ（既定 red,green）。規定のデッキ・pool・ml/data/<名前>.json のプール・<プール>/<デッキ名>、末尾の *N で重み
   [string]$Mix = '',        # イテレーションごとに順に使う相手（既定 self,self,routine,routine-green）
   [string]$Eval = '',       # 定期評価の相手
   [int]$EvalEvery = 0,      # 評価の間隔（既定 20）

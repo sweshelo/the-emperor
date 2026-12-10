@@ -101,6 +101,16 @@ python3 ml/python/train.py --resume ml/runs/bc-rg/latest.pt --model-decks red,gr
 # 汎用ルーチンの手本も混ぜる（`ルーチン@デッキ`。規定のデッキに近いものを外して split-decks.ts で手本用・評価用に分けたプール。docs/generic-routine.md）
 ML_DECKS=ml/data/decks-2-holdout.json python3 ml/python/bc.py --pilots routine-generic@decks-2-train,routine,routine-green,routine-hitomi,routine-blue \
   --eval-opponents routine:red,routine-green:green,routine-hitomi:hitomi,routine-blue:blue,greedy,routine-generic@decks-2-holdout --out ml/runs/bc-generic-v2
+# 学習デッキを規定の 4 つから広げる（--model-decks / --pilots / --matchups 共通のデッキの指定）
+#   - 規定のデッキ（red など）、pool（ML_DECKS）、ml/data/<名前>.json のプール（試合ごとに抽選）、<プール>/<デッキ名>
+#   - 末尾の *N で重み（例 decks-2-train*4 は、規定のデッキ 1 つの 4 倍の頻度でプールから引く）
+#   - 相手のデッキを mirror にすると、その試合のモデルと同じデッキ（例 routine-generic@mirror。fixed-eval.ts は decks-2-holdout:mirror）
+ML_DECKS=ml/data/decks-2-holdout.json python3 ml/python/bc.py --pilots routine-generic@decks-2-train*4,routine-generic@mirror*2,routine,routine-green,routine-hitomi,routine-blue \
+  --eval-opponents routine:red,routine-green:green,routine-hitomi:hitomi,routine-blue:blue,routine-generic@mirror:decks-2-holdout --out ml/runs/bc-multi
+ML_DECKS=ml/data/decks-2-holdout.json python3 ml/python/train.py --resume ml/runs/bc-multi/latest.pt --out ml/runs/ppo-multi \
+  --model-decks red,green,hitomi,blue,decks-2-train*4 --opponent mix \
+  --mix self,routine-generic@mirror,routine,routine-green,routine-hitomi,routine-blue,routine-generic@mirror \
+  --eval-opponents routine:red,routine-green:green,routine-hitomi:hitomi,routine-blue:blue,routine-generic@mirror:decks-2-holdout
 # bc.py・train.py は 10 ラウンド/反復ごとに Bun のワーカーを作り直す（長く動かすと遅くなるため。--respawn-every 0 で無効）
 
 # 規定のデッキでルーチンと戦わせた対戦表（ミラーのマスが腕前の比較。目標 50%）

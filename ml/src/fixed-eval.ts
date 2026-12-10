@@ -14,8 +14,10 @@
  *
  * --a / --b のエージェント: model / greedy / random / ルーチンの名前（named-decks.ts の ROUTINES。性格は固定）。
  * 後ろに +eval（評価器）・+guard（悪手の安全網）を付けられる（例 model+eval+guard）。
- * --matchups: 「A のデッキ:B のデッキ」をカンマ区切りで。デッキは named-decks.ts の名前か pool
- * （ML_DECKS か自動生成デッキから、シードで決まる 1 つ）。省略時は、B がルーチンならそのデッキのミラー、それ以外は pool:pool。
+ * --matchups: 「A のデッキ:B のデッキ」をカンマ区切りで。デッキは named-decks.ts の名前、pool
+ * （ML_DECKS か自動生成デッキ）、ml/data/<名前>.json のプール、`<プール>/<デッキ名>` のどれか。プールからはシードで決まる 1 つを使う。
+ * B のデッキを mirror にすると A と同じデッキ（例 decks-2-holdout:mirror は、手本に無いデッキどうしのミラー）。
+ * 省略時は、B がルーチンならそのデッキのミラー、それ以外は pool:pool。
  * 悪手の判定は blunders.ts。両側の判断を数える（相手のルーチンの悪手率も物差しの確認になる）。
  *
  * stdout は推論のやり取りに使うことがあるので、試合ごとの結果は --out（JSON Lines）に、ログと集計は stderr に出す。
@@ -28,7 +30,7 @@ import { runGame } from './game';
 import { HeadlessRoom } from './room';
 import { GreedyAgent, RandomAgent, type Agent } from './agents';
 import { deckProblems, generateDeckPool, loadDeckPool, type DeckList } from './decks';
-import { NAMED_DECKS, ROUTINES, findRoutine, namedDeck } from './named-decks';
+import { MIRROR_DECK, NAMED_DECKS, ROUTINES, deckCandidates, findRoutine, namedDeck } from './named-decks';
 import { WindowRecorder } from './sandbox';
 import { EvaluatorAgent } from './evaluator';
 import { loadPotential, type Potential } from './potential';
@@ -66,11 +68,9 @@ export function parseMatchups(s: string | undefined, b: AgentSpec): Matchup[] {
   }
   return s.split(',').map(x => {
     const [a = '', bd = ''] = x.split(':').map(y => y.trim());
-    for (const d of [a, bd]) {
-      if (d !== 'pool' && !Object.hasOwn(NAMED_DECKS, d)) {
-        throw new Error(`デッキは ${[...Object.keys(NAMED_DECKS), 'pool'].join(' / ')} のどれか: ${d}`);
-      }
-    }
+    if (!a || !bd) throw new Error(`組は「A のデッキ:B のデッキ」: ${x}`);
+    if (a === MIRROR_DECK) throw new Error(`${MIRROR_DECK} は B のデッキにだけ使えます: ${x}`);
+    // プールのファイルの有無は run で読むときに確かめる
     return { a, b: bd };
   });
 }
@@ -281,10 +281,15 @@ async function run(args: Cli): Promise<void> {
     if (!r) throw new Error(`unknown agent: ${spec.base}`);
     return r.make(true);
   };
+  // デッキの指定ごとに候補を先に読んでおく（名前の誤り・ファイルが無いことをここで止める）
+  const candidates = new Map<string, DeckList[]>();
+  for (const name of new Set(matchups.flatMap(m => [m.a, m.b]))) {
+    if (name !== MIRROR_DECK) candidates.set(name, await deckCandidates(name, pool));
+  }
   const pickDeck = (name: string, seed: number): DeckList => {
-    if (name !== 'pool') return namedDeck(name);
-    const d = pool[Math.floor(mulberry32(seed ^ 0x5bd1e995)() * pool.length)];
-    if (!d) throw new Error('deck pool is empty');
+    const list = candidates.get(name) ?? [];
+    const d = list.length === 1 ? list[0] : list[Math.floor(mulberry32(seed ^ 0x5bd1e995)() * list.length)];
+    if (!d) throw new Error(`デッキの指定 ${name} の候補が空です`);
     return d;
   };
 
@@ -300,7 +305,7 @@ async function run(args: Cli): Promise<void> {
       if (k % shardN !== shardI) continue;
       const seed = gameSeed(seedBase, mi, k);
       const deckA = pickDeck(mu.a, seed);
-      const deckB = pickDeck(mu.b, seed + 1);
+      const deckB = mu.b === MIRROR_DECK ? deckA : pickDeck(mu.b, seed + 1);
       for (const seatA of [0, 1]) {
         const room = new HeadlessRoom('fixed-eval');
         const recorder = specA.eval || specB.eval ? new WindowRecorder(room) : undefined;
