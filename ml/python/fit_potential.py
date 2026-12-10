@@ -28,7 +28,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from coj_ml import checkpoint  # noqa: E402
-from coj_ml.model import Dims, PolicyValueNet, act  # noqa: E402
+from coj_ml.model import act  # noqa: E402
 from coj_ml.selfplay import Worker, play  # noqa: E402
 
 # 材料の説明（並びは ml/src/potential.ts の POTENTIAL_FEATURES。ワーカーの hello から受け取る）
@@ -50,10 +50,7 @@ UNITS = {
 
 def collect(args: argparse.Namespace) -> tuple[list[str], list[dict[str, Any]]]:
     ck = checkpoint.load(args.ckpt)
-    dims = Dims.from_json(ck["dims"])
-    a = ck.get("args", {})
-    model = PolicyValueNet(dims, d=a.get("d", 64), layers=a.get("layers", 2), text_dim=ck.get("text_dim", 0))
-    model.load_state_dict(ck["model"])
+    model = checkpoint.build_model(ck)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     model.to(dev)
 

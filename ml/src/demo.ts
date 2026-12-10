@@ -7,14 +7,14 @@
  * - discard を除くと候補が 1 つ以下になる判断も記録しない（モデルには問い合わせが来ない）
  */
 import type { Agent, DecisionRequest, DecisionResult } from './agents';
-import type { Observation } from './encode';
+import type { AuxTargets, Observation } from './encode';
 
 export interface DemoStep {
   obs: Observation;
   /** モデルの候補の並びでの選択 */
   a: number;
-  /** 補助課題の正解ラベル（相手の非公開カード） */
-  aux: number[];
+  /** 補助課題の正解ラベル（相手の非公開カード・残りカード全体） */
+  aux: AuxTargets;
 }
 
 export interface DemoStats {
@@ -67,7 +67,7 @@ export class RecordingAgent implements Agent {
       this.stats.skippedSingle++;
     } else {
       const obs = keep.length === req.n ? req.obs : filterCandidates(req.obs, keep);
-      this.steps.push({ obs, a: keep.indexOf(chosen), aux: req.aux ?? [] });
+      this.steps.push({ obs, a: keep.indexOf(chosen), aux: req.aux ?? { h: [], d: [] } });
       this.stats.recorded++;
     }
     return res;

@@ -57,8 +57,10 @@ def split_weight(spec: str) -> tuple[str, int]:
 
 
 def deck_problem(deck: str, worker: Worker, allow_mirror: bool = False) -> str | None:
-    """デッキの指定（規定のデッキ・pool・ml/data/<名前>.json・`<プール>/<デッキ名>`、`*N` の重み）が使えなければ理由を返す"""
+    """デッキの指定（規定のデッキ・pool・ml/data/<名前>.json・`<プール>/<デッキ名>`・`<プール>#<主軸>`、`*N` の重み）が使えなければ理由を返す"""
     name, _ = split_weight(deck)
+    # `<プール>#<主軸>` の絞り込みはワーカーが確かめる（主軸のデッキが無ければワーカーがエラーにする）
+    name = name.partition("#")[0]
     if name == MIRROR_DECK:
         return None if allow_mirror else f"{MIRROR_DECK} は相手のデッキにだけ使えます"
     if name in worker.named_decks or name == "pool":

@@ -7,6 +7,7 @@
 import type { Agent } from './agents';
 import { join } from 'node:path';
 import { loadDeckPool, type DeckList } from './decks';
+import { filterByArchetype } from './archetypes';
 import { GenericRoutineAgent, STRICT_GENERIC_PERSONALITY, sampleGenericPersonality } from './routine-generic';
 import { RED_MONO_DECK, RoutineAgent, STRICT_PERSONALITY, samplePersonality } from './routine';
 import {
@@ -112,6 +113,8 @@ export function namedDeck(name: string): DeckList {
  * - デッキを省くと、ルーチンの規定のデッキ（汎用ルーチンは pool）
  * - デッキは NAMED_DECKS の名前、pool（ワーカーのデッキプール = ML_DECKS）、または ml/data/<名前>.json のプール。
  *   プールは `<プール>/<デッキ名>` で 1 つに固定できる（例 routine-generic@decks-2/赤単）。固定しなければ試合ごとに抽選
+ * - `<プール>#<主軸>` で主軸（archetypes.ts）のキーカードを含むデッキに絞る（例 routine-generic@decks-2#joka）。
+ *   主軸の代わりにカード ID も書ける（例 decks-2#1-4-224）
  * - `-strict` は `@` の前でも後でもよい（Python の評価は末尾に付ける）
  * - デッキに mirror（MIRROR_DECK）を書くと、その試合の相手（モデル）と同じデッキを使う。deckSource には渡さず、呼び出し側で扱う
  */
@@ -151,8 +154,15 @@ const poolFiles = new Map<string, Promise<DeckList[]>>();
  * デッキの指定を、候補のデッキの一覧に直す（規定のデッキと `<プール>/<デッキ名>` は 1 つ）。pool はワーカーのデッキプール。
  * ファイルのプールは loadDeckPool で読む（未実装カードを含むデッキなどは規定どおり除外される）
  */
-export async function deckCandidates(deck: string, pool: DeckList[]): Promise<DeckList[]> {
-  if (deck === MIRROR_DECK) throw new Error(`${MIRROR_DECK} は相手のパイロットのデッキにだけ使えます（モデルのデッキには使えません）`);
+export async function deckCandidates(spec: string, pool: DeckList[]): Promise<DeckList[]> {
+  if (spec === MIRROR_DECK) throw new Error(`${MIRROR_DECK} は相手のパイロットのデッキにだけ使えます（モデルのデッキには使えません）`);
+  const hash = spec.indexOf('#');
+  if (hash >= 0) {
+    const decks = filterByArchetype(await deckCandidates(spec.slice(0, hash), pool), spec.slice(hash + 1));
+    if (decks.length === 0) throw new Error(`デッキの指定 ${spec}: 主軸 ${spec.slice(hash + 1)} のデッキがありません`);
+    return decks;
+  }
+  const deck = spec;
   const named = NAMED_DECKS[deck];
   if (named) return [named];
   const slash = deck.indexOf('/');

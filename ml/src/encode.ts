@@ -8,13 +8,38 @@ import catalog from '@/game-data/catalog';
 import type { Core } from '@/package/core/index';
 import type { Player } from '@/package/core/class/Player';
 import { Card, Intercept, Unit } from '@/package/core/class/card';
+import { Joker } from '@/package/core/class/card/Joker';
 import type { KeywordEffect } from '@/submodule/suit/types';
 import { cardEvents, commonEvents, internalEvents } from '@/game-data/effects/schema/events';
 import type { Knowledge } from './knowledge';
 import { CARD_TEXT_DIM } from './card-text';
 
-/** 観測フォーマットのバージョン。入力の形を変えたら上げる（古いチェックポイントとの取り違え防止） */
-export const OBS_VERSION = 4;
+/** 現在の観測フォーマットのバージョン。入力の形を変えたら上げる（古いチェックポイントとの取り違え防止） */
+export const LATEST_OBS_VERSION = 5;
+/**
+ * 実際に使う観測フォーマットのバージョン。
+ * 環境変数 ML_OBS_VERSION で古い形（4 以上）を指定でき、古いチェックポイントでもそのまま対戦・評価・学習の再開ができる。
+ * 新しい形は列を末尾に足すだけにしているので、古い形は「その版より後に足した列を除いたもの」になる（ADDED_IN）。
+ */
+export const OBS_VERSION = (() => {
+  const raw = process.env.ML_OBS_VERSION;
+  if (!raw) return LATEST_OBS_VERSION;
+  const v = Number(raw);
+  if (!Number.isInteger(v) || v < 4 || v > LATEST_OBS_VERSION) throw new Error(`invalid ML_OBS_VERSION: ${raw}`);
+  return v;
+})();
+/** 列（エンティティのゾーン・盤面特徴量）を足した版。ここに無い列は v4 からある */
+export const ADDED_IN: Readonly<Record<string, number>> = {
+  // v5: 消滅ゾーン（ヘブンズドラゴンのように消滅したカードを参照する効果がある）と紫ゲージ
+  'zone:myDelete': 5,
+  'zone:oppDelete': 5,
+  'zone:oppJoker': 5,
+  'g:myPurple': 5,
+  'g:oppPurple': 5,
+  'g:myDelete': 5,
+  'g:oppDelete': 5,
+};
+const inVersion = (name: string): boolean => (ADDED_IN[name] ?? 4) <= OBS_VERSION;
 
 /**
  * カードIDの語彙。0 はパディング、1 は「不明（伏せカード・語彙にないカード）」。
@@ -60,7 +85,7 @@ const HOLDOUT = new Set(
 );
 export const holdoutCards = (): ReadonlySet<string> => HOLDOUT;
 
-export const ZONES = [
+const ALL_ZONES = [
   'myHand',
   'myField',
   'myTrigger',
@@ -75,8 +100,16 @@ export const ZONES = [
   // v3: 記録係（knowledge.ts）による相手カードの判明情報
   'oppHandKnown',
   'oppSeen',
+  // v5: 消滅ゾーン（種類ごとに集約）
+  'myDelete',
+  'oppDelete',
+  // v5: 相手のジョーカー。公開されるのはキャラクターと要求ゲージ量だけなので、
+  // 判明していなければ、同じキャラ・ゲージ量のジョーカー全てを候補として count = 1/候補数 で並べる
+  'oppJoker',
 ] as const;
-export type Zone = (typeof ZONES)[number];
+export type Zone = (typeof ALL_ZONES)[number];
+/** 観測に使うゾーン（ML_OBS_VERSION が古ければ、その版に無いゾーンを除く） */
+export const ZONES: readonly Zone[] = ALL_ZONES.filter(z => inVersion(`zone:${z}`));
 
 const TYPES = ['unit', 'advanced_unit', 'intercept', 'trigger', 'joker', 'virus'] as const;
 const KEYWORDS: KeywordEffect[] = [
@@ -103,8 +136,59 @@ const EVENTS: string[] = [...cardEvents, ...commonEvents, ...internalEvents];
 
 /** 末尾の2つは v2 で追加: 集約枚数 / 選択を求めている効果元カードか */
 export const ENTITY_DIM = ZONES.length + TYPES.length + 7 + 6 + KEYWORDS.length + 2;
-const BASE_GLOBAL_DIM = 20;
-export const GLOBAL_DIM = BASE_GLOBAL_DIM + EVENTS.length + 2 + 2;
+
+/**
+ * 各列の名前（entityFeatures / globals と同じ並び）。
+ * 観測の形が変わったチェックポイントを引き継ぐとき、同じ名前の列の重みを写すのに使う（python/coj_ml/checkpoint.py の upgrade）。
+ */
+export const ENTITY_COLUMNS: readonly string[] = [
+  ...ZONES.map(z => `zone:${z}`),
+  ...TYPES.map(t => `type:${t}`),
+  ...Array.from({ length: 7 }, (_, i) => `color:${i}`),
+  'cost',
+  'bp',
+  'lv',
+  'active',
+  'booted',
+  'revealed',
+  ...KEYWORDS.map(k => `kw:${k}`),
+  'count',
+  'isSource',
+];
+const BASE_GLOBAL_COLUMNS = [
+  'myLife',
+  'oppLife',
+  'myCp',
+  'myCpMax',
+  'oppCpMax',
+  'round',
+  'isMyTurn',
+  'isFirst',
+  'myHand',
+  'oppHand',
+  'myDeck',
+  'oppDeck',
+  'myTrigger',
+  'oppTrigger',
+  'myJokerGauge',
+  'oppJokerGauge',
+  'myTrash',
+  'oppTrash',
+  'myField',
+  'oppField',
+].map(n => `g:${n}`);
+/** v5 で足した盤面特徴量（末尾に並ぶ） */
+const V5_GLOBAL_COLUMNS = ['g:myPurple', 'g:oppPurple', 'g:myDelete', 'g:oppDelete'].filter(inVersion);
+export const GLOBAL_COLUMNS: readonly string[] = [
+  ...BASE_GLOBAL_COLUMNS,
+  ...EVENTS.map(e => `event:${e}`),
+  'g:promptHasSource',
+  'g:promptSourceMine',
+  'g:knownOppHand',
+  'g:hiddenOppTrigger',
+  ...V5_GLOBAL_COLUMNS,
+];
+export const GLOBAL_DIM = GLOBAL_COLUMNS.length;
 export const MAX_ENTITIES = 128;
 
 export const CONTEXTS = ['main', 'unit', 'card', 'option', 'block', 'intercept', 'mulligan'] as const;
@@ -162,6 +246,14 @@ export interface Observation {
   pf?: number[];
 }
 
+/** 補助課題の正解ラベル（観測とは別に、学習側にだけ渡す） */
+export interface AuxTargets {
+  /** 相手の今の非公開カード（未判明の手札・伏せトリガー）の種類 */
+  h: number[];
+  /** 相手のまだ正体を知らない残りカード全体（手札・伏せ・山札）。1 枚ごと */
+  d: number[];
+}
+
 /** prompt で選択を求めている効果の文脈 */
 export interface PromptContext {
   /** 効果元のカード */
@@ -215,12 +307,54 @@ function cardState(card: Card, catalogOnly: boolean): { cost: number; bp: number
   };
 }
 
+type CatalogEntry = Card['catalog'];
+
+/** カタログの値だけで作る特徴量（盤面の状態を持たないカード: 集約・判明済みの伏せカード・ジョーカーの候補） */
+function catalogEntityFeatures(cat: CatalogEntry, zone: Zone, count: number): number[] {
+  const bp = cat.bp?.[0] ?? 0;
+  return [
+    ...oneHot(ZONES.length, ZONES.indexOf(zone)),
+    ...oneHot(TYPES.length, TYPES.findIndex(t => t === cat.type)),
+    ...oneHot(7, cat.color),
+    cat.cost / 10,
+    bp / 10000,
+    1 / 3,
+    0,
+    0,
+    0,
+    ...KEYWORDS.map(() => 0),
+    count / 3,
+    0, // isSource（build で設定）
+  ];
+}
+
+/** ジョーカーの公開情報（キャラクター・要求ゲージ量）→ 当てはまるジョーカーのカタログ ID */
+const JOKER_CANDIDATES: ReadonlyMap<string, readonly string[]> = (() => {
+  const m = new Map<string, string[]>();
+  for (const [id, c] of catalog) {
+    if (c.type !== 'joker') continue;
+    const key = `${c.name}|${c.gauge ?? ''}`;
+    const list = m.get(key);
+    if (list) list.push(id);
+    else m.set(key, [id]);
+  }
+  return m;
+})();
+
+/** 公開情報から見た、相手のジョーカーの候補（判明していないとき） */
+export function jokerCandidates(catalogId: string): readonly string[] {
+  const cat = catalog.get(catalogId);
+  if (!cat) return [catalogId];
+  return JOKER_CANDIDATES.get(`${cat.name}|${cat.gauge ?? ''}`) ?? [catalogId];
+}
+
 function entityFeatures(card: Card | undefined, zone: Zone, count: number = 1, catalogOnly: boolean = false): number[] {
   const z = oneHot(ZONES.length, ZONES.indexOf(zone));
   if (!card) {
     // 伏せカード：ゾーン以外は不明
     return [...z, ...Array.from({ length: ENTITY_DIM - ZONES.length }, () => 0)];
   }
+  if (catalogOnly) return catalogEntityFeatures(card.catalog, zone, count);
   const cat = card.catalog;
   const { cost, bp, lv, unit } = cardState(card, catalogOnly);
   const intercept = !catalogOnly && card instanceof Intercept ? card : undefined;
@@ -281,6 +415,34 @@ export class ObservationBuilder {
     });
   }
 
+  /**
+   * 相手のジョーカー。判明していなければ、公開情報（キャラ・要求ゲージ量）が同じ候補を確率つきで並べる。
+   * 相手がジョーカーを使った事実は対戦サーバの Sync に含まれず、対戦時に再現できないため、使われても判明扱いにはしない
+   * （学習時と対戦時で観測を揃える。tests/shadow.test.ts）
+   */
+  private addOppJoker(card: Card): void {
+    if (this.isKnown(card)) {
+      this.add(card, 'oppJoker', 1, card.id, true);
+      return;
+    }
+    const candidates = jokerCandidates(card.catalogId);
+    for (const id of candidates) {
+      const cat = catalog.get(id);
+      if (!cat) continue;
+      this.addCatalog(id, cat, 'oppJoker', 1 / candidates.length, `oppJoker:${card.id}:${id}`);
+    }
+  }
+
+  /** カードのインスタンスを持たない、カタログ上のカードを登録する（ジョーカーの候補） */
+  private addCatalog(catalogId: string, cat: CatalogEntry, zone: Zone, count: number, key: string): void {
+    if (this.index.has(key) || this.eid.length >= MAX_ENTITIES) return;
+    const row = vocab.get(catalogId) ?? UNKNOWN_CARD;
+    this.index.set(key, this.eid.length);
+    this.eid.push(HOLDOUT.has(catalogId) ? UNKNOWN_CARD : row);
+    this.fid.push(row);
+    this.ef.push(catalogEntityFeatures(cat, zone, count));
+  }
+
   private isKnown(card: Card): boolean {
     return this.knowledge?.isKnown(this.me.id, card) ?? false;
   }
@@ -298,6 +460,27 @@ export class ObservationBuilder {
       ids.add(vocab.get(c.catalogId) ?? UNKNOWN_CARD);
     }
     return [...ids];
+  }
+
+  /**
+   * 補助課題（v5）の正解ラベル: 相手の「まだ正体を知らない」残りカード全体（手札・伏せトリガー・山札）の
+   * 語彙インデックスを 1 枚ごとに並べたもの（同じカードは枚数ぶん繰り返す）。
+   * これを当てる課題が、相手デッキの主軸の推定になる。観測には絶対に含めないこと。
+   */
+  deckTargets(): number[] {
+    const opp = this.opp;
+    if (!opp) return [];
+    const out: number[] = [];
+    for (const c of [...opp.hand, ...opp.trigger, ...opp.deck]) {
+      if (this.isKnown(c) || (c instanceof Intercept && c.revealed)) continue;
+      out.push(vocab.get(c.catalogId) ?? UNKNOWN_CARD);
+    }
+    return out;
+  }
+
+  /** 補助課題の正解ラベル一式（h: 今の非公開カード、d: 残りカード全体） */
+  auxTargets(): AuxTargets {
+    return { h: this.hiddenTargets(), d: this.deckTargets() };
   }
 
   private add(card: Card, zone: Zone, count: number = 1, key: string = card.id, catalogOnly: boolean = false): number {
@@ -363,6 +546,19 @@ export class ObservationBuilder {
     ];
   }
 
+  /** v5 の盤面特徴量（V5_GLOBAL_COLUMNS と同じ並び）。紫ゲージは 0〜5 */
+  private v5Globals(): number[] {
+    const me = this.me;
+    const opp = this.opp;
+    const values: Record<string, number> = {
+      'g:myPurple': (me.purple ?? 0) / 5,
+      'g:oppPurple': (opp?.purple ?? 0) / 5,
+      'g:myDelete': me.delete.length / 20,
+      'g:oppDelete': (opp?.delete.length ?? 0) / 20,
+    };
+    return V5_GLOBAL_COLUMNS.map(c => values[c] ?? 0);
+  }
+
   build(ctx: DecisionContext, candidates: CandidateSpec[], prompt: PromptContext = {}): Observation {
     // 効果元カード（盤面にあれば既存エンティティ、無ければ追加）
     const src = prompt.source ? this.add(prompt.source, 'other') : -1;
@@ -384,10 +580,19 @@ export class ObservationBuilder {
     // 盤面・候補の後に、残り枠でデッキ残り（自分は中身を知っている）と捨札（公開情報）を入れる
     const opp = this.opp;
     // 相手がこれまでに見せたカード（インスタンス単位で重複なく集計）
-    if (opp && this.knowledge) this.addAggregated(this.knowledge.knownCardsOf(this.me.id, opp), 'oppSeen');
+    // ジョーカーは oppJoker で表す（v4 の観測を変えないためにも除く）
+    if (opp && this.knowledge)
+      this.addAggregated(
+        this.knowledge.knownCardsOf(this.me.id, opp).filter(c => !(c instanceof Joker)),
+        'oppSeen'
+      );
     this.addAggregated(this.me.deck, 'myDeck');
     this.addAggregated(this.me.trash, 'myTrash');
     if (opp) this.addAggregated(opp.trash, 'oppTrash');
+    if (ZONES.includes('myDelete')) this.addAggregated(this.me.delete, 'myDelete');
+    if (opp && ZONES.includes('oppDelete')) this.addAggregated(opp.delete, 'oppDelete');
+    // 相手のジョーカーの候補（候補の参照より後に入れ、エンティティの上限で候補の参照を押し出さない）
+    if (opp && ZONES.includes('oppJoker')) opp.joker.card.forEach(j => this.addOppJoker(j));
 
     const promptGlobals = [
       ...oneHot(EVENTS.length, prompt.event ? EVENTS.indexOf(prompt.event) : -1),
@@ -395,6 +600,7 @@ export class ObservationBuilder {
       prompt.source && prompt.source.owner.id === this.me.id ? 1 : 0,
       this.knownOppHand / 7,
       this.hiddenOppTrigger / 4,
+      ...this.v5Globals(),
     ];
     return {
       ctx: CONTEXTS.indexOf(ctx),
@@ -409,6 +615,18 @@ export class ObservationBuilder {
     };
   }
 }
+
+/**
+ * チェックポイントの引き継ぎ用の列の名前（DIMS とは別に渡す。DIMS は一致の確認に使うため）。
+ * addedIn に載っている列は、その版より前のチェックポイントには無い
+ */
+export const LAYOUT = {
+  obsVersion: OBS_VERSION,
+  latestObsVersion: LATEST_OBS_VERSION,
+  entity: ENTITY_COLUMNS,
+  global: GLOBAL_COLUMNS,
+  addedIn: ADDED_IN,
+};
 
 export const DIMS = {
   obsVersion: OBS_VERSION,

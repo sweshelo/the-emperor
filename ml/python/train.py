@@ -98,6 +98,20 @@ def main() -> None:
         default=PPOConfig.entropy_coef,
         help="エントロピー項の係数。下げると方策が決まった手に寄りやすい（再開時にもこの値を使う）",
     )
+    ap.add_argument(
+        "--belief",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="信念トークン（相手の残りカード全体を予測し、その期待値を判断に使う）。新規は有効、再開時はチェックポイントに合わせる。"
+        " --belief で古いチェックポイントに足すと、足した直後の判断は元のまま（状態に足す層を 0 で開始）",
+    )
+    ap.add_argument(
+        "--upgrade-obs",
+        action="store_true",
+        help="古い観測フォーマットのチェックポイント（例 v4 の ppo-v8）を現在のフォーマットで引き継ぐ。"
+        " 新しい列の重みは 0 で開始（新しいゾーンのカードはトークンとして加わるので判断は少し変わりうる）。オプティマイザは作り直す",
+    )
+    ap.add_argument("--deck-coef", type=float, default=None, help="補助課題（相手の残りカード全体の構成の予測）の重み。既定 0.1")
     ap.add_argument("--cards", default=str(DEFAULT_CARDS), help="カードの特徴表（なければ自動で書き出す）")
     ap.add_argument("--card-emb", default=str(DEFAULT_EMB), help="テキスト埋め込み（embed_cards.py の出力）")
     ap.add_argument("--no-text", action="store_true", help="テキスト埋め込みを使わない")
@@ -162,6 +176,9 @@ def main() -> None:
     # 再開時はチェックポイントの語彙でワーカーを起動する（カタログ更新で埋め込みがずれないように）
     ck = checkpoint.load(args.resume) if args.resume else None
     env = checkpoint.vocab_env(ck, out)
+    if args.upgrade_obs:
+        # 現在の観測フォーマットでワーカーを起動し、重みを写して引き継ぐ
+        env.pop("ML_OBS_VERSION", None)
     potential: Potential | None = None
     if args.shaping > 0:
         if not args.potential:
@@ -175,12 +192,12 @@ def main() -> None:
         return args.seed * 1000 + run_salt * 100 + i + 1 + gen * 1_000_003
 
     workers = [Worker(seed=worker_seed(i), env=env) for i in range(args.workers)]
-    if ck and ck.get("dims") != workers[0].dims:
+    if ck and ck.get("dims") != workers[0].dims and not args.upgrade_obs:
         for w in workers:
             w.close()
         raise SystemExit(
             f"チェックポイントの入力次元が現在の観測と一致しません（{ck.get('dims')} != {workers[0].dims}）。"
-            " 観測フォーマットが変わっているため、別の --out で学習し直してください。"
+            " 引き継ぐなら --upgrade-obs を付けてください（別の --out を推奨）。"
         )
     vocab = workers[0].vocab
     # 相手・デッキの名前はワーカーが知っている（規定のデッキとルーチンの一覧）ので、起動後に確かめる
@@ -211,20 +228,34 @@ def main() -> None:
         args.d = ck_args.get("d", 64) if ck else 128
     if args.layers is None:
         args.layers = ck_args.get("layers", 2) if ck else 4
-    model = PolicyValueNet(dims, d=args.d, layers=args.layers, text_dim=text_dim, id_dropout=args.id_dropout)
+    if args.belief is None:
+        args.belief = checkpoint.has_belief(ck["model"]) if ck else True
+    model = PolicyValueNet(dims, d=args.d, layers=args.layers, text_dim=text_dim, id_dropout=args.id_dropout, belief=args.belief)
     model.set_card_tables(struct, text)
-    model.to(train_dev)
     cfg = PPOConfig(lr=args.lr, entropy_coef=args.entropy_coef)
-    opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
+    if args.deck_coef is not None:
+        cfg.deck_coef = args.deck_coef
     start = 0
     total_games = 0
+    same_shape = True
     if ck:
         if ck.get("text_dim", 0) != text_dim:
             raise SystemExit(f"チェックポイントのテキスト埋め込み次元 {ck.get('text_dim', 0)} != 現在 {text_dim}。")
-        model.load_state_dict(ck["model"])
+        same_shape = ck.get("dims") == workers[0].dims and checkpoint.has_belief(ck["model"]) == args.belief
+        if same_shape:
+            model.load_state_dict(ck["model"])
+        else:
+            for note in checkpoint.transfer(model, ck, workers[0].dims, workers[0].layout):
+                print(f"[transfer] {note}", flush=True)
         # 表は最新の特徴表で上書き（LLM 出力の修正を反映。形が同じなら学習済みの射影はそのまま使える）
         model.set_card_tables(struct, text)
-        opt.load_state_dict(ck["opt"])
+    model.to(train_dev)
+    opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
+    if ck:
+        if same_shape:
+            opt.load_state_dict(ck["opt"])
+        else:
+            print("[transfer] モデルの形が変わったため、オプティマイザの状態は引き継がずに作り直します", flush=True)
         # 学習率はオプティマイザの状態と一緒に読み込まれるので、--lr で上書きする（模倣学習から始める場合など）
         for group in opt.param_groups:
             if group["lr"] != args.lr:
@@ -319,6 +350,7 @@ def main() -> None:
                 f"({rec['games_per_sec']}/s) samples={stats.get('samples', 0)} "
                 f"vloss={stats.get('value_loss', 0):.3f} ent={stats.get('entropy', 0):.3f} "
                 f"aux_r10={stats.get('aux_recall10', 0):.3f} "
+                + (f"deck_mass={stats.get('deck_mass', 0):.3f} " if args.belief else "")
                 + (f"shaping={beta:.2f} " if potential is not None else "")
                 + f"play={t_play:.1f}s train={t_train:.1f}s"
             )

@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from .aux_labels import split_aux
+
 try:
     # 観測の JSON は大きく、読み込みが Python 側の処理時間の多くを占めるので、あれば高速な orjson を使う
     import orjson
@@ -48,6 +50,8 @@ class Step:
     logp: float
     v: float
     aux: list[int] = field(default_factory=list)
+    # 補助課題（belief）: 相手のまだ見ていない残りカード全体（1 枚ごとの語彙インデックス）
+    aux_deck: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -97,6 +101,8 @@ class Worker:
         if hello.get("t") != "hello":
             raise RuntimeError(f"unexpected hello: {hello}")
         self.dims: dict[str, Any] = hello["dims"]
+        # 列の名前（観測の形が変わったチェックポイントの引き継ぎ用。古いワーカーは送らない）
+        self.layout: dict[str, Any] = hello.get("layout") or {}
         self.vocab: list[str] = hello.get("vocab", [])
         self.decks: list[str] = hello.get("decks", [])
         self.pf_names: list[str] = hello.get("pfNames", [])
@@ -201,7 +207,7 @@ def play(
         res = infer([r["obs"] for r in reqs], [bool(r.get("greedy")) for r in reqs])
         for r, out in zip(reqs, res):
             traj.setdefault((r["gid"], r["seat"]), []).append(
-                Step(r["obs"], out["a"], out["logp"], out["v"], r.get("aux") or [])
+                Step(r["obs"], out["a"], out["logp"], out["v"], *split_aux(r.get("aux")))
             )
         i = 0
         for w, m in msgs:
@@ -298,7 +304,7 @@ def collect_demos(
             elif t == "demo":
                 winner = msg.get("winner")
                 for seat, rec in enumerate(msg.pop("seats", [])):
-                    steps = [Step(st["obs"], int(st["a"]), 0.0, 0.0, st.get("aux") or []) for st in rec["steps"]]
+                    steps = [Step(st["obs"], int(st["a"]), 0.0, 0.0, *split_aux(st.get("aux"))) for st in rec["steps"]]
                     if not steps:
                         continue
                     reward = 0.0 if winner is None else (1.0 if winner == seat else -1.0)
