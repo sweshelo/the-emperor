@@ -11,6 +11,8 @@
  * --policy routine-green / routine-green-noise は規定の緑単（神風テトラかぐや）を規定のルーチンで回す。
  * --policy routine-hitomi / routine-hitomi-noise は規定のヒトミデメテルを規定のルーチンで回す。
  * --policy routine-blue / routine-blue-noise は規定の青単（テトラ海洋）を規定のルーチンで回す。
+ * --policy routine-chinju / routine-chinju-noise は珍獣（ml/data/new-decks.json の chinju と同じ）を珍獣のルーチンで回す。
+ *   判断の理由つきのログを ml/runs/live/ に保存する。
  * --policy routine-generic / routine-generic-noise は汎用ルーチン。デッキは --deck のプール（既定 ml/data/decks-2.json、
  *   未実装カードを含むデッキは除く）から --deck-name で選ぶ（省略で抽選）。規定のデッキ（red など）の名前も可。
  *   判断ごとに理由（どの段で選んだか）をログに出し、ログを ml/runs/live/ に保存する（--log-file で変更）。
@@ -41,6 +43,7 @@ import {
 } from '../routine-hitomi';
 import { BLUE_MONO_DECK, BlueRoutineAgent, STRICT_BLUE_PERSONALITY, sampleBluePersonality } from '../routine-blue';
 import { GenericRoutineAgent, STRICT_GENERIC_PERSONALITY, sampleGenericPersonality } from '../routine-generic';
+import { CHINJU_DECK, ChinjuRoutineAgent, STRICT_CHINJU_PERSONALITY, sampleChinjuPersonality } from '../routine-chinju';
 import { connectStdioModel } from '../stdio-model';
 import { NAMED_DECKS, namedDeck } from '../named-decks';
 import { deckProblems, generateDeckPool, loadDeckPool, type DeckList } from '../decks';
@@ -87,6 +90,8 @@ async function makeBaseAgent(): Promise<Agent> {
   if (args.policy === 'routine-hitomi-noise') return new HitomiRoutineAgent(sampleHitomiPersonality());
   if (args.policy === 'routine-blue') return new BlueRoutineAgent(STRICT_BLUE_PERSONALITY);
   if (args.policy === 'routine-blue-noise') return new BlueRoutineAgent(sampleBluePersonality());
+  if (args.policy === 'routine-chinju') return new ChinjuRoutineAgent(STRICT_CHINJU_PERSONALITY);
+  if (args.policy === 'routine-chinju-noise') return new ChinjuRoutineAgent(sampleChinjuPersonality());
   if (args.policy === 'routine-generic') return new GenericRoutineAgent(STRICT_GENERIC_PERSONALITY);
   if (args.policy === 'routine-generic-noise') return new GenericRoutineAgent(sampleGenericPersonality());
   return connectStdioModel();
@@ -110,6 +115,7 @@ async function makeAgent(): Promise<{ agent: AuditAgent; guard?: GuardAgent }> {
 // ---- デッキ ----
 
 const isGeneric = args.policy?.startsWith('routine-generic') ?? false;
+const isChinju = args.policy?.startsWith('routine-chinju') ?? false;
 const GENERIC_POOL = join(import.meta.dir, '..', '..', 'data', 'decks-2.json');
 
 async function pickDeck(): Promise<DeckList> {
@@ -126,6 +132,7 @@ async function pickDeck(): Promise<DeckList> {
     }
     return deck;
   }
+  if (isChinju && !args.deck) return CHINJU_DECK;
   if (args.policy?.startsWith('routine-green') && !args.deck) return GREEN_MONO_DECK;
   if (args.policy?.startsWith('routine-hitomi') && !args.deck) return HITOMI_DEMETER_DECK;
   if (args.policy?.startsWith('routine-blue') && !args.deck) return BLUE_MONO_DECK;
@@ -182,7 +189,7 @@ function openRoom(ws: WebSocket, name: string): Promise<string> {
 }
 
 async function main(): Promise<void> {
-  const logFile = args['log-file'] ?? (isGeneric ? defaultLogFile() : undefined);
+  const logFile = args['log-file'] ?? (isGeneric || isChinju ? defaultLogFile() : undefined);
   if (logFile) {
     setLogFile(resolveFromCwd(logFile));
     log(`[live] ログ: ${resolveFromCwd(logFile)}`);
@@ -206,7 +213,8 @@ async function main(): Promise<void> {
       thinkMs: Number(args['think-ms']),
       displayMs: Number(args['display-ms']),
       quietMs: Number(args['quiet-ms']),
-      maxActionsPerTurn: 30,
+      // COJ に行動数の制限は無い（ユーザー）
+      maxActionsPerTurn: Infinity,
       maxMulligans: Number(args['max-mulligans']),
     },
     send,

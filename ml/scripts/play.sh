@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # 対戦サーバのルームに AI を参加させる。
 #
-#   ml/scripts/play.sh [model|routine|routine-green|routine-hitomi|routine-blue|routine-generic|greedy|random] [ルームID] [追加の引数...]
+#   ml/scripts/play.sh [model|routine|routine-green|routine-hitomi|routine-blue|routine-chinju|routine-generic|greedy|random] [ルームID] [追加の引数...]
 #
 #   model（既定）    学習済みモデル。CKPT（既定 ml/runs/ppo/latest.pt、無ければ bc）を使う
 #   routine          規定の赤単ルーチン（routine-noise で性格を抽選）
 #   routine-green    規定の緑単ルーチン（routine-green-noise で性格を抽選）
 #   routine-hitomi   規定のヒトミデメテルのルーチン（routine-hitomi-noise で性格を抽選）
 #   routine-blue     規定の青単ルーチン（routine-blue-noise で性格を抽選）
+#   routine-chinju   珍獣のルーチン（routine-chinju-noise で性格を抽選。判断の理由つきのログを ml/runs/live/ に保存）
 #   routine-generic  汎用ルーチン。デッキは ml/data/decks-2.json から抽選（--deck-name 名前 で固定、--deck で別のプール）。
 #                    判断の理由つきのログを ml/runs/live/ に保存する（routine-generic-noise で性格を抽選）
 #   greedy / random  モデルなしで接続を試す

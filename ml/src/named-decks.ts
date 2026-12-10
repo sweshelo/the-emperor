@@ -28,12 +28,19 @@ import {
   STRICT_BLUE_PERSONALITY,
   sampleBluePersonality,
 } from './routine-blue';
+import {
+  CHINJU_DECK,
+  ChinjuRoutineAgent,
+  STRICT_CHINJU_PERSONALITY,
+  sampleChinjuPersonality,
+} from './routine-chinju';
 
 export const NAMED_DECKS: Record<string, DeckList> = {
   red: RED_MONO_DECK,
   green: GREEN_MONO_DECK,
   hitomi: HITOMI_DEMETER_DECK,
   blue: BLUE_MONO_DECK,
+  chinju: CHINJU_DECK,
 };
 
 export interface RoutineDef {
@@ -65,6 +72,11 @@ export const ROUTINES: RoutineDef[] = [
     name: 'routine-blue',
     deck: 'blue',
     make: strict => new BlueRoutineAgent(strict ? STRICT_BLUE_PERSONALITY : sampleBluePersonality()),
+  },
+  {
+    name: 'routine-chinju',
+    deck: 'chinju',
+    make: strict => new ChinjuRoutineAgent(strict ? STRICT_CHINJU_PERSONALITY : sampleChinjuPersonality()),
   },
   {
     name: 'routine-generic',

@@ -9,6 +9,7 @@
     routine-green    規定の緑単ルーチン（routine-green-noise で性格を抽選）
     routine-hitomi   規定のヒトミデメテルのルーチン（routine-hitomi-noise で性格を抽選）
     routine-blue     規定の青単（テトラ海洋）のルーチン（routine-blue-noise で性格を抽選）
+    routine-chinju   珍獣のルーチン（new-decks の chinju）。判断の理由つきのログを ml/runs/live/ に保存する（routine-chinju-noise で性格を抽選）
     routine-generic  汎用ルーチン。デッキは ml/data/decks-2.json から抽選（--deck-name 名前 で固定、--deck で別のプール）。
                      判断の理由つきのログを ml/runs/live/ に保存する（routine-generic-noise で性格を抽選）
     greedy / random  モデルなしで接続を試す
@@ -24,11 +25,13 @@
   .\ml\scripts\play.ps1 routine-green abcd1234
 .EXAMPLE
   .\ml\scripts\play.ps1 routine-blue abcd1234   # 青単（テトラ海洋）のルーチンを参加させる
+.EXAMPLE
+  .\ml\scripts\play.ps1 routine-chinju          # 珍獣のルーチンがルームを作って待つ
 #>
 [CmdletBinding(PositionalBinding = $false)]
 param(
   [Parameter(Position = 0)]
-  [ValidateSet('model', 'routine', 'routine-noise', 'routine-green', 'routine-green-noise', 'routine-hitomi', 'routine-hitomi-noise', 'routine-blue', 'routine-blue-noise', 'routine-generic', 'routine-generic-noise', 'greedy', 'random')]
+  [ValidateSet('model', 'routine', 'routine-noise', 'routine-green', 'routine-green-noise', 'routine-hitomi', 'routine-hitomi-noise', 'routine-blue', 'routine-blue-noise', 'routine-chinju', 'routine-chinju-noise', 'routine-generic', 'routine-generic-noise', 'greedy', 'random')]
   [string]$Policy = 'model',
   [Parameter(Position = 1)][string]$Room = '',
   [string]$Ckpt = '',   # モデルのチェックポイント（環境変数 CKPT でも可）
