@@ -35,6 +35,7 @@ param(
   [string]$Deck = '',   # モデル・汎用ルーチンのデッキ: red / green / hitomi / blue（モデルの既定 red。プールのデッキ名も可。環境変数 DECK でも可）
   [string]$Name = '',   # 表示名（既定 model なら ML、ルーチンなら ルーチン）
   [switch]$Sample,      # 最善手ではなく方策の確率に従って選ぶ
+  [switch]$Search,      # 候補を影 Core で試してから選ぶ（--eval、ml/runs/potential/coef.json が要る）＋悪手を直す（--guard）。環境変数 SEARCH でも可
   [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest
 )
 . (Join-Path $PSScriptRoot 'common.ps1')
@@ -55,6 +56,7 @@ try {
     if (-not $Name) { $Name = 'ML' }
     $sampleArgs = @()
     if ($Sample -or $env:SAMPLE) { $sampleArgs = @('--sample') }
+    if ($Search -or $env:SEARCH) { $sampleArgs += @('--eval', '--guard') }
     $argList = @('ml/python/play_live.py', '--ckpt', $Ckpt) + $sampleArgs + @('--deck-name', $Deck, '--name', $Name) + $roomArgs + @($Rest)
     Invoke-Native $Py $argList
   } else {

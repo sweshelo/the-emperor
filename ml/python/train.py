@@ -60,7 +60,8 @@ def main() -> None:
     ap.add_argument(
         "--mix",
         default="self,self,greedy,random",
-        help="--opponent mix で、イテレーションごとに順に使う相手（カンマ区切り。例: self,self,greedy,routine）",
+        help="--opponent mix で、イテレーションごとに順に使う相手（カンマ区切り。例: self,self,greedy,routine）。"
+        "routine-generic@mirror は、汎用ルーチンがその試合のモデルと同じデッキで戦う",
     )
     ap.add_argument(
         "--eval-opponents",
@@ -71,7 +72,9 @@ def main() -> None:
     ap.add_argument(
         "--model-decks",
         default="",
-        help="モデルの席のデッキを規定のデッキ（ml/src/named-decks.ts の名前）から試合ごとに抽選する（例 red,green）。"
+        help="モデルの席のデッキを、この一覧から試合ごとに抽選する（例 red,green）。"
+        "項目は規定のデッキ（ml/src/named-decks.ts の名前）、pool（ML_DECKS）、ml/data/<名前>.json のプール（試合ごとにその中から抽選）、"
+        "<プール>/<デッキ名> のどれでもよく、末尾の *N で重みを付けられる（例 red,green,hitomi,blue,decks-2-train*4）。"
         "自己対戦では両方の席に使う。省略時は ML_DECKS（プール）から",
     )
     ap.add_argument("--eval-every", type=int, default=5)
@@ -184,7 +187,7 @@ def main() -> None:
     try:
         evalsuite.validate(eval_specs, workers[0])
         evalsuite.validate([EvalSpec(m, None) for m in mix + [args.opponent] if m != "mix"], workers[0], allow_self=True)
-        evalsuite.validate([EvalSpec("greedy", d) for d in model_decks], workers[0])
+        evalsuite.validate_decks(model_decks, workers[0])
     except SystemExit:
         for w in workers:
             w.close()
