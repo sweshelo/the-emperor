@@ -12,6 +12,8 @@ import type { AbilityFeatures, EffectKind, Timing } from './card-text';
 
 /** 相手のユニットを場から除く・弱らせる効果 */
 const REMOVAL: ReadonlySet<EffectKind> = new Set<EffectKind>(['destroy', 'bounce', 'banish', 'exile', 'damage', 'bpDown', 'deckReturn']);
+/** 相手の出来事で働く効果のうち、出来事の主（出てきた・アタックしたユニット）を除くもの（バウンス・BP の増減は自分のカードに働くことが多いので除く） */
+const EVENT_REMOVAL: ReadonlySet<EffectKind> = new Set<EffectKind>(['destroy', 'banish', 'exile', 'damage', 'deckReturn']);
 /** 相手のユニットの動きを止める効果（除去より弱い） */
 const DISABLE: ReadonlySet<EffectKind> = new Set<EffectKind>(['actionConsume', 'cantBlockOrAttack', 'levelDown', 'keywordRemove']);
 /** 自分の手札・手数が増える効果 */
@@ -46,6 +48,13 @@ export interface CardRole {
   selfLifeDamage: number;
   /** 代償として自分のユニットを場から離す（自分のユニットを選んで手札に戻す・破壊する等） */
   ownLoss: boolean;
+  /**
+   * 除去が「相手のユニットが出た・アタックした時に、そのユニットを」対象にする（デストラクションスピアなど）。
+   * 構造化効果では対象の側（side）が own と読まれることがあるので、出来事の主語（subject: enemy）で判断する
+   */
+  removalOnEvent: boolean;
+  /** 自分の CP を増やす量（追い風など） */
+  cpGain: number;
   /** 自分のユニットに与えるキーワード（【スピードムーブ】など） */
   grants: ReadonlySet<string>;
   /** 効果のタイミング（どれか 1 つでも） */
@@ -74,6 +83,8 @@ function buildRole(abilities: readonly AbilityFeatures[]): CardRole {
     wipe: false,
     selfLifeDamage: 0,
     ownLoss: false,
+    cpGain: 0,
+    removalOnEvent: false,
     grants: new Set(abilities.flatMap(a => (a.side === 'own' || a.side === 'self') && a.effects.includes('keywordGrant') ? a.keywords : [])),
     timings: new Set(abilities.flatMap(a => a.timings)),
     known: abilities.length > 0,
@@ -85,7 +96,14 @@ function buildRole(abilities: readonly AbilityFeatures[]): CardRole {
     if (a.side === 'all' && a.negative.some(e => REMOVAL.has(e) && e !== 'damage' && e !== 'bpDown')) role.wipe = true;
     if (a.side === 'own' && a.negative.some(e => REMOVAL.has(e) && e !== 'damage' && e !== 'bpDown')) role.ownLoss = true;
     if (a.negative.includes('lifeDamageSelf')) role.selfLifeDamage += Math.max(a.amount, 1);
-    if (towardOpp(a) && useful.some(e => REMOVAL.has(e))) {
+    // 相手のユニットの出来事（召喚・アタックなど）で働き、不利な効果としてでなく除去を含む：そのユニットを除去する
+    const onEnemyEvent =
+      a.subject === 'enemy' &&
+      !towardOpp(a) &&
+      (a.timings.includes('drive') || a.timings.includes('attack')) &&
+      useful.some(e => EVENT_REMOVAL.has(e));
+    if (onEnemyEvent) role.removalOnEvent = true;
+    if ((towardOpp(a) || onEnemyEvent) && useful.some(e => REMOVAL.has(e))) {
       role.removal = true;
       const amount = useful.some(e => e === 'damage' || e === 'bpDown') && a.amount > 0 ? a.amount : Infinity;
       role.removalAmount = Math.max(role.removalAmount, amount);
@@ -97,6 +115,7 @@ function buildRole(abilities: readonly AbilityFeatures[]): CardRole {
       role.buff = true;
       if (useful.includes('bpUp')) role.buffAmount = Math.max(role.buffAmount, a.amount);
     }
+    if (towardMe(a) && useful.includes('cpUp')) role.cpGain = Math.max(role.cpGain, a.amount);
     if (useful.includes('lifeDamageOpp')) role.burn = true;
     if (useful.includes('lifeGain')) role.lifeGain = true;
   }
@@ -110,6 +129,23 @@ export function roleOf(c: Card): CardRole {
   if (!r) {
     r = buildRole(cardTextFeatures(id).abilities);
     roleCache.set(id, r);
+  }
+  return r;
+}
+
+const bootRoleCache = new Map<string, CardRole>();
+
+/**
+ * 起動能力だけの役割。カード全体の役割には他の能力（出た時の代償など）が混ざるので、
+ * 起動を使うか・起動の対象をどう選ぶかはこちらで判断する。起動能力が読めなければカード全体の役割
+ */
+export function bootRoleOf(c: Card): CardRole {
+  const id = c.catalog.id;
+  let r = bootRoleCache.get(id);
+  if (!r) {
+    const boots = cardTextFeatures(id).abilities.filter(a => a.timings.includes('boot') || a.abilityClass === 'boot');
+    r = boots.length > 0 ? buildRole(boots) : roleOf(c);
+    bootRoleCache.set(id, r);
   }
   return r;
 }

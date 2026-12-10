@@ -16,6 +16,10 @@ import {
 import type { CandidateSpec } from '../src/encode';
 import { enumerateMainActions } from '../src/actions';
 import { Joker } from '@/package/core/class/card/Joker';
+import { Evolve, Intercept } from '@/package/core/class/card';
+import { Delta } from '@/package/core/class/delta';
+import { Stack } from '@/package/core/class/stack';
+import { activeStacks } from '../src/stack-tracker';
 
 const pool = generateDeckPool(1);
 /** 効果を持たない赤のユニット（コスト 3・BP 6000 と コスト 2・BP 5000） */
@@ -252,6 +256,118 @@ describe('ジョーカー', () => {
         me.joker.gauge = savedGauge;
         me.joker.card = savedJokers;
       }
+    });
+  });
+});
+
+describe('ゲーム1（Claude 対 汎用ルーチン）で見つけた問題', () => {
+  /** 追い風（インターセプト：自分のユニットが出た時、CP+4） */
+  const TAILWIND = '1-0-097';
+
+  test('自分のターンで、増えた CP で出せるユニットが手札にあれば、CP を増やすインターセプトを使う', async () => {
+    await withBoard(async (req, me) => {
+      const card = new Intercept(me, TAILWIND);
+      me.hand = [new Unit(me, DOZER)];
+      me.field = [new Unit(me, SWORD)];
+      me.cp.current = 1;
+      const specs: CandidateSpec[] = [{ kind: 'pick', card }, { kind: 'pass' }];
+      const ireq: DecisionRequest = { ...req, ctx: 'intercept', specs, n: specs.length, kinds: specs.map(s => s.kind), prompt: { event: 'drive' } };
+      expect((await new GenericRoutineAgent().decide(ireq)).index).toBe(0);
+      // 出せるユニットがなければ使わない
+      me.hand = [];
+      expect((await new GenericRoutineAgent().decide(ireq)).index).toBe(1);
+    });
+  });
+
+  test('「ブロックされない」を与える効果は、すでに【次元干渉】を持つユニットに重ねない', async () => {
+    await withBoard(async (req, me) => {
+      const source = new Joker(me, 'ミラージュ・アウローラ');
+      const strong = new Unit(me, DOZER);
+      strong.lv = 3;
+      strong.delta.push(new Delta({ type: 'keyword', name: '次元干渉', cost: 0 }));
+      const plain = new Unit(me, CLAW);
+      me.field = [strong, plain];
+      const specs: CandidateSpec[] = [
+        { kind: 'pick', card: strong },
+        { kind: 'pick', card: plain },
+      ];
+      const unitReq: DecisionRequest = { ...req, ctx: 'unit', specs, n: specs.length, kinds: specs.map(s => s.kind), prompt: { source, event: 'joker' } };
+      const res = await new GenericRoutineAgent().decide(unitReq);
+      expect(specs[res.index]?.card?.id).toBe(plain.id);
+    });
+  });
+
+  test('出てきたユニットを破壊するインターセプト（デストラクションスピア）は、価値の高いユニットにだけ使う', async () => {
+    await withBoard(async (req, me) => {
+      const SPEAR = '1-4-246';
+      const card = new Intercept(me, SPEAR);
+      const specs: CandidateSpec[] = [{ kind: 'pick', card }, { kind: 'pass' }];
+      const ireq: DecisionRequest = { ...req, ctx: 'intercept', specs, n: specs.length, kinds: specs.map(s => s.kind), prompt: { event: 'drive' } };
+      me.hand = [new Unit(me, SWORD)];
+      const decideOn = async (entering: Unit): Promise<number> => {
+        me.opponent.field = [entering];
+        const stacks = activeStacks(req.core);
+        const st = new Stack({ type: 'drive', source: me.opponent, target: entering, core: req.core });
+        stacks.push(st);
+        try {
+          return (await new GenericRoutineAgent().decide(ireq)).index;
+        } finally {
+          stacks.splice(stacks.indexOf(st), 1);
+        }
+      };
+      expect(activeStacks(req.core)).toBe(activeStacks(req.core));
+      // コスト 3・BP 6000 には使う
+      expect(await decideOn(new Unit(me.opponent, DOZER))).toBe(0);
+      // コスト 1 には使わない（手札 1 枚とライフ 1 点を払う価値がない）
+      expect(await decideOn(new Unit(me.opponent, SWORD))).toBe(1);
+    });
+  });
+
+  /** クリムゾンドルクス（起動：自分のユニットに【スピードムーブ】と【防御禁止】。出た時は自分の昆虫を破壊する代償つき） */
+  const DORCUS = '2-3-004';
+  /** カブト姫（【攻撃禁止】） */
+  const KABUTO = '2-3-101';
+
+  test('【スピードムーブ】を与える起動は、行動制限でアタックできないユニットがいなければ使わない（【攻撃禁止】には与えない）', async () => {
+    await withBoard(async (req, me) => {
+      const dorcus = new Unit(me, DORCUS);
+      dorcus.active = true;
+      dorcus.delta = dorcus.delta.filter(d => !(d.effect.type === 'keyword' && d.effect.name === '行動制限'));
+      const kabuto = new Unit(me, KABUTO);
+      me.field = [dorcus, kabuto];
+      me.opponent.field = [];
+      const specs: CandidateSpec[] = [{ kind: 'boot', card: dorcus }, { kind: 'turnEnd' }];
+      const mainReq: DecisionRequest = { ...req, ctx: 'main', specs, n: specs.length, kinds: specs.map(s => s.kind), prompt: {} };
+      expect(specs[(await new GenericRoutineAgent().decide(mainReq)).index]?.kind).toBe('turnEnd');
+    });
+  });
+
+  test('ライフが減ったら、アタックできない安いユニット（【攻撃禁止】）でチャンプブロックする', async () => {
+    await withBoard(async (req, me) => {
+      const kabuto = new Unit(me, KABUTO);
+      // 【攻撃禁止】は場に出た時に付く（ここでは手で付ける）
+      kabuto.delta.push(new Delta({ type: 'keyword', name: '攻撃禁止' }));
+      const attacker = new Unit(me.opponent, DOZER);
+      me.field = [kabuto];
+      me.opponent.field = [attacker];
+      const specs: CandidateSpec[] = [{ kind: 'pick', card: kabuto }, { kind: 'pass' }];
+      const breq: DecisionRequest = { ...req, ctx: 'block', specs, n: specs.length, kinds: specs.map(s => s.kind), prompt: { source: attacker, event: 'attack' } };
+      me.life.current = 5;
+      expect((await new GenericRoutineAgent().decide(breq)).index).toBe(0);
+      me.life.current = 8;
+      expect((await new GenericRoutineAgent().decide(breq)).index).toBe(1);
+    });
+  });
+
+  test('重い主力（冥王ハデス）を、軽いユニット（書神トト）を出すための軽減に使わない', async () => {
+    await withBoard((_req, me) => {
+      me.hand = [new Unit(me, '2-1-114'), new Evolve(me, '1-0-039')];
+      me.trigger = [];
+      me.field = [];
+      me.opponent.field = [];
+      me.cp.current = 1;
+      const moves = planGenericTurn(me, STRICT_GENERIC_PERSONALITY).moves;
+      expect(moves.some(m => m.spare?.catalog.id === '1-0-039')).toBe(false);
     });
   });
 });

@@ -14,7 +14,7 @@ import { Card, Evolve, Unit } from '@/package/core/class/card';
 import type { Core } from '@/package/core/index';
 import type { Agent, DecisionRequest, DecisionResult } from './agents';
 import type { CandidateSpec } from './encode';
-import { actsOn, roleOf, type CardRole } from './card-roles';
+import { actsOn, bootRoleOf, roleOf, type CardRole } from './card-roles';
 import { activeStacks } from './stack-tracker';
 import {
   MAX_FIELD,
@@ -80,8 +80,26 @@ function lossCost(u: Unit): number {
   return u.catalog.cost * 0.5 + (u.lv - 1) * 1.5 + (u instanceof Evolve ? 1.5 : 0) + u.currentBP / 10000;
 }
 
-/** 与えるのが【スピードムーブ】だけの効果（行動制限のないユニットには意味がない） */
+/** 【スピードムーブ】を与える以外に得のない効果（【防御禁止】などの不利なキーワードが一緒でもよい）。行動制限のあるユニットにだけ意味がある */
 const grantsOnlySpeedMove = (r: CardRole): boolean => r.grants.has('スピードムーブ') && r.buffAmount === 0 && !r.removal && r.draws === 0;
+/**
+ * 効果が自分のユニットに与えるキーワード。構造化効果の keywords に加えて、テキストの【…】と
+ * 「ブロックされない」（エンジンでは【次元干渉】コスト 0）も読む（構造化効果で keywords が空のことがあるため）
+ */
+export function grantedKeywords(c: Card, r: CardRole): string[] {
+  const kws = new Set<string>(r.grants);
+  const text = c.catalog.ability ?? '';
+  if (text.includes('ブロックされない')) kws.add('次元干渉');
+  if (r.grants.size === 0 && r.buff) {
+    for (const m of text.matchAll(/【([^】／/]+)/g)) if (m[1]) kws.add(m[1]);
+  }
+  return [...kws];
+}
+
+/** キーワードを名前（文字列）で調べる（テキストから読んだ名前は KeywordEffect の型にならないため） */
+const hasKeywordNamed = (u: Unit, k: string): boolean =>
+  !u.hasKeyword('沈黙') && u.delta.some(d => d.effect.type === 'keyword' && d.effect.name === k);
+
 /** 【スピードムーブ】でアタックできるようになるユニット */
 const needsSpeedMove = (u: Unit): boolean => u.active && u.hasKeyword('行動制限') && !u.hasKeyword('攻撃禁止') && !isVirus(u);
 
@@ -94,6 +112,9 @@ export function keepValue(c: Card): number {
   }
   return 1 + (r.removal ? 0.8 : 0) + (r.draws > 0 ? 0.3 : 0) + (r.buff ? 0.2 : 0);
 }
+
+/** 軽減に使うカードの損 = spareCost × keepValue ÷ この値（素のコスト 1 のユニットで約 1.1、重い主力の進化・除去で 3 以上） */
+const SPARE_BASE_KEEP = 1;
 
 /** 場のユニットの価値（撤退させるかの比較用。playValue と同じ尺度） */
 const fieldValue = (u: Unit): number => u.catalog.cost + (u.currentBP / 1000) * 0.15 + (u instanceof Evolve ? 0.5 : 0);
@@ -208,7 +229,8 @@ export function planGenericTurn(me: Player, personality: GenericPersonality, dep
         }
         let gain = values.get(card.id) ?? 0;
         if (evolve && base) gain -= fieldValue(base) * 0.5;
-        if (opt.spare) gain -= personality.spareCost + 0.1 * opt.spare.catalog.cost;
+        // 軽減に使うカードの損は、そのカードを残す価値に比例させる（重い主力・除去を 1 CP のために捨てない）
+        if (opt.spare) gain -= personality.spareCost * (keepValue(opt.spare) / SPARE_BASE_KEEP);
         const rest = search(next, d - 1);
         const score = gain + rest.score;
         if (score > best.score + 1e-9) {
@@ -230,6 +252,8 @@ export class GenericRoutineAgent implements Agent {
   private mulligans = 0;
   /** 直前の判断の理由（対戦のログに出す。ルーチンの改善用） */
   private why = '';
+  /** 起動を選んだユニット（続く対象の選択では、起動能力だけの役割で選ぶ） */
+  private bootingId = '';
 
   constructor(
     private readonly personality: GenericPersonality = STRICT_GENERIC_PERSONALITY,
@@ -316,6 +340,7 @@ export class GenericRoutineAgent implements Agent {
 
   private main(req: DecisionRequest, me: Player): number {
     const { specs } = req;
+    this.bootingId = '';
     const find = (pred: (s: CandidateSpec) => boolean): number => specs.findIndex(pred);
 
     // ① リーサル：BP の高い順に全員でアタック
@@ -351,14 +376,20 @@ export class GenericRoutineAgent implements Agent {
     // ⑥ 起動（代償だけの能力は使わない）
     for (const [i, s] of specs.entries()) {
       if (s.kind !== 'boot' || !s.card) continue;
-      const r = roleOf(s.card);
+      const r = bootRoleOf(s.card);
+      // 【スピードムーブ】を与えるだけの起動は、行動制限でアタックできないユニットがいる時だけ
+      if (grantsOnlySpeedMove(r) && !units(me.field).some(needsSpeedMove)) continue;
       if (r.ownLoss) {
         const self = s.card;
         const fodder = units(me.field).filter(u => u.id !== self.id && lossCost(u) <= 1);
         if (fodder.length === 0) continue;
+        this.bootingId = self.id;
         return this.tag(i, `⑥ 起動（代償に ${pickOwnLoss(fodder, lossCost)?.catalog.name ?? ''} を場から離す）`);
       }
-      if (!r.cost || r.removal || r.draws > 0 || r.buff) return this.tag(i, '⑥ 起動');
+      if (!r.cost || r.removal || r.draws > 0 || r.buff) {
+        this.bootingId = s.card.id;
+        return this.tag(i, '⑥ 起動');
+      }
     }
 
     // ⑦ アタック：ブロックされても負けず、反撃でライフが危なくならないものだけ（BP の高い順）
@@ -490,8 +521,19 @@ export class GenericRoutineAgent implements Agent {
     const pass = req.specs.findIndex(s => s.kind === 'pass');
     const blocker = req.specs[i]?.card;
     const attacker = req.prompt.source;
+    if (blocker instanceof Unit && attacker instanceof Unit && (blocker.hasKeyword('不滅') || blocker.currentBP >= attacker.currentBP)) {
+      return this.tag(i, 'chooseBlock: 負けないブロック');
+    }
+    // アタックできない安いユニット（【攻撃禁止】・ウィルス）は守るのが仕事なので、ライフが減ってきたら負けるブロックでも止める
+    // （相手が Lv2 だとオーバークロックさせ、【貫通】だと止められないので除く）
+    if (pass >= 0 && attacker instanceof Unit && attacker.lv !== 2 && !attacker.hasKeyword('貫通') && me.life.current <= 5) {
+      const junk = req.specs
+        .flatMap((s, k) => (s.kind === 'pick' && s.card instanceof Unit && s.card.owner.id === me.id ? [{ k, u: s.card }] : []))
+        .filter(({ u }) => (u.hasKeyword('攻撃禁止') || isVirus(u)) && u.catalog.cost <= 2 && u.lv === 1)
+        .sort((a, b) => unitValue(a.u) - unitValue(b.u))[0];
+      if (junk) return this.tag(junk.k, `アタックできないユニット（${junk.u.catalog.name}）でブロックする`);
+    }
     if (pass < 0 || !(blocker instanceof Unit) || !(attacker instanceof Unit)) return this.tag(i, 'chooseBlock');
-    if (blocker.hasKeyword('不滅') || blocker.currentBP >= attacker.currentBP) return this.tag(i, 'chooseBlock: 負けないブロック');
     if (me.life.current <= 1) return this.tag(i, 'chooseBlock: ライフ 1 なので受ける');
     if (attacker.lv === 2 || attacker.hasKeyword('貫通')) return this.tag(pass, '相手が Lv2・貫通なので負けるブロックはしない');
     // 受けた後、このターンの残りのアタックを勝てるブロックだけで受けたときのライフ
@@ -515,8 +557,17 @@ export class GenericRoutineAgent implements Agent {
     const battle = this.battle(req.core, me);
     const cands = req.specs.flatMap((s, i) => (s.kind === 'pick' && s.card ? [{ i, r: roleOf(s.card) }] : []));
     const valuable = opp.some(u => u.catalog.cost >= 2 || u.lv >= 2 || u.currentBP >= 4000);
+    const entering = this.enteringEnemy(req.core, me);
     const scored = cands.map(({ i, r }) => {
-      if (r.removal && (r.sweep ? opp.length >= 2 : valuable)) return { i, v: 5 };
+      if (r.removal && r.removalOnEvent) {
+        // 出てきた（アタックした）相手のユニットそのものを除去する。代償（自分へのダメージ・手札）があるなら、価値の高い相手にだけ
+        const u = entering;
+        const worth = u !== undefined && !isVirus(u) &&
+          (r.cost || r.selfLifeDamage > 0
+            ? u.catalog.cost >= 3 || u.lv >= 2 || u.currentBP >= 5000
+            : u.catalog.cost >= 2 || u.lv >= 2 || u.currentBP >= 4000);
+        if (worth) return { i, v: 5 };
+      } else if (r.removal && (r.sweep ? opp.length >= 2 : valuable)) return { i, v: 5 };
       if (r.buff && battle) {
         const { mine, theirs } = battle;
         const losing = mine.currentBP <= theirs.currentBP;
@@ -524,14 +575,31 @@ export class GenericRoutineAgent implements Agent {
         if (losing && enough) return { i, v: 4 };
       }
       if (r.disable && !myTurn && valuable) return { i, v: 3 };
+      // CP を増やす（追い風など）：自分のターンで、増えた CP で出せるようになるユニットが手札にあり、場に空きがある時
+      if (r.cpGain > 0 && myTurn && this.cpUnlocks(me, r.cpGain)) return { i, v: 2.5 };
       if (r.draws > 0 && !r.removal && !r.buff && me.hand.length <= 5) return { i, v: 2 };
       if (r.lifeGain && me.life.current <= 4) return { i, v: 1 };
       return { i, v: 0 };
     });
     const best = scored.filter(s => s.v > 0).sort((a, b) => b.v - a.v)[0];
-    const label = ['', '回復', 'ドロー', '足止め', '負けている戦闘の強化', '除去'];
+    const label: Record<number, string> = { 1: '回復', 2: 'ドロー', 2.5: 'CP の増加', 3: '足止め', 4: '負けている戦闘の強化', 5: '除去' };
     if (best) return this.tag(best.i, `インターセプト: ${label[best.v] ?? ''}`);
     return this.tag(pass >= 0 ? pass : 0, `インターセプトを使わない（候補 ${cands.length}、効く場面なし）`);
+  }
+
+  /** 解決中の召喚・アタックで、出来事の主になっている相手のユニット（召喚されたユニット・アタックしたユニット） */
+  private enteringEnemy(core: Core, me: Player): Unit | undefined {
+    const st = [...activeStacks(core)].reverse().find(s => s.type === 'drive' || s.type === 'attack');
+    if (!st) return undefined;
+    const u = st.type === 'drive' ? st.target : st.source;
+    return u instanceof Unit && u.owner.id !== me.id ? u : undefined;
+  }
+
+  /** CP が gain 増えると、今は出せない手札のユニットが出せるようになるか（場に空きがある時だけ） */
+  private cpUnlocks(me: Player, gain: number): boolean {
+    if (me.field.length >= MAX_FIELD) return false;
+    const cp = me.cp.current;
+    return me.hand.some(c => isUnitCard(c) && c.currentCost > cp && c.currentCost <= cp + gain);
   }
 
   /** 解決中の戦闘（自分のユニットと相手のユニット） */
@@ -559,7 +627,7 @@ export class GenericRoutineAgent implements Agent {
     const mine = cands.filter(c => c.u.owner.id === me.id).map(c => c.u);
     const theirs = cands.filter(c => c.u.owner.id !== me.id).map(c => c.u);
     const src = req.prompt.source;
-    const r = src ? roleOf(src) : undefined;
+    const r = src ? (src.id === this.bootingId ? bootRoleOf(src) : roleOf(src)) : undefined;
     const srcMine = src ? src.owner.id === me.id : req.core.getTurnPlayer().id === me.id;
     const keep = (u: Unit): number => unitValue(u);
 
@@ -586,7 +654,17 @@ export class GenericRoutineAgent implements Agent {
       const fighting = inBattle && mine.find(u => u.id === inBattle.id);
       if (fighting) return index(fighting);
       const real = mine.filter(u => !isVirus(u));
-      const pool = real.length ? real : mine;
+      let pool = real.length ? real : mine;
+      // BP を上げずにキーワードだけ与える効果（ブロックされない・【貫通】など）は、すでに持っているユニットに重ねない。
+      // アタックに使う効果が多いので、今アタックできるユニットを先にする
+      const kws = src ? grantedKeywords(src, r) : [];
+      if (kws.length > 0 && r.buffAmount <= 0) {
+        const lacking = pool.filter(u => !kws.every(k => hasKeywordNamed(u, k)));
+        if (lacking.length) pool = lacking;
+        return index(
+          [...pool].sort((a, b) => Number(canAttackNow(b)) - Number(canAttackNow(a)) || unitValue(b) - unitValue(a))[0]
+        );
+      }
       return index([...pool].sort((a, b) => Number(b.active) - Number(a.active) || unitValue(b) - unitValue(a))[0]);
     }
     if (r?.cost) return index(pickOwnLoss(mine, keep));
