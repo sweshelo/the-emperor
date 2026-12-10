@@ -44,10 +44,20 @@ export interface GameRecord {
   firstPlayer: number;
 }
 
+/**
+ * 学習（自己対戦）での 1 ターンの行動数の上限。1 ターンの持ち時間 60 秒・1 行動 0.1 秒とみなして 600（ユーザー）
+ */
+export const LEARNING_MAX_ACTIONS_PER_TURN = 600;
+
 export interface GameOptions {
   /** 意思決定要求に付与される試合ID */
   gameId?: string;
+  /**
+   * 1 ターンのメインフェイズの行動数の上限。COJ に行動数の制限は無いので、既定は無制限（ユーザー）。
+   * 学習で方策が同じ行動を繰り返して止まるのを防ぐ時だけ、LEARNING_MAX_ACTIONS_PER_TURN を渡す
+   */
   maxActionsPerTurn?: number;
+  /** 試合全体の行動数の上限。既定は無制限 */
   maxTotalActions?: number;
   /**
    * マリガンの引き直しの上限。COJ では制限時間内なら何度でも引き直せるので、AI には事実上の制限を設けない。
@@ -112,8 +122,8 @@ async function runGameUnsafe(
   agents: [Agent, Agent],
   opts: GameOptions
 ): Promise<GameRecord> {
-  const maxActionsPerTurn = opts.maxActionsPerTurn ?? 30;
-  const maxTotalActions = opts.maxTotalActions ?? 1500;
+  const maxActionsPerTurn = opts.maxActionsPerTurn ?? Infinity;
+  const maxTotalActions = opts.maxTotalActions ?? Infinity;
   const maxMulligans = opts.maxMulligans ?? MAX_MULLIGANS;
   const stallTimeoutMs = opts.stallTimeoutMs ?? 20000;
   const gameId = opts.gameId ?? crypto.randomUUID();

@@ -34,7 +34,7 @@
  */
 import { ENV, log } from './env';
 import { DIMS, LAYOUT, VOCAB_IDS, missingFromCatalog, unknownToVocab, type AuxTargets, type Observation } from './encode';
-import { runGame } from './game';
+import { LEARNING_MAX_ACTIONS_PER_TURN, runGame } from './game';
 import { GreedyAgent, RandomAgent, type Agent, type DecisionRequest, type DecisionResult } from './agents';
 import { generateDeckPool, loadDeckPool, type DeckList } from './decks';
 import { MIRROR_DECK, NAMED_DECKS, ROUTINES, deckSource, expandWeighted, parsePilot } from './named-decks';
@@ -241,7 +241,7 @@ async function play(cmd: PlayCommand): Promise<void> {
       const modelSeats = baseline ? [modelSeat] : [0, 1];
       running++;
       bridge.waitingCapacity = Math.max(1, cmd.opponent === 'self' ? running : Math.ceil(running / 2));
-      const rec = await runGame(decks, [seatAgent(0), seatAgent(1)], { gameId: gid });
+      const rec = await runGame(decks, [seatAgent(0), seatAgent(1)], { gameId: gid, maxActionsPerTurn: LEARNING_MAX_ACTIONS_PER_TURN });
       running--;
       bridge.waitingCapacity = Math.max(1, running);
       send({
@@ -297,7 +297,7 @@ async function demo(cmd: DemoCommand): Promise<void> {
       const [a0, a1] = agents;
       const [p0, p1] = pilots;
       if (!a0 || !a1 || !p0 || !p1) throw new Error('unreachable');
-      const rec = await runGame(pairDecks(p0.deck, p1.deck), [a0, a1], { gameId: gid });
+      const rec = await runGame(pairDecks(p0.deck, p1.deck), [a0, a1], { gameId: gid, maxActionsPerTurn: LEARNING_MAX_ACTIONS_PER_TURN });
       const stats = emptyDemoStats();
       for (const a of agents) {
         stats.recorded += a.stats.recorded;

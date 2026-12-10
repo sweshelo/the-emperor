@@ -11,6 +11,9 @@ import type { Payload } from '@/submodule/suit/types/message/payload';
 import { JOKER_GAUGE_AMOUNT } from '@/submodule/suit/constant/joker';
 import type { CandidateSpec } from './encode';
 
+/** 診断用: ML_NO_WITHDRAW=1 で撤退を合法手から外す（撤退の癖が負けの原因かを確かめる） */
+const NO_WITHDRAW = process.env.ML_NO_WITHDRAW === '1';
+
 export interface MainAction {
   spec: CandidateSpec;
   message: Message;
@@ -141,7 +144,7 @@ export function enumerateMainActions(core: Core, player: Player, opts: Enumerate
       });
     }
     const isVirus = unit.catalog.species?.includes('ウィルス') ?? false;
-    if (!unit.hasKeyword('撤退禁止') && !isVirus) {
+    if (!unit.hasKeyword('撤退禁止') && !isVirus && !NO_WITHDRAW) {
       actions.push({
         spec: { kind: 'withdraw', card: unit },
         message: toMessage({ type: 'Withdrawal', player: pid, target: unit }),

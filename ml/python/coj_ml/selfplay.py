@@ -224,7 +224,8 @@ def play(
                 continue
             winner = msg["winner"]
             reward = 0.0 if winner is None else (1.0 if winner == seat else -1.0)
-            episodes.append(Episode(steps, reward, {"gid": gid, "seat": seat}))
+            decks = msg.get("decks") or []
+            episodes.append(Episode(steps, reward, {"gid": gid, "seat": seat, "deck": decks[seat] if seat < len(decks) else ""}))
 
     try:
         remaining = len(workers)

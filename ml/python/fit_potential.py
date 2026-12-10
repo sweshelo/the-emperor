@@ -2,6 +2,8 @@
 
   python ml/python/fit_potential.py --ckpt ml/runs/real-decks/latest.pt --games 400
   python ml/python/fit_potential.py --load ml/runs/potential/samples.json   # 集めたデータで当てはめ直す
+  # 学習と同じデッキで集める（--model-decks は train.py と同じ指定。自己対戦なので両方の席に使う）
+  python ml/python/fit_potential.py --ckpt ml/runs/ppo/latest.pt --model-decks red,green,hitomi,blue,new-decks*3 --out ml/runs/potential-v3
 
 学習済みモデル同士で（方策の確率に従って）対戦させ、各判断時点の基本的な盤面の材料
 （ライフ・ユニット・手札などの「自分 − 相手」の差）と、その判断をした側が最終的に勝ったかを記録する。
@@ -63,10 +65,13 @@ def collect(args: argparse.Namespace) -> tuple[list[str], list[dict[str, Any]]]:
         if workers[0].dims != ck["dims"]:
             raise SystemExit("チェックポイントと現在の観測フォーマットが一致しません。")
         names = workers[0].pf_names
+        model_decks = [d.strip() for d in (args.model_decks or "").split(",") if d.strip()]
         per = math.ceil(args.games / args.workers)
         print(f"[fit] {args.ckpt}（iter {ck.get('iter')}）同士で {per * args.workers} 試合を集めます", file=sys.stderr, flush=True)
         with torch.no_grad():
-            episodes, _ = play(workers, lambda o, gr: act(model, o, gr), per, opponent="self", greedy=False, concurrency=16)
+            episodes, _ = play(
+                workers, lambda o, gr: act(model, o, gr), per, opponent="self", greedy=False, concurrency=16, model_decks=model_decks
+            )
     finally:
         for w in workers:
             w.close()
@@ -77,7 +82,7 @@ def collect(args: argparse.Namespace) -> tuple[list[str], list[dict[str, Any]]]:
             continue
         for s in ep.steps:
             samples.append({"gid": ep.info["gid"], "x": s.obs["pf"], "y": 1 if ep.reward > 0 else 0,
-                            "v": s.v, "round": s.obs["g"][5] * 10})
+                            "v": s.v, "round": s.obs["g"][5] * 10, "deck": ep.info.get("deck", "")})
     return names, samples
 
 
@@ -115,6 +120,7 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--seed", type=int, default=777)
     ap.add_argument("--l2", type=float, default=1e-4)
+    ap.add_argument("--model-decks", default=None, help="局面を集めるデッキ（train.py の --model-decks と同じ指定）。省くとプールから")
     ap.add_argument("--out", default="ml/runs/potential", help="集めたデータと係数の保存先")
     ap.add_argument("--load", help="集めたデータ（samples.json）から当てはめ直す")
     args = ap.parse_args()
@@ -168,6 +174,19 @@ def main() -> None:
         a1 = metrics((xte @ w + b)[mask], yte[mask])["acc"]
         a2 = metrics(torch.log((1 + v) / (1 - v))[mask], yte[mask])["acc"]
         print(f"  ラウンド {lo}〜{hi}: {a1:.1%} / {a2:.1%}（{int(mask.sum())} 局面）")
+
+    # デッキ別（デッキの記録がある時だけ。式がデッキの勝ち筋を外していないかを見る）
+    dte = [s.get("deck", "") for s in te]
+    decks = sorted({d for d in dte if d}, key=lambda d: -dte.count(d))
+    if decks:
+        print("\nデッキ別の当てはまり（検証用の試合。logloss: 全材料の式 / 価値ヘッド、正解率: 同）")
+        lg_f, lg_v = xte @ w + b, torch.log((1 + v) / (1 - v))
+        for d in decks[:20]:
+            mask = torch.tensor([x == d for x in dte])
+            if mask.sum() < 50:
+                continue
+            mf, mv = metrics(lg_f[mask], yte[mask]), metrics(lg_v[mask], yte[mask])
+            print(f"  {d[:24]:24s} {mf['logloss']:.3f} / {mv['logloss']:.3f}   {mf['acc']:.1%} / {mv['acc']:.1%}（{int(mask.sum())} 局面）")
 
     life5 = life_w + float(w[1]) * 0.5
     if life5:
