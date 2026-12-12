@@ -22,6 +22,10 @@ import type { IAtom, ICard } from '@/submodule/suit/types/game/card';
 import type { IPlayer } from '@/submodule/suit/types/game/player';
 import type { SyncPayload } from '@/submodule/suit/types/message/payload/client';
 import { findCard } from '../cards';
+import { Unit } from '@/package/core/class/card/Unit';
+import { Delta } from '@/package/core/class/delta';
+import catalog from '@/game-data/catalog';
+import { isGameEvent } from '@/game-data/effects/schema/events';
 
 export type SyncBody = SyncPayload['body'];
 
@@ -151,6 +155,7 @@ export function buildShadow(
   const room = new ShadowRoom(body.rule);
   const core = room.core;
   loadState(core, maskHidden(body, selfId, opts));
+  restoreViruses(core, body);
   const me = core.players.find(p => p.id === selfId);
   if (!me) throw new Error(`player ${selfId} is not in the sync`);
   for (const h of histories) {
@@ -158,6 +163,40 @@ export function buildShadow(
     if (card) core.histories.push({ card, generation: h.generation, action: h.action });
   }
   return { core, me };
+}
+
+/**
+ * ウィルス（カタログの type が virus）を本物のユニットに直す。
+ * StateLoader は unit / advanced_unit しかユニットとして復元せず、ウィルスを効果の無いダミーにして Delta（攻撃禁止・防御禁止、
+ * 2 ターン後の破壊）を捨てる。そのままだと合法手の列挙が「ウィルスでアタック」を出し、サーバに無視されて同じ手を送り続ける。
+ */
+function restoreViruses(core: Core, body: SyncBody): void {
+  for (const player of core.players) {
+    const data = body.players[player.id];
+    if (!data) continue;
+    player.field = player.field.map((unit, i) => {
+      const d = data.field[i];
+      if (!d || d.id !== unit.id || catalog.get(d.catalogId)?.type !== 'virus') return unit;
+      const virus = new Unit(player, d.catalogId);
+      virus.id = d.id;
+      if ('generation' in d && typeof d.generation === 'number') virus.generation = d.generation;
+      virus.lv = d.lv;
+      virus.bp = d.bp;
+      virus.active = d.active;
+      virus.isCopy = d.isCopy;
+      virus.isBooted = d.isBooted;
+      virus.delta = (d.delta ?? []).map(
+        x =>
+          new Delta(x.effect, {
+            count: x.count,
+            event: x.event && isGameEvent(x.event) ? x.event : undefined,
+            onlyForOwnersTurn: 'onlyForOwnersTurn' in x && x.onlyForOwnersTurn === true,
+            permanent: 'permanent' in x && x.permanent === true,
+          })
+      );
+      return virus;
+    });
+  }
 }
 
 /** Core.histories を HistoryRef に変換する（テスト・記録用） */

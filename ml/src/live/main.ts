@@ -24,7 +24,7 @@
  *   対戦では操作の直前の盤面を保存できないため評価しない。
  * どちらを付けても、試合の終わりに悪手の判定の数を表示する（付けなければ数えるだけ）。
  */
-import { ENV, log, resolveFromCwd, setLogFile } from '../env';
+import { ENV, log, resolveFromCwd, setLogFile, sleep } from '../env';
 import { parseArgs } from 'node:util';
 import { config } from '@/config';
 import { GreedyAgent, MAX_MULLIGANS, RandomAgent, type Agent } from '../agents';
@@ -66,7 +66,9 @@ const { values: args } = parseArgs({
     'deck-name': { type: 'string' },
     policy: { type: 'string', default: 'model' },
     'think-ms': { type: 'string', default: '200' },
-    'display-ms': { type: 'string', default: '1500' },
+    // 効果表示（action.type 'pause' の DisplayEffect）は、どちらかが Continue を送った時点でエンジンが終了とみなす。
+    // 人が演出を見終えるまで待ってから閉じる
+    'display-ms': { type: 'string', default: '2500' },
     'quiet-ms': { type: 'string', default: '300' },
     // マリガンは制限時間内なら何度でもできる。AI には制限を設けない（暴走の歯止めだけ）
     'max-mulligans': { type: 'string', default: String(MAX_MULLIGANS) },
@@ -79,6 +81,9 @@ const { values: args } = parseArgs({
 });
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
+
+/** 決着のあと、接続を保っておく時間 */
+const SESSION_LINGER_MS = 5000;
 
 async function makeBaseAgent(): Promise<Agent> {
   if (args.policy === 'greedy') return new GreedyAgent();
@@ -246,6 +251,8 @@ async function main(): Promise<void> {
     `[live] 判断 ${agent.tally.decisions}、悪手 ${count(agent.tally.blunders)}、疑い ${count(agent.tally.suspects)}` +
       (guard ? `、安全網が直した ${count(guard.stats.fixed)}` : '')
   );
+  // 決着の直後に抜けると、相手の画面では決着の演出の途中で AI が切断したことになる。しばらく接続を保ってから抜ける
+  await sleep(SESSION_LINGER_MS);
   ws.close();
   process.exit(result.winner === playerId ? 0 : 2);
 }
