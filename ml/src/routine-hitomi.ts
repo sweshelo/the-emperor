@@ -34,6 +34,7 @@ import {
   units,
   type BattleUnit,
 } from './routine-common';
+import { registryDeck } from './deck-registry';
 
 const RED_COLOR = 1;
 const GREEN_COLOR = 4;
@@ -60,16 +61,8 @@ export const HITOMI = {
 } as const;
 
 /** 規定のデッキ（ユーザー指定のリスト） */
-export const HITOMI_DEMETER_DECK: DeckList = {
-  name: 'ヒトミデメテル',
-  cards: [
-    '1-2-003', '1-2-003', '1-2-003', '1-3-208', '1-3-208', '2-2-105', '2-2-105', '2-2-105', 'SP-001', 'SP-001',
-    'SP-001', '1-2-049', '1-2-049', '1-2-049', '1-3-225', '1-3-225', '1-3-225', '1-4-225', '1-4-225', '1-4-225',
-    '2-0-019', '2-0-019', '2-0-019', '2-0-323', '2-0-323', '2-0-323', '2-2-024', '2-2-024', '2-3-029', '2-3-029',
-    '2-3-029', '2-3-128', '2-3-128', 'PR-032', 'PR-032', '1-3-266', '1-3-266', 'PR-213', 'PR-213', 'PR-213',
-  ],
-  jokers: [HITOMI.insight, HITOMI.soul],
-};
+/** 規定のデッキ（中身は台帳 ml/data/decks.jsonl の hitomi） */
+export const HITOMI_DEMETER_DECK: DeckList = registryDeck('hitomi');
 
 export type Role = keyof typeof HITOMI;
 

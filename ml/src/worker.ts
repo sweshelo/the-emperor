@@ -11,7 +11,7 @@
  *   routine-generic は汎用ルーチン（デッキはプールから）。どのルーチンも `名前@デッキ` でデッキを指定できる
  *   （例 routine-generic@red、routine-generic@decks-2/赤単。named-decks.ts の parsePilot）
  *   modelDecks: モデルの席のデッキを、この一覧から試合ごとに抽選する。省略・空ならプールから。
- *   項目は規定のデッキの名前（red など）、pool、ml/data/<名前>.json のプール（試合ごとにその中から抽選）、
+ *   項目は規定のデッキの名前（red など）、pool、台帳（ml/data/decks.jsonl）のセットか ml/data/<名前>.json のプール（試合ごとにその中から抽選）、
  *   `<プール>/<デッキ名>` のどれでもよく、末尾の `*N` で重みを付けられる（例 ["red","green","hitomi","blue","decks-2-train*4"]）
  *   相手のパイロットのデッキを mirror にすると、その試合のモデルと同じデッキで戦う（例 routine-generic@mirror）
  *   {"cmd":"demo","games":N,"concurrency":C,"pilots":["routine","routine-green"],"strict":false}
@@ -38,6 +38,7 @@ import { LEARNING_MAX_ACTIONS_PER_TURN, runGame } from './game';
 import { GreedyAgent, RandomAgent, type Agent, type DecisionRequest, type DecisionResult } from './agents';
 import { generateDeckPool, loadDeckPool, type DeckList } from './decks';
 import { MIRROR_DECK, NAMED_DECKS, ROUTINES, deckSource, expandWeighted, parsePilot } from './named-decks';
+import { deckSetNames } from './deck-registry';
 import { RecordingAgent, emptyDemoStats } from './demo';
 import { POTENTIAL_FEATURES } from './potential';
 
@@ -349,6 +350,8 @@ send({
   decks: pool.map(d => d.name),
   pfNames: POTENTIAL_FEATURES,
   namedDecks: Object.keys(NAMED_DECKS),
+  // 台帳（ml/data/decks.jsonl など）のセット名。Python がデッキの指定を確かめるのに使う
+  deckSets: deckSetNames(),
   routines: ROUTINES.map(r => ({ name: r.name, deck: r.deck ?? '' })),
 });
 

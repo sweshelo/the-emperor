@@ -99,15 +99,15 @@ python3 ml/python/bc.py --rounds 40 --workers 12 --games 8 --out ml/runs/bc-rg
 # 続けて PPO（幅・層数はチェックポイントから読む。--lr と --entropy-coef（既定 0.01）は再開時にも反映される）
 python3 ml/python/train.py --resume ml/runs/bc-rg/latest.pt --model-decks red,green --out ml/runs/ppo-rg ...
 # 汎用ルーチンの手本も混ぜる（`ルーチン@デッキ`。規定のデッキに近いものを外して split-decks.ts で手本用・評価用に分けたプール。docs/generic-routine.md）
-ML_DECKS=ml/data/decks-2-holdout.json python3 ml/python/bc.py --pilots routine-generic@decks-2-train,routine,routine-green,routine-hitomi,routine-blue \
+ML_DECKS=decks-2-holdout python3 ml/python/bc.py --pilots routine-generic@decks-2-train,routine,routine-green,routine-hitomi,routine-blue \
   --eval-opponents routine:red,routine-green:green,routine-hitomi:hitomi,routine-blue:blue,greedy,routine-generic@decks-2-holdout --out ml/runs/bc-generic-v2
 # 学習デッキを規定の 4 つから広げる（--model-decks / --pilots / --matchups 共通のデッキの指定）
-#   - 規定のデッキ（red など）、pool（ML_DECKS）、ml/data/<名前>.json のプール（試合ごとに抽選）、<プール>/<デッキ名>
+#   - 規定のデッキ（red など）、pool（ML_DECKS）、台帳のセットか ml/data/<名前>.json のプール（試合ごとに抽選）、<プール>/<デッキ名>
 #   - 末尾の *N で重み（例 decks-2-train*4 は、規定のデッキ 1 つの 4 倍の頻度でプールから引く）
 #   - 相手のデッキを mirror にすると、その試合のモデルと同じデッキ（例 routine-generic@mirror。fixed-eval.ts は decks-2-holdout:mirror）
-ML_DECKS=ml/data/decks-2-holdout.json python3 ml/python/bc.py --pilots routine-generic@decks-2-train*4,routine-generic@mirror*2,routine,routine-green,routine-hitomi,routine-blue \
+ML_DECKS=decks-2-holdout python3 ml/python/bc.py --pilots routine-generic@decks-2-train*4,routine-generic@mirror*2,routine,routine-green,routine-hitomi,routine-blue \
   --eval-opponents routine:red,routine-green:green,routine-hitomi:hitomi,routine-blue:blue,routine-generic@mirror:decks-2-holdout --out ml/runs/bc-multi
-ML_DECKS=ml/data/decks-2-holdout.json python3 ml/python/train.py --resume ml/runs/bc-multi/latest.pt --out ml/runs/ppo-multi \
+ML_DECKS=decks-2-holdout python3 ml/python/train.py --resume ml/runs/bc-multi/latest.pt --out ml/runs/ppo-multi \
   --model-decks red,green,hitomi,blue,decks-2-train*4 --opponent mix \
   --mix self,routine-generic@mirror,routine,routine-green,routine-hitomi,routine-blue,routine-generic@mirror \
   --eval-opponents routine:red,routine-green:green,routine-hitomi:hitomi,routine-blue:blue,routine-generic@mirror:decks-2-holdout
@@ -150,7 +150,7 @@ python3 ml/python/analyze.py --ckpt ml/runs/exp1/latest.pt --games 4 --opponent 
 | `src/routine-common.ts` | ルーチンのデッキに依らない部分（ブロック・アタック・リーサルの判断、ユニットを出す前のトリガーのセットと手札の空き、ダメージが通らない相手・ウィルスを対象にしない）。赤単・緑単・ヒトミデメテルから使う。説明は [docs/routine-common.md](docs/routine-common.md) |
 | `src/routine-bench.ts` | ルーチンと greedy を、デッキを固定したまま席を入れ替えて対戦させ、勝率を測る |
 | `src/worker.ts` | Python と JSONL で通信する自己対戦ワーカー。複数試合の推論要求をまとめてバッチ送信。`demo` コマンドでルーチン同士の手本を返す |
-| `src/named-decks.ts` | 名前で指定できる規定のデッキと、それを回すルーチンの対応。**新しい色のデッキとルーチンはここに足す**。パイロットは `ルーチン名[-strict][@デッキ]` で指定でき（`routine-generic@decks-2` など）、デッキは規定のデッキ・`pool`・`ml/data/<名前>.json` のプール |
+| `src/named-decks.ts` | 名前で指定できる規定のデッキと、それを回すルーチンの対応。**新しい色のルーチンはここに足す**（デッキの中身は台帳 `decks/named.jsonl`）。パイロットは `ルーチン名[-strict][@デッキ]` で指定でき（`routine-generic@decks-2` など）、デッキは規定のデッキ・`pool`・台帳のセット・`ml/data/<名前>.json` のプール |
 | `src/demo.ts` | `RecordingAgent`：ルーチンの判断を、モデルと同じ観測・候補の並びで記録する（モデルにない discard は除く） |
 | `python/bc.py` | 模倣学習。ルーチン同士の手本を集めながら方策・価値・補助課題を学習する |
 | `python/eval_suite.py` / `python/coj_ml/evalsuite.py` | 規定のデッキでルーチンと戦わせた対戦表（勝率と 95% 信頼区間） |
@@ -199,6 +199,22 @@ python ml/python/eval_bench.py --ckpt ml/runs/real-decks/latest.pt --a model --a
 | `config.json` | 学習設定・入力次元・語彙・使用デッキ |
 | `vocab.json` | 語彙（カードIDの並び。`card_emb` の行と対応）。チェックポイントにも同じものが入る |
 
+## デッキの台帳
+
+デッキの中身と付帯情報（説明・狙い・コンボ・DB の ID など）は、台帳に 1 行 1 デッキ（JSONL）でまとめています（`src/deck-registry.ts`）。
+
+| ファイル | 中身 | git |
+| --- | --- | --- |
+| `decks/named.jsonl` | 規定のデッキ（red / green / hitomi / blue / chinju。セット `named`） | 管理する |
+| `data/decks.jsonl` | それ以外（`decks-2`・`decks-2-train`・`decks-2-holdout`・`new-decks`・`decks-claude`・`archetypes`）。実ユーザーのデッキを含む | しない（`ml/data` は .gitignore） |
+| `data/pool.json` | 自動生成を含む大きなプール（`import-decks.ts`。`ML_DECKS` で使う） | しない |
+
+- 1 行の項目: `key`（一意、英数字）・`name`・`aliases`（別名）・`sets`（所属するセット）・`order`（セットの中の並び）・`routine`・`description` / `plan` / `keycards` / `combo`・`source`（移した元）・`meta`・`cards`・`jokers`
+- デッキの指定（`--model-decks`・`--pilots`・`--matchups`・`ML_DECKS`・`--deck`）のプール名は、台帳のセット名（例 `routine-generic@decks-2-train`、`ML_DECKS=decks-2-holdout`）。`<セット>/<名前>` の名前は name・aliases・key のどれでもよい（`decks-2/赤単` は red）
+- 前の `ml/data/<セット>.json` を指定しても、ファイルが無ければ同じ名前のセットを読む。前のファイルは `ml/data/archive/` に置いた
+- セットを作り直す道具（`split-decks.ts`・`archetype-decks.ts`）は、`--out` にセット名を渡すと台帳を書き換える
+- 同じ中身のデッキは 1 行にまとめた（赤単 = red「赤単ラー」、怒珍・new-decks の chinju = chinju「珍獣」）。プールから引いたデッキの名前は台帳の name になる
+
 ## 実デッキからのデッキプール作成
 
 本番 Supabase の `decks` と `get_card_usage_ranking()` から、学習用デッキプールを作ります。
@@ -216,7 +232,7 @@ ML_DECKS=ml/data/pool.json python3 ml/python/train.py ...
 
 ```sh
 bun run ml/src/import-decks.ts --from ml/data/decks-2.csv --out ml/data/decks-2.json --synth 0 --use-title
-bun run ml/src/live/main.ts --deck ml/data/decks-2.json --deck-name 赤単 --policy greedy --room <ルームID>
+bun run ml/src/live/main.ts --deck decks-2 --deck-name 赤単 --policy greedy --room <ルームID>
 ```
 
 クラウドで長時間回す手順は [cloud/README.md](cloud/README.md) を参照してください。
@@ -262,7 +278,7 @@ v4 の観測がこの変更の前と同じであることは、12 試合の全�
 
 ```sh
 # 1. 相手が主軸のカードを使ってくる状況を増やす（プールに無い主軸は、キーカードを差し込んだデッキを合成）
-bun run ml/src/archetype-decks.ts --pool ml/data/decks-2-train.json --min 8 --out ml/data/archetypes.json
+bun run ml/src/archetype-decks.ts --pool decks-2-train --min 8 --out archetypes   # 台帳のセット archetypes を書き換える
 # 2. ppo-v8 を v5 + 信念トークンで引き継ぎ、主軸のデッキを混ぜた相手で PPO
 python3 ml/python/train.py --resume ml/runs/ppo-v8/ckpt_0119.pt --upgrade-obs --belief --out ml/runs/ppo-v9 \
   --model-decks red,green,hitomi,blue,decks-2-train*4 --opponent mix \
@@ -359,7 +375,7 @@ bun run ml/src/live/main.ts --policy routine --name ルーチン --room <ルー�
 ### 汎用ルーチンと対戦する（ルーチンの改善用）
 
 `--policy routine-generic`（`routine-generic-noise`）で、汎用ルーチン（[docs/generic-routine.md](docs/generic-routine.md)）が参加します。
-デッキは `ml/data/decks-2.json` から抽選します（未実装カードを含むデッキは除く）。`--deck-name 赤単` で固定、`--deck <プール>` で別のプール、`--deck-name red` で規定のデッキ。
+デッキは台帳のセット `decks-2` から抽選します（未実装カードを含むデッキは除く）。`--deck-name 赤単` で固定、`--deck <プール>` で別のプール、`--deck-name red` で規定のデッキ。
 判断ごとに理由（どの段で選んだか）を `← ④ 展開の計画: 召喚 A → 召喚 B` のように表示し、ログを `ml/runs/live/<日時>-routine-generic.log` に保存します（`--log-file` で変更）。
 おかしな手があったら、このログの該当行を添えて直す場所を探します。
 

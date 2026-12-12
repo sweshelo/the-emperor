@@ -57,7 +57,7 @@ def split_weight(spec: str) -> tuple[str, int]:
 
 
 def deck_problem(deck: str, worker: Worker, allow_mirror: bool = False) -> str | None:
-    """デッキの指定（規定のデッキ・pool・ml/data/<名前>.json・`<プール>/<デッキ名>`・`<プール>#<主軸>`、`*N` の重み）が使えなければ理由を返す"""
+    """デッキの指定（規定のデッキ・pool・台帳のセット・ml/data/<名前>.json・`<プール>/<デッキ名>`・`<プール>#<主軸>`、`*N` の重み）が使えなければ理由を返す"""
     name, _ = split_weight(deck)
     # `<プール>#<主軸>` の絞り込みはワーカーが確かめる（主軸のデッキが無ければワーカーがエラーにする）
     name = name.partition("#")[0]
@@ -66,9 +66,9 @@ def deck_problem(deck: str, worker: Worker, allow_mirror: bool = False) -> str |
     if name in worker.named_decks or name == "pool":
         return None
     pool = name.partition("/")[0]
-    if pool == "pool" or (DATA_DIR / f"{pool}.json").exists():
+    if pool == "pool" or pool in worker.deck_sets or (DATA_DIR / f"{pool}.json").exists():
         return None  # プールの中のデッキ名はワーカーが確かめる
-    return f"デッキ {name} はありません（規定のデッキ {', '.join(worker.named_decks)}、pool、または {DATA_DIR}/<名前>.json）"
+    return f"デッキ {name} はありません（規定のデッキ {', '.join(worker.named_decks)}、pool、台帳のセット {', '.join(worker.deck_sets)}、または {DATA_DIR}/<名前>.json）"
 
 
 def validate_decks(decks: list[str], worker: Worker) -> None:

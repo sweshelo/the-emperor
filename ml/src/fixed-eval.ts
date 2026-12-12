@@ -15,7 +15,7 @@
  * --a / --b のエージェント: model / greedy / random / ルーチンの名前（named-decks.ts の ROUTINES。性格は固定）。
  * 後ろに +eval（評価器）・+guard（悪手の安全網）を付けられる（例 model+eval+guard）。
  * --matchups: 「A のデッキ:B のデッキ」をカンマ区切りで。デッキは named-decks.ts の名前、pool
- * （ML_DECKS か自動生成デッキ）、ml/data/<名前>.json のプール、`<プール>/<デッキ名>` のどれか。プールからはシードで決まる 1 つを使う。
+ * （ML_DECKS か自動生成デッキ）、台帳（ml/data/decks.jsonl）のセットか ml/data/<名前>.json のプール、`<プール>/<デッキ名>` のどれか。プールからはシードで決まる 1 つを使う。
  * B のデッキを mirror にすると A と同じデッキ（例 decks-2-holdout:mirror は、手本に無いデッキどうしのミラー）。
  * 省略時は、B がルーチンならそのデッキのミラー、それ以外は pool:pool。
  * 悪手の判定は blunders.ts。両側の判断を数える（相手のルーチンの悪手率も物差しの確認になる）。

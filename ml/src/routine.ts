@@ -37,22 +37,14 @@ import {
 
 import { planRedTurn, spareFor, type RedMove, type RedPlan } from './routine-red-plan';
 import { RED, absorbsDamage, baseScore, damageTargets, ignoresDamage, isProblem, isRed } from './red-cards';
+import { registryDeck } from './deck-registry';
 
 export { evaluateBlock, simulateAttacks, type BattleUnit } from './routine-common';
 export { RED, absorbsDamage, ignoresDamage } from './red-cards';
 
 /** 規定のデッキ（ユーザー指定のリスト） */
-export const RED_MONO_DECK: DeckList = {
-  name: '赤単ラー',
-  cards: [
-    '1-2-011', '1-2-011', '1-2-011', '1-4-103', '1-4-103', '1-4-103', '1-4-208', '1-4-208', '1-4-208',
-    '2-0-001', '2-0-001', '2-0-001', '2-0-306', '2-0-306', '2-0-306', '2-1-005', '2-1-005', '2-1-005',
-    '2-3-101', '2-3-101', '2-3-101', '2-3-107', '2-3-107', '2-3-107', '2-3-206', '2-3-206', '2-3-206',
-    'SP-001', 'SP-001', 'SP-001', '1-2-068', '2-0-045', '2-0-045', '2-0-045', '2-3-027', '2-3-027',
-    '2-3-027', 'SP-021', 'SP-021', 'SP-021',
-  ],
-  jokers: [RED.tower, RED.twinkle],
-};
+/** 規定のデッキ（中身は台帳 ml/data/decks.jsonl の red） */
+export const RED_MONO_DECK: DeckList = registryDeck('red');
 
 /** 試合ごとに抽選する調整値 */
 export interface RoutinePersonality {

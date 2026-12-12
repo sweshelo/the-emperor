@@ -73,7 +73,7 @@ def main() -> None:
         "--model-decks",
         default="",
         help="モデルの席のデッキを、この一覧から試合ごとに抽選する（例 red,green）。"
-        "項目は規定のデッキ（ml/src/named-decks.ts の名前）、pool（ML_DECKS）、ml/data/<名前>.json のプール（試合ごとにその中から抽選）、"
+        "項目は規定のデッキ（ml/src/named-decks.ts の名前）、pool（ML_DECKS）、台帳（ml/data/decks.jsonl）のセットか ml/data/<名前>.json のプール（試合ごとにその中から抽選）、"
         "<プール>/<デッキ名> のどれでもよく、末尾の *N で重みを付けられる（例 red,green,hitomi,blue,decks-2-train*4）。"
         "自己対戦では両方の席に使う。省略時は ML_DECKS（プール）から",
     )

@@ -11,9 +11,9 @@
  * --policy routine-green / routine-green-noise は規定の緑単（神風テトラかぐや）を規定のルーチンで回す。
  * --policy routine-hitomi / routine-hitomi-noise は規定のヒトミデメテルを規定のルーチンで回す。
  * --policy routine-blue / routine-blue-noise は規定の青単（テトラ海洋）を規定のルーチンで回す。
- * --policy routine-chinju / routine-chinju-noise は珍獣（ml/data/new-decks.json の chinju と同じ）を珍獣のルーチンで回す。
+ * --policy routine-chinju / routine-chinju-noise は珍獣（台帳 ml/data/decks.jsonl の chinju）を珍獣のルーチンで回す。
  *   判断の理由つきのログを ml/runs/live/ に保存する。
- * --policy routine-generic / routine-generic-noise は汎用ルーチン。デッキは --deck のプール（既定 ml/data/decks-2.json、
+ * --policy routine-generic / routine-generic-noise は汎用ルーチン。デッキは --deck のプール（既定は台帳のセット decks-2、
  *   未実装カードを含むデッキは除く）から --deck-name で選ぶ（省略で抽選）。規定のデッキ（red など）の名前も可。
  *   判断ごとに理由（どの段で選んだか）をログに出し、ログを ml/runs/live/ に保存する（--log-file で変更）。
  * --room を省略すると、既定のルールでルームを作って ID を表示し、相手の参加を待つ。
@@ -46,6 +46,7 @@ import { GenericRoutineAgent, STRICT_GENERIC_PERSONALITY, sampleGenericPersonali
 import { CHINJU_DECK, ChinjuRoutineAgent, STRICT_CHINJU_PERSONALITY, sampleChinjuPersonality } from '../routine-chinju';
 import { connectStdioModel } from '../stdio-model';
 import { NAMED_DECKS, namedDeck } from '../named-decks';
+import { deckNameMatches } from '../deck-registry';
 import { deckProblems, generateDeckPool, loadDeckPool, type DeckList } from '../decks';
 import { LivePlayer, type OutMessage } from './player';
 import { join } from 'node:path';
@@ -116,7 +117,8 @@ async function makeAgent(): Promise<{ agent: AuditAgent; guard?: GuardAgent }> {
 
 const isGeneric = args.policy?.startsWith('routine-generic') ?? false;
 const isChinju = args.policy?.startsWith('routine-chinju') ?? false;
-const GENERIC_POOL = join(import.meta.dir, '..', '..', 'data', 'decks-2.json');
+/** 汎用ルーチンの既定のデッキ: 台帳（ml/data/decks.jsonl）のセット decks-2 */
+const GENERIC_POOL = 'decks-2';
 
 async function pickDeck(): Promise<DeckList> {
   if (isGeneric) {
@@ -125,7 +127,7 @@ async function pickDeck(): Promise<DeckList> {
     const path = args.deck ? resolveFromCwd(args.deck) : GENERIC_POOL;
     // loadDeckPool は未実装カードを含むデッキ・枚数の足りないデッキを除く
     const pool = await loadDeckPool(path);
-    const deck = named ? pool.find(d => d.name === named) : pool[Math.floor(Math.random() * pool.length)];
+    const deck = named ? pool.find(d => deckNameMatches(d.name, named)) : pool[Math.floor(Math.random() * pool.length)];
     if (!deck) {
       const names = pool.map(d => d.name).join(', ');
       throw new Error(named ? `デッキ ${named} が ${path} にありません（使えるデッキ: ${names}）` : `${path} に使えるデッキがありません`);
@@ -142,7 +144,7 @@ async function pickDeck(): Promise<DeckList> {
   if (named && Object.hasOwn(NAMED_DECKS, named)) return namedDeck(named);
   const pool = args.deck ? await loadDeckPool(args.deck) : generateDeckPool(Date.now() % 100000);
   const wanted = args['deck-name'];
-  const deck = wanted ? pool.find(d => d.name === wanted) : pool[Math.floor(Math.random() * pool.length)];
+  const deck = wanted ? pool.find(d => deckNameMatches(d.name, wanted)) : pool[Math.floor(Math.random() * pool.length)];
   if (!deck) throw new Error(wanted ? `デッキ ${wanted} が見つかりません` : 'デッキがありません');
   const problems = deckProblems(deck);
   if (problems.length) throw new Error(`デッキ ${deck.name} は使えません: ${problems.slice(0, 3).join(' / ')}`);

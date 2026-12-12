@@ -9,8 +9,8 @@
     routine-green    規定の緑単ルーチン（routine-green-noise で性格を抽選）
     routine-hitomi   規定のヒトミデメテルのルーチン（routine-hitomi-noise で性格を抽選）
     routine-blue     規定の青単（テトラ海洋）のルーチン（routine-blue-noise で性格を抽選）
-    routine-chinju   珍獣のルーチン（new-decks の chinju）。判断の理由つきのログを ml/runs/live/ に保存する（routine-chinju-noise で性格を抽選）
-    routine-generic  汎用ルーチン。デッキは ml/data/decks-2.json から抽選（--deck-name 名前 で固定、--deck で別のプール）。
+    routine-chinju   珍獣のルーチン（台帳の chinju）。判断の理由つきのログを ml/runs/live/ に保存する（routine-chinju-noise で性格を抽選）
+    routine-generic  汎用ルーチン。デッキは 台帳（ml/data/decks.jsonl）のセット decks-2 から抽選（--deck-name 名前 で固定、--deck で別のプール）。
                      判断の理由つきのログを ml/runs/live/ に保存する（routine-generic-noise で性格を抽選）
     greedy / random  モデルなしで接続を試す
   -Room（2 つ目の位置引数）を省略すると、ルームを作って ID を表示し、相手の参加を待つ。

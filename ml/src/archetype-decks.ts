@@ -2,9 +2,10 @@
  * 主軸（archetypes.ts）ごとに、デッキプールにそのデッキが何個あるかを数え、足りない主軸はキーカードを差し込んだデッキを作る。
  *
  *   # 数えるだけ
- *   bun run ml/src/archetype-decks.ts --pool ml/data/decks-2-train.json
- *   # 主軸ごとに 8 個になるまで合成し、ml/data/archetypes.json に書き出す（元のプールのデッキは含めない）
- *   bun run ml/src/archetype-decks.ts --pool ml/data/decks-2-train.json --min 8 --out ml/data/archetypes.json
+ *   bun run ml/src/archetype-decks.ts --pool decks-2-train
+ *   # 主軸ごとに 8 個になるまで合成し、台帳（ml/data/decks.jsonl）のセット archetypes を書き換える（元のプールのデッキは含めない）
+ *   bun run ml/src/archetype-decks.ts --pool decks-2-train --min 8 --out archetypes
+ *   （--pool は台帳のセット名か JSON ファイル。--out にパス（/ か .json を含む）を渡すと JSON ファイルに書き出す）
  *
  * 合成: キーカードと同じ色のデッキ（無ければ全デッキ）から順に選び、プールでの採用が少ないカードから同じ種別を
  * 抜いてキーカードを 3 枚入れる。実在のデッキの形はほぼ保ったまま、相手が主軸のカードを使ってくる状況を増やすのが目的。
@@ -15,6 +16,7 @@ import { parseArgs } from 'node:util';
 import { mulberry32, resolveFromCwd } from './env';
 import { ARCHETYPES, deckHasAny } from './archetypes';
 import { isValidDeck, loadDeckPool, type DeckList } from './decks';
+import { writeDeckSet } from './deck-registry';
 
 const MAX_COPIES = 3;
 
@@ -26,7 +28,7 @@ const { values: args } = parseArgs({
     seed: { type: 'string', default: '1' },
   },
 });
-if (!args.pool) throw new Error('--pool にデッキプールの JSON を指定してください');
+if (!args.pool) throw new Error('--pool にデッキのセット名かプールの JSON を指定してください');
 const pool = await loadDeckPool(resolveFromCwd(args.pool));
 const min = Number(args.min);
 const rng = mulberry32(Number(args.seed));
@@ -84,7 +86,10 @@ for (const a of ARCHETYPES) {
   process.stderr.write(`[archetypes] ${a.name}: ${made} 個を合成\n`);
 }
 
-if (args.out) {
+if (args.out && !/[\\/]/.test(args.out) && !args.out.endsWith('.json')) {
+  await writeDeckSet(args.out, out, 'archetype-decks.ts');
+  process.stderr.write(`[archetypes] ${out.length} 個を台帳のセット ${args.out} に書き込みました\n`);
+} else if (args.out) {
   await Bun.write(resolveFromCwd(args.out), JSON.stringify(out));
   process.stderr.write(`[archetypes] ${out.length} 個を ${resolveFromCwd(args.out)} に書き出しました\n`);
 }

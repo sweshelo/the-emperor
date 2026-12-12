@@ -127,16 +127,16 @@ LLM の効果の種類の一致率は約 88%（`ml/cards/llm-report.md`）。役
 | `routine` | 規定の赤単（今までどおり） |
 | `routine-generic` | ワーカーのデッキプール（`ML_DECKS`、なければ自動生成） |
 | `routine-generic@red` | 規定の赤単 |
-| `routine-generic@decks-2` | `ml/data/decks-2.json` から試合ごとに抽選 |
-| `routine-generic@decks-2/赤単` | `ml/data/decks-2.json` の「赤単」に固定 |
+| `routine-generic@decks-2` | 台帳のセット `decks-2` から試合ごとに抽選 |
+| `routine-generic@decks-2/赤単` | セット `decks-2` の「赤単」に固定（台帳の name・aliases・key のどれでも引ける） |
 
 - ファイルのプールは `loadDeckPool` で読むので、効果が未実装のカードを 1 枚でも含むデッキ・枚数が足りないデッキは規定どおり除かれる
-- `decks-2.json` は `ml/data/decks-2.csv`（43 件）から `import-decks.ts --synth 0 --use-title` で作る。未実装カードを含む 1 件が除かれて 42 件（`ml/data` は .gitignore 済み。コミットしない）
+- デッキは台帳（`ml/data/decks.jsonl`。[README](../README.md#デッキの台帳)）にある。セット `decks-2` は元は `ml/data/decks-2.csv`（43 件、今は `ml/data/archive/`）から `import-decks.ts --synth 0 --use-title` で作る。未実装カードを含む 1 件が除かれて 42 件（`ml/data` は .gitignore 済み。コミットしない）
 - 汎用ルーチンの手本は、規定のデッキに近いデッキを外したプールで作る（`split-decks.ts`）。規定のデッキは専用ルーチンが手本を作るので、同じ盤面で汎用と専用の手本が食い違わないようにする。
   汎用ルーチンは人間にも専用ルーチンにも勝てない前提で、役割は「専用ルーチンのいないデッキで基本を外さない回し方」を教えることだけ。4 デッキでの強さは専用ルーチンと PPO に任せる
   ```sh
   # 規定のデッキとカードが 5 割以上重なるデッキを外し、残りを手本用（-train）と評価用（-holdout、2 割）に分ける
-  bun run ml/src/split-decks.ts --from ml/data/decks-2.json --out ml/data/decks-2
+  bun run ml/src/split-decks.ts --from decks-2 --out decks-2   # 台帳のセット decks-2-train / decks-2-holdout を書き換える
   ```
   decks-2 では、赤単（1.00）・ヒトミデメテル（0.97）・神風テトラ（0.85）・aka（0.53）を除外。手本用 30 件、評価用 8 件（バアル・ぶくぶブブ・ローザオベロン ロストドラゴン・卑弥呼・四聖獣・増殖・戦士・投合ライステ青単）
 - 評価用のデッキは学習に入れず、モデルのプール（`ML_DECKS`）にして、greedy・汎用ルーチン（`routine-generic@decks-2-holdout`）相手の評価に使う。汎用の手本を混ぜたことで、知らないデッキの回し方が良くなったかを測る

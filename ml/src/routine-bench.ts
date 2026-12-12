@@ -6,7 +6,7 @@
  * デッキはエージェントに付いて回る（席を入れ替えてもデッキはそのエージェントのまま）。
  * 同じデッキの組み合わせで A と B の席を入れ替えて 2 試合ずつ行い、先攻・後攻の差を打ち消す。
  * --a-deck / --b-deck: red（規定の赤単）・green（規定の緑単）・hitomi（ヒトミデメテル）・blue（規定の青単）・pool（--decks / ML_DECKS か自動生成の単色デッキからランダム）
- *   ・ml/data/<名前>.json のプール（例 decks-2 はランダム、decks-2/赤単 は 1 つに固定）
+ *   ・台帳（ml/data/decks.jsonl）のセットか ml/data/<名前>.json のプール（例 decks-2 はランダム、decks-2/赤単 は 1 つに固定）
  * --a / --b: routine（赤単のルーチン）・routine-green（緑単のルーチン）・routine-hitomi（ヒトミデメテルのルーチン）・routine-blue（青単のルーチン）
  *   ・routine-generic（汎用ルーチン）・greedy・random
  * --per-deck: デッキごとの A の勝率も出す

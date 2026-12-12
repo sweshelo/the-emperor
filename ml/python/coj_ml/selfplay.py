@@ -108,6 +108,7 @@ class Worker:
         self.pf_names: list[str] = hello.get("pfNames", [])
         # 名前で指定できる規定のデッキと、ルーチン（{name, deck}）の一覧
         self.named_decks: list[str] = hello.get("namedDecks", [])
+        self.deck_sets: list[str] = hello.get("deckSets", [])
         self.routines: list[dict[str, str]] = hello.get("routines", [])
 
     def _read_loop(self) -> None:
@@ -158,7 +159,7 @@ def respawn(workers: list[Worker], seed_of: Callable[[int], int], env: dict[str,
     """全ワーカーを閉じて作り直し、同じリストの中身を入れ替える（リストを持っている側はそのまま使える）。
 
     長く動かした Bun のワーカーは、1 判断あたりの CPU 時間とメモリが増えていく
-    （調査は ml/runs/overnight/notes.md）。作り直すと元の速さに戻る。
+    （調査は ml/runs/archive/overnight-1209/notes.md）。作り直すと元の速さに戻る。
     seed_of(i) は i 番目のワーカーの新しいシード。前と同じシードにすると同じ乱数列の試合を繰り返すので変えること。
     """
     for w in workers:

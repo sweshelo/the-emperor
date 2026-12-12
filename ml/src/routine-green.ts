@@ -36,6 +36,7 @@ import {
   realUnits,
   units,
 } from './routine-common';
+import { registryDeck } from './deck-registry';
 
 const GREEN_COLOR = 4;
 
@@ -60,16 +61,8 @@ export const GREEN = {
 } as const;
 
 /** 規定のデッキ（ユーザー指定のリスト。カナデ → トリックオアトリート、ミューズ → パーシヴァルに置き換え済み） */
-export const GREEN_MONO_DECK: DeckList = {
-  name: '神風テトラ',
-  cards: [
-    '2-0-317', '2-0-019', '2-0-019', '2-0-019', '2-0-022', '2-0-022', '2-0-022', '2-1-020', '2-1-020', '2-1-020',
-    '2-3-128', '2-3-128', '2-3-128', 'PR-062', 'PR-062', 'PR-062', 'SP-064', 'SP-064', 'SP-064', '2-3-224',
-    '2-3-224', '2-3-224', 'PR-194', 'PR-194', 'PR-194', 'SP-016', 'SP-016', 'SP-016', 'SP-018', 'SP-018',
-    'SP-018', '2-0-060', '2-0-060', '2-0-060', '2-1-051', '2-1-051', '2-1-051', 'PR-227', 'PR-227', 'PR-227',
-  ],
-  jokers: [GREEN.ruin, GREEN.guilty],
-};
+/** 規定のデッキ（中身は台帳 ml/data/decks.jsonl の green） */
+export const GREEN_MONO_DECK: DeckList = registryDeck('green');
 
 type Role =
   | 'brigid'

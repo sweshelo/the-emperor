@@ -1,7 +1,7 @@
 # 珍獣（Lv3 展開）の基本ルーチン
 
 ML の学習相手・手本（ルール型エージェント）に持たせる回し方。赤単・緑単・ヒトミデメテル・青単に続く 5 つ目のルーチン。
-元にしたのはユーザーの解説（`ml/data/new-decks.json` の chinju の description・combo）と、エンジンでの確認。
+元にしたのはユーザーの解説（台帳 `ml/decks/named.jsonl` の chinju の description・combo（元は `ml/data/new-decks.json`））と、エンジンでの確認。
 実装: `ml/src/routine-chinju.ts`（`ChinjuRoutineAgent`、`CHINJU_DECK`）。ブロック・効果の対象・選択肢は汎用ルーチンに任せる。
 
 ## デッキの考え方（ユーザーの解説）

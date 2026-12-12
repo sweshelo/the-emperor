@@ -25,6 +25,7 @@ import {
   units,
 } from './routine-common';
 import { GenericRoutineAgent, STRICT_GENERIC_PERSONALITY } from './routine-generic';
+import { registryDeck } from './deck-registry';
 
 // ---------------- デッキ ----------------
 
@@ -47,17 +48,8 @@ export const CHINJU = {
   ark: 'アブソリュート・アーク',
 } as const;
 
-export const CHINJU_DECK: DeckList = {
-  name: '珍獣',
-  cards: [
-    ...[CHINJU.nicola, CHINJU.makigai, CHINJU.rina, CHINJU.dover, CHINJU.blockKnight, CHINJU.nyazard, CHINJU.kaguya, CHINJU.kapa]
-      .flatMap(id => [id, id, id]),
-    ...[CHINJU.leaf, CHINJU.garden, CHINJU.encounter].flatMap(id => [id, id, id]),
-    CHINJU.anger,
-    ...[CHINJU.flower, CHINJU.school].flatMap(id => [id, id, id]),
-  ],
-  jokers: [CHINJU.ruin, CHINJU.ark],
-};
+/** 規定のデッキ（中身は台帳 ml/data/decks.jsonl の chinju） */
+export const CHINJU_DECK: DeckList = registryDeck('chinju');
 
 const YELLOW = 2;
 const BLUE = 3;
