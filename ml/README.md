@@ -357,6 +357,27 @@ PowerShell では `$env:ML_DECKS="ml/data/pool.json"` を先に実行してく�
 選んだ手・評価値（V(s)、-1〜+1 の勝率見込み）・上位候補の確率がターミナルに表示されます。
 モデルを使わずに接続だけ試すときは `bun run ml/src/live/main.ts --room <ID> --policy greedy` です。
 
+### ランクマッチ（本番のマッチング）に参加させる
+
+`ml/scripts/ranked.ps1`（`ranked.sh`）は、モデルをマッチングのキューに入れ、成立した試合を行います。
+`-Games 1` で 1 試合だけ、省略（0）で止めるまで（Ctrl+C）続けます。デッキは `-Deck`（既定 `red,hitomi,green`）を試合ごとに順に使います。
+アカウントのユーザー ID（Supabase の UUID）が要ります。サーバはこの ID のプレイ可能回数を確かめ、1 試合ごとに 1 回消費します。
+接続先の既定は `wss://the-fool.fly.dev/`（`RANKED_SERVER_URL` で変更）。AI ごとに、キューに入れない・接続が切れる・試合が始まらないといった失敗が 3 回続くと止まります。
+`-Parallel N`（sh は `PARALLEL=N`）で同じアカウントの AI を N 体まで並行させます。サーバは同じアカウント同士でもマッチングさせ、
+その部屋は始まらない（同じ ID の 2 人目が「再接続」扱いになる）ため、キューで待つ AI は常に 1 体だけにしています
+（`main.ts` の `--queue-lock`。ロックは `ml/runs/live/ranked-<ID の先頭>.lock`）。試合が決まると次の AI がキューに入り、試合は並行で進みます。
+万一始まらない部屋に入っても、`--start-timeout`（既定 120 秒）で抜けます。中身は `ml/src/ranked.ts`。
+
+```powershell
+.\ml\scripts\ranked.ps1 -Id <UUID> -Games 1            # 1 試合だけ（standard）
+.\ml\scripts\ranked.ps1 -Id <UUID>                     # 止めるまで続ける
+.\ml\scripts\ranked.ps1 -Id <UUID> -Parallel 3         # 3 体まで並行
+.\ml\scripts\ranked.ps1 -Id <UUID> -Mode freedom -Deck green
+```
+
+試合ごとに、サーバとのやり取り（受け取った Sync などと、送った操作）をすべて `ml/data/ranked/<日時>-<モード>-s<枠>.jsonl` に記録します
+（1 行目は試合の情報、最後の行は結果）。人間の手を学ぶための材料です。`main.ts` の `--matching <mode>` と `--record <file>` を使っています。
+
 ### ルーチン（赤単ラー）と対戦する
 
 `--policy routine` で、規定の赤単を規定のルーチン（[docs/red-mono-routine.md](docs/red-mono-routine.md)）で回す相手が参加します。

@@ -17,14 +17,26 @@
  *   未実装カードを含むデッキは除く）から --deck-name で選ぶ（省略で抽選）。規定のデッキ（red など）の名前も可。
  *   判断ごとに理由（どの段で選んだか）をログに出し、ログを ml/runs/live/ に保存する（--log-file で変更）。
  * --room を省略すると、既定のルールでルームを作って ID を表示し、相手の参加を待つ。
+ * --matching <freedom|standard|legacy|limited> を付けると、ルームの代わりにマッチング（ランクマッチ）のキューに入り、
+ *   成立したルームで 1 試合を行う。--id には登録済みのアカウントのユーザー ID（Supabase の UUID）が要る
+ *   （サーバがその ID のプレイ可能回数を確かめ、試合ごとに 1 回消費する）。
+ * --queue-lock <file>: 同じ ID の AI を複数動かすときの、キューで待つ AI を 1 体に限るロック。
+ *   サーバは同じアカウント同士でもマッチングさせ、その部屋は始まらない（同じ ID の 2 人目が「再接続」扱いになる）ため、
+ *   ロックを取ってからキューに入り、マッチングが成立したら（相手は自分の AI ではない）ロックを放す。
+ *   持ち主のプロセスが居なくなったロックは取り直す。
+ * --start-timeout <秒>（既定 120）: マッチングが成立したのに試合が始まらなければ、あきらめて終了コード 3 で終わる。
  *
  * --guard: 明らかな悪手（リーサルの見逃し・殴り忘れ・負ける見込みのアタックとブロック。src/blunders.ts）を別の手に替える。
  * --eval: 評価器（src/evaluator.ts）でメインの操作のどのカードで行うかを選び直す。影 Core の上で試すので不正にはならない。
  *   有利さの式の係数が要る（--potential、既定 ml/runs/potential/coef.json）。効果の選択肢の場面は、
  *   対戦では操作の直前の盤面を保存できないため評価しない。
  * どちらを付けても、試合の終わりに悪手の判定の数を表示する（付けなければ数えるだけ）。
+ *
+ * --record <file.jsonl>: 試合の記録（学習用）。サーバから届いたメッセージと送ったメッセージを、届いた順に 1 行ずつ保存する。
+ *   1 行目は試合の情報（自分の ID・名前・デッキ・モード・ルーム）、最後の行は結果。Sync を順に影 Core へ流し直せば、
+ *   自分の判断の観測と、相手（人間）の公開された操作を後から取り出せる。
  */
-import { ENV, log, resolveFromCwd, setLogFile, sleep } from '../env';
+import { ENV, log, realSetTimeout, resolveFromCwd, setLogFile, sleep } from '../env';
 import { parseArgs } from 'node:util';
 import { config } from '@/config';
 import { GreedyAgent, MAX_MULLIGANS, RandomAgent, type Agent } from '../agents';
@@ -50,7 +62,8 @@ import { deckNameMatches } from '../deck-registry';
 import { deckProblems, generateDeckPool, loadDeckPool, type DeckList } from '../decks';
 import { LivePlayer, type OutMessage } from './player';
 import { join } from 'node:path';
-import { existsSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { EvaluatorAgent } from '../evaluator';
 import { loadPotential } from '../potential';
 import { AuditAgent, GuardAgent } from '../guard';
@@ -60,6 +73,7 @@ const { values: args } = parseArgs({
   options: {
     server: { type: 'string', default: process.env.GAME_SERVER_URL ?? 'ws://localhost:5000' },
     room: { type: 'string' },
+    matching: { type: 'string' },
     name: { type: 'string', default: 'ML' },
     id: { type: 'string' },
     deck: { type: 'string', default: process.env.ML_DECKS },
@@ -77,6 +91,9 @@ const { values: args } = parseArgs({
     potential: { type: 'string' },
     samples: { type: 'string', default: '4' },
     'log-file': { type: 'string' },
+    record: { type: 'string' },
+    'queue-lock': { type: 'string' },
+    'start-timeout': { type: 'string', default: '120' },
   },
 });
 
@@ -195,6 +212,106 @@ function openRoom(ws: WebSocket, name: string): Promise<string> {
   });
 }
 
+const MATCHING_MODES = ['freedom', 'standard', 'legacy', 'limited'] as const;
+type MatchingMode = (typeof MATCHING_MODES)[number];
+const isMatchingMode = (v: string): v is MatchingMode => MATCHING_MODES.some(m => m === v);
+
+/** マッチングのキューに入り、成立したルームの ID を返す（--matching） */
+function joinMatching(ws: WebSocket, mode: MatchingMode, player: { id: string; name: string; deck: DeckList }): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const requestId = crypto.randomUUID();
+    const onMessage = (ev: MessageEvent): void => {
+      const msg: unknown = JSON.parse(String(ev.data));
+      if (!isRecord(msg) || !isRecord(msg.payload)) return;
+      const p = msg.payload;
+      if (p.type === 'MatchingStartResponse' && p.requestId === requestId) {
+        log(`[live] マッチングのキュー（${mode}）に入りました（${String(p.position)} 番目）。相手を待っています`);
+      } else if (p.type === 'MatchingStatus') {
+        if (isRecord(p.queues)) log(`[live] キューの人数 ${JSON.stringify(p.queues)}、対戦中 ${String(p.activeGames)}`);
+      } else if (p.type === 'MatchingSuccess' && typeof p.roomId === 'string') {
+        ws.removeEventListener('message', onMessage);
+        log(`[live] マッチングが成立しました: 相手 ${String(p.opponentName)}、ルーム ${p.roomId}`);
+        resolve(p.roomId);
+      } else if (p.type === 'Error') {
+        ws.removeEventListener('message', onMessage);
+        reject(new Error(`マッチングに入れませんでした: ${String(p.message)} ${p.details ? JSON.stringify(p.details) : ''}`));
+      }
+    };
+    ws.addEventListener('message', onMessage);
+    ws.send(
+      JSON.stringify({
+        action: { handler: 'server', type: 'matching-start' },
+        payload: {
+          type: 'MatchingStartRequest',
+          requestId,
+          mode,
+          player: { id: player.id, name: player.name, deck: { cards: player.deck.cards, jokers: player.deck.jokers } },
+        },
+      })
+    );
+  });
+}
+
+// ---- キューのロック（--queue-lock） ----
+
+const isAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return isRecord(e) && e.code === 'EPERM';
+  }
+};
+
+/** ロックの持ち主の PID（読めなければ undefined） */
+function lockOwner(path: string): number | undefined {
+  try {
+    const v: unknown = JSON.parse(readFileSync(path, 'utf8'));
+    return isRecord(v) && typeof v.pid === 'number' ? v.pid : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** ロックを取れるまで待つ。持ち主が居なくなったロックは消して取り直す */
+async function acquireQueueLock(path: string): Promise<void> {
+  mkdirSync(dirname(path), { recursive: true });
+  let announced = false;
+  for (;;) {
+    try {
+      writeFileSync(path, JSON.stringify({ pid: process.pid, since: Date.now() }), { flag: 'wx' });
+      return;
+    } catch (e) {
+      if (!isRecord(e) || e.code !== 'EEXIST') throw e;
+    }
+    const owner = lockOwner(path);
+    if (owner === undefined || !isAlive(owner)) {
+      log(`[live] 持ち主の居ないキューのロックを消します（PID ${String(owner)}）`);
+      try {
+        unlinkSync(path);
+      } catch {
+        // 他の AI が先に消した
+      }
+      continue;
+    }
+    if (!announced) {
+      log(`[live] 同じ ID の別の AI（PID ${owner}）がキューで待っているので、その試合が決まるまで待ちます`);
+      announced = true;
+    }
+    await sleep(1000);
+  }
+}
+
+/** 自分が持っているロックだけを放す */
+function releaseQueueLock(path: string): void {
+  if (lockOwner(path) !== process.pid) return;
+  try {
+    unlinkSync(path);
+  } catch {
+    // 既に無い
+  }
+}
+
 async function main(): Promise<void> {
   const logFile = args['log-file'] ?? (isGeneric || isChinju ? defaultLogFile() : undefined);
   if (logFile) {
@@ -203,14 +320,52 @@ async function main(): Promise<void> {
   }
   const deck = await pickDeck();
   const { agent, guard } = await makeAgent();
+  const matching = args.matching;
+  if (matching !== undefined && !isMatchingMode(matching)) throw new Error(`--matching は ${MATCHING_MODES.join(' / ')} のどれか`);
+  if (matching !== undefined && !args.id) throw new Error('--matching には --id（登録済みアカウントのユーザー ID）が要ります');
+  if (matching !== undefined && args.room) throw new Error('--matching と --room は同時に使えません');
   const playerId = args.id ?? `ml-${crypto.randomUUID().slice(0, 8)}`;
   const ws = await connect(args.server);
   log(`[live] ${args.server} に接続しました（seed ${ENV.seed}）`);
 
-  const roomId = args.room ?? (await openRoom(ws, `${args.name} の部屋`));
-  if (!args.room) log(`[live] ルームを作りました: ${roomId}（ブラウザでこのルームに参加してください）`);
+  const recordFile = args.record ? resolveFromCwd(args.record) : undefined;
+  if (recordFile) mkdirSync(dirname(recordFile), { recursive: true });
+  /** 記録に 1 行足す（記録が要らなければ何もしない） */
+  const record = (entry: Record<string, unknown>): void => {
+    if (recordFile) appendFileSync(recordFile, JSON.stringify({ t: Date.now(), ...entry }) + '\n');
+  };
+
+  let roomId: string;
+  if (matching !== undefined) {
+    const lock = args['queue-lock'] ? resolveFromCwd(args['queue-lock']) : undefined;
+    if (lock) {
+      process.on('exit', () => releaseQueueLock(lock));
+      await acquireQueueLock(lock);
+    }
+    try {
+      roomId = await joinMatching(ws, matching, { id: playerId, name: args.name, deck });
+    } finally {
+      if (lock) releaseQueueLock(lock);
+    }
+  } else {
+    roomId = args.room ?? (await openRoom(ws, `${args.name} の部屋`));
+    if (!args.room) log(`[live] ルームを作りました: ${roomId}（ブラウザでこのルームに参加してください）`);
+  }
+
+  record({
+    kind: 'meta',
+    playerId,
+    name: args.name,
+    policy: args.policy,
+    deck: { name: deck.name, cards: deck.cards, jokers: deck.jokers },
+    matching: matching ?? null,
+    roomId,
+    server: args.server,
+  });
+  if (recordFile) log(`[live] 試合の記録: ${recordFile}`);
 
   const send = (msg: OutMessage): void => {
+    record({ kind: 'out', msg });
     if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
   };
   const player = new LivePlayer(
@@ -229,9 +384,32 @@ async function main(): Promise<void> {
   );
   ws.addEventListener('message', ev => {
     const msg: unknown = JSON.parse(String(ev.data));
-    if (isRecord(msg)) player.handle(msg.payload);
+    if (!isRecord(msg)) return;
+    if (isRecord(msg.payload) && msg.payload.type !== 'MatchingStatus') record({ kind: 'in', msg });
+    player.handle(msg.payload);
   });
   let ended = false;
+  // マッチングが成立したのに試合が始まらない（両者そろった Sync が来ない）なら、あきらめる
+  let started = false;
+  ws.addEventListener('message', ev => {
+    if (started) return;
+    const msg: unknown = JSON.parse(String(ev.data));
+    if (isRecord(msg) && isRecord(msg.payload) && msg.payload.type === 'Sync' && isRecord(msg.payload.body)) {
+      const players = msg.payload.body.players;
+      if (isRecord(players) && Object.keys(players).length >= 2) started = true;
+    }
+  });
+  if (matching !== undefined) {
+    const timeoutSec = Number(args['start-timeout']);
+    realSetTimeout(() => {
+      if (started || ended) return;
+      log(`[live] マッチングから ${timeoutSec} 秒たっても試合が始まらないので、あきらめます`);
+      record({ kind: 'result', winner: null, reason: 'start-timeout', won: false });
+      ended = true;
+      ws.close();
+      process.exit(3);
+    }, timeoutSec * 1000);
+  }
   ws.addEventListener('close', () => {
     if (ended) return;
     log('[live] サーバとの接続が切れました');
@@ -246,6 +424,7 @@ async function main(): Promise<void> {
 
   const result = await player.done;
   ended = true;
+  record({ kind: 'result', winner: result.winner ?? null, reason: result.reason, won: result.winner === playerId });
   const count = (c: Record<string, number>): string => BLUNDER_KINDS.filter(k => (c[k] ?? 0) > 0).map(k => `${k} ${c[k]}`).join('、') || 'なし';
   log(
     `[live] 判断 ${agent.tally.decisions}、悪手 ${count(agent.tally.blunders)}、疑い ${count(agent.tally.suspects)}` +
