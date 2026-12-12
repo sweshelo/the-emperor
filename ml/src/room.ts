@@ -36,9 +36,11 @@ export class HeadlessRoom extends Room {
   /**
    * @param captureSync true の場合、Sync を無効化しない（clients に登録したソケットへ送られる）。
    *   学習では不要な直列化を省くため、既定では無効化する。
+   * @param seed 試合の乱数のシード（カードの ID もこれで決まる）。未指定なら暗号論的乱数
    */
-  constructor(name: string, opts: { captureSync?: boolean } = {}) {
+  constructor(name: string, opts: { captureSync?: boolean; seed?: string } = {}) {
     super(name);
+    if (opts.seed !== undefined) this.core.setSeed(opts.seed);
     if (!opts.captureSync) this.sync = (): void => {};
   }
 

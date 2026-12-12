@@ -350,7 +350,8 @@ async function run(args: Cli): Promise<void> {
       const deckA = pickDeck(mu.a, seed);
       const deckB = mu.b === MIRROR_DECK ? deckA : pickDeck(mu.b, seed + 1);
       for (const seatA of [0, 1]) {
-        const room = new HeadlessRoom('fixed-eval');
+        // エンジンの乱数は試合（Core）ごと。試合条件のシードから決める
+        const room = new HeadlessRoom('fixed-eval', { seed: `fixed-${seed}` });
         const recorder = specA.eval || specB.eval ? new WindowRecorder(room) : undefined;
         const build = (spec: AgentSpec): { audit: AuditAgent; guard?: GuardAgent; probe: TurnEndProbe } => {
           let ag = baseAgent(spec);

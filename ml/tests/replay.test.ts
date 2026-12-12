@@ -43,12 +43,16 @@ describe('snapshot replay', () => {
       const rng = mulberry32(1000 + g);
       const recorder = new WindowRecorder(room);
       const seeds = new Map<ActionWindow, number>();
+      // エンジンの乱数は Core ごとなので、区間の始まりの状態を覚えて、復元した Core に写す
+      const rngStates = new Map<ActionWindow, [number, number, number, number]>();
 
       const finish = async (w: ActionWindow): Promise<void> => {
         const expected = canonicalState(core);
         const answers = w.prompts.map(p => toAnswer(p.choices, p.answer ?? []));
         Math.random = mulberry32(seeds.get(w) ?? 0);
         const sandbox = restore(w.snap);
+        const state = rngStates.get(w);
+        if (state) sandbox.core.rng.state = state;
         const r = await replay(sandbox, w.messages, answers);
         const actual = canonicalState(sandbox.core);
         checked++;
@@ -100,6 +104,7 @@ describe('snapshot replay', () => {
         const seed = Math.floor(rng() * 2 ** 31);
         seeds.set(w, seed);
         Math.random = mulberry32(seed);
+        rngStates.set(w, core.rng.state);
       };
       const agent: Agent = {
         name: 'replay-probe',

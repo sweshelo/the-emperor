@@ -42,6 +42,13 @@ export interface GameRecord {
   error?: string;
   decks: [string, string];
   firstPlayer: number;
+  /** エンジンの乱数のシード。同じデッキ・同じ判断ならこのシードで同じ試合になる */
+  seed?: string;
+}
+
+/** Math.random（ML_SEED でシード済み）から試合のシードを作る */
+export function drawGameSeed(): string {
+  return Math.floor(Math.random() * 2 ** 52).toString(36);
 }
 
 /**
@@ -68,6 +75,13 @@ export interface GameOptions {
   stallTimeoutMs?: number;
   /** 試合に使う Room（テストで Sync を捕捉する場合など）。未指定なら新しい HeadlessRoom */
   room?: HeadlessRoom;
+  /**
+   * エンジンの乱数のシード（山札・先攻・効果の乱数・カードの ID）。room を渡したときは使わない。
+   * 未指定なら Math.random（プロセスのシード ML_SEED で決まる）から作る。試合の記録に残る
+   */
+  seed?: string;
+  /** 先攻の席（0/1）。未指定ならエンジンの乱数で決める（書き起こしの再現など、先後が決まっている試合に使う） */
+  firstPlayer?: 0 | 1;
 }
 
 installStackTracker();
@@ -128,14 +142,14 @@ async function runGameUnsafe(
   const stallTimeoutMs = opts.stallTimeoutMs ?? 20000;
   const gameId = opts.gameId ?? crypto.randomUUID();
 
-  const room = opts.room ?? new HeadlessRoom('ml');
+  const room = opts.room ?? new HeadlessRoom('ml', { seed: opts.seed ?? drawGameSeed() });
   const core = room.core;
   const players = [
     new Player({ id: 'p0', name: decks[0].name, deck: { cards: decks[0].cards, jokers: decks[0].jokers } }, core),
     new Player({ id: 'p1', name: decks[1].name, deck: { cards: decks[1].cards, jokers: decks[1].jokers } }, core),
   ];
   core.players.push(...players);
-  core.firstPlayerIndex = Math.random() < 0.5 ? 0 : 1;
+  core.firstPlayerIndex = opts.firstPlayer ?? core.rng.int(2);
 
   const steps: [Step[], Step[]] = [[], []];
   const knowledge = new Knowledge();
@@ -350,5 +364,6 @@ async function runGameUnsafe(
     error: failure,
     decks: [decks[0].name, decks[1].name],
     firstPlayer: core.firstPlayerIndex,
+    seed: core.seed,
   };
 }

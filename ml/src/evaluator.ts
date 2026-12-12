@@ -156,7 +156,8 @@ async function scoreTrial(
   lookahead: boolean
 ): Promise<number | undefined> {
   Math.random = mulberry32(seed);
-  const room = restore(det);
+  // エンジンの乱数は試合ごと（Core ごと）なので、試すたびに同じシードで作り直す
+  const room = restore(det, `eval-${seed}`);
   const r = await replay(room, trial.messages, trial.answers, { timeoutMs: opts.timeoutMs ?? 3000, onExtraPrompt: defaultAnswer });
   if (!r.ok) return undefined;
   const winScore = opts.winScore ?? 20;
