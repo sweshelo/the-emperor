@@ -131,10 +131,13 @@ export interface PilotSpec {
   strict: boolean;
   /** デッキの指定 */
   deck: string;
+  /** 読み（search.ts）を付ける（`+search`）。メインの判断を候補ごとに最後まで打って選び直す。手本の質を上げる */
+  search: boolean;
 }
 
 export function parsePilot(spec: string): PilotSpec | undefined {
-  let rest = spec.trim();
+  const search = spec.includes('+search');
+  let rest = spec.replaceAll('+search', '').trim();
   let strict = false;
   if (rest.endsWith('-strict')) {
     strict = true;
@@ -150,7 +153,7 @@ export function parsePilot(spec: string): PilotSpec | undefined {
   if (!def) return undefined;
   const deck = at >= 0 ? rest.slice(at + 1) : (def.deck ?? 'pool');
   if (!deck) return undefined;
-  return { label: spec.trim(), def, strict, deck };
+  return { label: spec.trim(), def, strict, deck, search };
 }
 
 const DATA_DIR = join(import.meta.dir, '..', 'data');

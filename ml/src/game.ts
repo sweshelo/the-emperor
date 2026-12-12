@@ -82,6 +82,18 @@ export interface GameOptions {
   seed?: string;
   /** 先攻の席（0/1）。未指定ならエンジンの乱数で決める（書き起こしの再現など、先後が決まっている試合に使う） */
   firstPlayer?: 0 | 1;
+  /**
+   * room の盤面（sandbox の restore で作ったもの）から続きを打つ。プレイヤーの作成と core.start を飛ばし、
+   * 手番のプレイヤーのメインの判断から始める。効果の解決待ちが無い盤面（メインの判断の直前）に使う。resumeGame から使う
+   */
+  resume?: boolean;
+  /** このターンに達したら、勝敗をつけずに打ち切る（reason は 'horizon'）。読みの打ち切り試合を短くする */
+  stopAtTurn?: number;
+  /**
+   * false なら、観測（obs）はエージェントが読んだときにだけ作る。観測を使わないルーチンどうしの
+   * 打ち切り試合（読み）で、判断ごとの観測づくりの手間を省く。既定 true（判断ごとに先に作る）
+   */
+  observe?: boolean;
 }
 
 installStackTracker();
@@ -131,6 +143,20 @@ export async function runGame(
   }
 }
 
+/**
+ * restore で作った盤面から、試合の続きを最後まで打つ（読みの打ち切り試合に使う）。
+ * 席 0 は p0、席 1 は p1。盤面はメインの判断の直前（効果の解決待ちが無い）であること
+ */
+export async function resumeGame(
+  room: HeadlessRoom,
+  agents: [Agent, Agent],
+  opts: Omit<GameOptions, 'room' | 'resume' | 'seed' | 'firstPlayer'> = {}
+): Promise<GameRecord> {
+  const names = room.core.players.map(p => p.name);
+  const deck = (i: number): DeckList => ({ name: names[i] ?? `p${i}`, cards: [], jokers: [] });
+  return runGameUnsafe([deck(0), deck(1)], agents, { ...opts, room, resume: true });
+}
+
 async function runGameUnsafe(
   decks: [DeckList, DeckList],
   agents: [Agent, Agent],
@@ -144,12 +170,14 @@ async function runGameUnsafe(
 
   const room = opts.room ?? new HeadlessRoom('ml', { seed: opts.seed ?? drawGameSeed() });
   const core = room.core;
-  const players = [
-    new Player({ id: 'p0', name: decks[0].name, deck: { cards: decks[0].cards, jokers: decks[0].jokers } }, core),
-    new Player({ id: 'p1', name: decks[1].name, deck: { cards: decks[1].cards, jokers: decks[1].jokers } }, core),
-  ];
-  core.players.push(...players);
-  core.firstPlayerIndex = opts.firstPlayer ?? core.rng.int(2);
+  if (!opts.resume) {
+    const players = [
+      new Player({ id: 'p0', name: decks[0].name, deck: { cards: decks[0].cards, jokers: decks[0].jokers } }, core),
+      new Player({ id: 'p1', name: decks[1].name, deck: { cards: decks[1].cards, jokers: decks[1].jokers } }, core),
+    ];
+    core.players.push(...players);
+    core.firstPlayerIndex = opts.firstPlayer ?? core.rng.int(2);
+  }
 
   const steps: [Step[], Step[]] = [[], []];
   const knowledge = new Knowledge();
@@ -182,18 +210,28 @@ async function runGameUnsafe(
     const seat = seatOf(playerId);
     const agent = agents[seat];
     knowledge.observePublic(core);
-    const builder = new ObservationBuilder(core, player, knowledge);
-    const obs = builder.build(ctx, specs, prompt);
-    if (WITH_POTENTIAL_FEATURES) obs.pf = potentialFeatures(core, playerId);
+    let builder: ObservationBuilder | undefined;
+    const getBuilder = (): ObservationBuilder => (builder ??= new ObservationBuilder(core, player, knowledge));
+    let built: Observation | undefined;
+    const buildObs = (): Observation => {
+      if (built) return built;
+      const o = getBuilder().build(ctx, specs, prompt);
+      if (WITH_POTENTIAL_FEATURES) o.pf = potentialFeatures(core, playerId);
+      built = o;
+      return o;
+    };
+    if (opts.observe !== false) buildObs();
     // 補助課題の正解ラベル（観測とは別に渡す。判断の入力には使わない）
-    const aux = agent.wantsAux ? builder.auxTargets() : undefined;
+    const aux = agent.wantsAux ? getBuilder().auxTargets() : undefined;
     pending++;
     try {
       const res = await agent.decide({
         gameId,
         playerId,
         ctx,
-        obs,
+        get obs() {
+          return buildObs();
+        },
         aux,
         n: specs.length,
         kinds: specs.map(s => s.kind),
@@ -204,7 +242,7 @@ async function runGameUnsafe(
       });
       decisions++;
       const index = Math.min(Math.max(res.index, 0), specs.length - 1);
-      if (agent.record) steps[seat].push({ obs, a: index, logp: res.logp ?? 0, v: res.value ?? 0 });
+      if (agent.record) steps[seat].push({ obs: buildObs(), a: index, logp: res.logp ?? 0, v: res.value ?? 0 });
       return index;
     } finally {
       pending--;
@@ -307,12 +345,17 @@ async function runGameUnsafe(
   }, 1000);
 
   let actions = 0;
+  let horizon = false;
   const mainLoop = async (): Promise<void> => {
-    await core.start();
+    if (!opts.resume) await core.start();
     let lastTurn = core.turn;
     let actionsThisTurn = 0;
     let consecutiveErrors = 0;
     while (!result && !failure) {
+      if (opts.stopAtTurn !== undefined && core.turn >= opts.stopAtTurn) {
+        horizon = true;
+        return;
+      }
       if (actions >= maxTotalActions) {
         failGame('action limit');
         return;
@@ -356,7 +399,7 @@ async function runGameUnsafe(
   const winnerSeat = result?.winnerId ? seatOf(result.winnerId) : null;
   return {
     winner: failure ? null : winnerSeat,
-    reason: failure ? 'error' : (result?.reason ?? 'unknown'),
+    reason: failure ? 'error' : horizon ? 'horizon' : (result?.reason ?? 'unknown'),
     turns: core.turn,
     actions,
     decisions,

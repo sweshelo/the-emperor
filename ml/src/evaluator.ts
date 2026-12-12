@@ -283,7 +283,7 @@ export const emptyStats = (): EvaluatorStats => ({
 /** メインの操作のうち、同じ種類の中でどのカードで行うかを比べるもの（ターン終了・トリガーセットは比べない） */
 const MAIN_KINDS = new Set(['drive', 'evolve', 'override', 'attack', 'boot', 'joker', 'withdraw']);
 
-const sameSpec = (a: CandidateSpec, b: CandidateSpec): boolean =>
+export const sameSpec = (a: CandidateSpec, b: CandidateSpec): boolean =>
   a.kind === b.kind && a.card?.id === b.card?.id && a.card2?.id === b.card2?.id && a.optionIndex === b.optionIndex;
 
 /** 点数が最も高い候補（元の選択より良くなければ undefined。差なしは tie） */

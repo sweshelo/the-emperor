@@ -84,14 +84,14 @@ def routine_names(worker: Worker) -> dict[str, str]:
 
 
 def pilot_routine(pilot: str) -> str:
-    """パイロットの指定（`ルーチン名[-strict][@デッキ]`）からルーチン名を取り出す"""
-    name = split_weight(pilot)[0].partition("@")[0]
+    """パイロットの指定（`ルーチン名[-strict][+search][@デッキ]`）からルーチン名を取り出す"""
+    name = split_weight(pilot)[0].replace("+search", "").partition("@")[0]
     return name[: -len("-strict")] if name.endswith("-strict") else name
 
 
 def pilot_deck(pilot: str, routines: dict[str, str]) -> str:
     """パイロットのデッキ（`@デッキ` があればそれ、なければルーチンの規定のデッキ、汎用ルーチンは pool）"""
-    _, at, deck = split_weight(pilot)[0].partition("@")
+    _, at, deck = split_weight(pilot)[0].replace("+search", "").partition("@")
     if at:
         return deck[: -len("-strict")] if deck.endswith("-strict") else deck
     return routines.get(pilot_routine(pilot)) or "pool"

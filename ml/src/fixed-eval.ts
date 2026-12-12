@@ -38,6 +38,7 @@ import { EvaluatorAgent } from './evaluator';
 import { loadPotential, type Potential } from './potential';
 import { connectStdioModel, type StdioModel } from './stdio-model';
 import { AuditAgent, GuardAgent } from './guard';
+import { SearchAgent } from './search';
 import { BLUNDER_KINDS, totalOf, type BlunderCounts, type BlunderTally } from './blunders';
 import { paired, wilson } from './stats';
 import { archetypeLabel } from './archetypes';
@@ -49,14 +50,21 @@ export interface AgentSpec {
   base: string;
   eval: boolean;
   guard: boolean;
+  /** 読み（search.ts）。メインの判断を候補ごとに最後まで打って選び直す。打ち切り試合の相手は、相手側のエージェント */
+  search: boolean;
 }
 
 export function parseAgentSpec(s: string): AgentSpec {
   const [base = '', ...mods] = s.split('+').map(x => x.trim());
-  for (const m of mods) if (m !== 'eval' && m !== 'guard') throw new Error(`エージェントの修飾は +eval / +guard だけ: ${s}`);
+  for (const m of mods)
+    if (m !== 'eval' && m !== 'guard' && m !== 'search') throw new Error(`エージェントの修飾は +eval / +guard / +search だけ: ${s}`);
   const known = ['model', 'greedy', 'random', ...ROUTINES.map(r => r.name)];
   if (!known.includes(base)) throw new Error(`エージェントは ${known.join(' / ')} のどれか: ${base}`);
-  return { base, eval: mods.includes('eval'), guard: mods.includes('guard') };
+  const search = mods.includes('search');
+  // model+search は、打ち切り試合の自分側を --search-rollout のルーチンで打つ
+  if (search && !findRoutine(base) && base !== 'model')
+    throw new Error(`+search はルーチンか model にだけ付けられる（打ち切り試合を自分のルーチンで打つ）: ${s}`);
+  return { base, eval: mods.includes('eval'), guard: mods.includes('guard'), search };
 }
 
 export interface Matchup {
@@ -284,6 +292,18 @@ const parseCli = () =>
       decks: { type: 'string', default: process.env.ML_DECKS },
       potential: { type: 'string' },
       samples: { type: 'string', default: '4' },
+      'search-candidates': { type: 'string', default: '4' },
+      'search-samples': { type: 'string', default: '4' },
+      'search-prob': { type: 'string', default: '0.2' },
+      'search-margin': { type: 'string', default: '0.25' },
+      'search-horizon': { type: 'string' },
+      // draw: 読みの点を「打ち切り試合で引いた枚数 − 上限で引けなかった回数」にする（search.ts の objective）
+      'search-objective': { type: 'string', default: 'win' },
+      'search-min-z': { type: 'string' },
+      /** model+search の打ち切り試合で、自分の席を打つルーチン（例 routine-chinju） */
+      'search-rollout': { type: 'string' },
+      'search-draw-until-turn': { type: 'string' },
+      'search-draw-min-life': { type: 'string' },
       summary: { type: 'string' },
       vs: { type: 'string' },
     },
@@ -324,6 +344,12 @@ async function run(args: Cli): Promise<void> {
     if (!r) throw new Error(`unknown agent: ${spec.base}`);
     return r.make(true);
   };
+  const rolloutSelf = (spec: AgentSpec): Agent => {
+    if (spec.base !== 'model') return baseAgent(spec);
+    const r = findRoutine(args['search-rollout'] ?? '');
+    if (!r) throw new Error('model+search には --search-rollout <ルーチン名> が要る');
+    return r.make(true);
+  };
   // デッキの指定ごとに候補を先に読んでおく（名前の誤り・ファイルが無いことをここで止める）
   const candidates = new Map<string, DeckList[]>();
   for (const name of new Set(matchups.flatMap(m => [m.a, m.b]))) {
@@ -341,6 +367,7 @@ async function run(args: Cli): Promise<void> {
       `（担当 ${shardI}/${shardN}、seed ${ENV.seed}）`
   );
   const records: FixedEvalRecord[] = [];
+  const searchAgents: SearchAgent[] = [];
   for (let mi = 0; mi < matchups.length; mi++) {
     const mu = matchups[mi];
     if (!mu) continue;
@@ -353,15 +380,35 @@ async function run(args: Cli): Promise<void> {
         // エンジンの乱数は試合（Core）ごと。試合条件のシードから決める
         const room = new HeadlessRoom('fixed-eval', { seed: `fixed-${seed}` });
         const recorder = specA.eval || specB.eval ? new WindowRecorder(room) : undefined;
-        const build = (spec: AgentSpec): { audit: AuditAgent; guard?: GuardAgent; probe: TurnEndProbe } => {
+        const build = (spec: AgentSpec, other: AgentSpec): { audit: AuditAgent; guard?: GuardAgent; probe: TurnEndProbe } => {
           let ag = baseAgent(spec);
+          if (spec.search) {
+            const search = new SearchAgent(
+              ag,
+              {
+                candidates: Number(args['search-candidates']),
+                samples: Number(args['search-samples']),
+                prob: Number(args['search-prob']),
+                margin: Number(args['search-margin']),
+                horizon: args['search-horizon'] ? Number(args['search-horizon']) : undefined,
+                objective: args['search-objective'] === 'draw' ? 'draw' : 'win',
+                minZ: args['search-min-z'] ? Number(args['search-min-z']) : undefined,
+                drawUntilTurn: args['search-draw-until-turn'] ? Number(args['search-draw-until-turn']) : undefined,
+                drawMinLife: args['search-draw-min-life'] ? Number(args['search-draw-min-life']) : undefined,
+                rollout: { self: () => rolloutSelf(spec), opp: () => baseAgent(other) },
+              },
+              seed
+            );
+            searchAgents.push(search);
+            ag = search;
+          }
           if (spec.eval && potential) ag = new EvaluatorAgent(ag, () => recorder, { potential, samples: Number(args.samples) });
           const guard = spec.guard ? new GuardAgent(ag) : undefined;
           const audit = new AuditAgent(guard ?? ag);
           return { audit, guard, probe: new TurnEndProbe(audit) };
         };
-        const A = build(specA);
-        const B = build(specB);
+        const A = build(specA, specB);
+        const B = build(specB, specA);
         const agents: [Agent, Agent] = seatA === 0 ? [A.probe, B.probe] : [B.probe, A.probe];
         const decks: [DeckList, DeckList] = seatA === 0 ? [deckA, deckB] : [deckB, deckA];
         Math.random = mulberry32(seed);
@@ -400,6 +447,22 @@ async function run(args: Cli): Promise<void> {
         };
         records.push(r);
         if (out) appendFileSync(out, JSON.stringify(r) + '\n');
+        if (searchAgents.length) {
+          const st = searchAgents.reduce(
+            (a, x) => ({
+              searched: a.searched + x.stats.searched,
+              overridden: a.overridden + x.stats.overridden,
+              rollouts: a.rollouts + x.stats.rollouts,
+              failed: a.failed + x.stats.failed,
+              ms: a.ms + x.stats.ms,
+            }),
+            { searched: 0, overridden: 0, rollouts: 0, failed: 0, ms: 0 }
+          );
+          log(
+            `[search] ${r.key} ${r.won ? '勝ち' : '負け'}: 読んだ判断 ${st.searched}、替えた ${st.overridden}、` +
+              `打ち切り試合 ${st.rollouts}（失敗 ${st.failed}）、${(st.ms / 1000).toFixed(0)} 秒`
+          );
+        }
       }
       if (records.length % 20 === 0) {
         const s = summarize(records);

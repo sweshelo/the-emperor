@@ -35,6 +35,7 @@
 import { ENV, log } from './env';
 import { DIMS, LAYOUT, VOCAB_IDS, missingFromCatalog, unknownToVocab, type AuxTargets, type Observation } from './encode';
 import { LEARNING_MAX_ACTIONS_PER_TURN, runGame } from './game';
+import { SearchAgent } from './search';
 import { GreedyAgent, RandomAgent, type Agent, type DecisionRequest, type DecisionResult } from './agents';
 import { generateDeckPool, loadDeckPool, type DeckList } from './decks';
 import { MIRROR_DECK, NAMED_DECKS, ROUTINES, deckSource, expandWeighted, parsePilot } from './named-decks';
@@ -284,20 +285,37 @@ async function demo(cmd: DemoCommand): Promise<void> {
       const p = parsePilot(name);
       if (!p) throw new Error(`unknown pilot: ${name}（${ROUTINES.map(r => r.name).join(', ')}）`);
       const deck: SeatDeck = p.deck === MIRROR_DECK ? MIRROR_DECK : await deckSource(p.deck, pool);
-      return { label: p.label, make: () => p.def.make(p.strict || cmd.strict), deck };
+      return { label: p.label, make: () => p.def.make(p.strict || cmd.strict), base: () => p.def.make(true), search: p.search, deck };
     })
   );
+  /** 読みの設定（環境変数で変える）。打ち切り試合の相手は、相手の席のルーチン（性格は固定） */
+  const searchOpts = {
+    candidates: Number(process.env.ML_SEARCH_CANDIDATES ?? 4),
+    samples: Number(process.env.ML_SEARCH_SAMPLES ?? 4),
+    prob: Number(process.env.ML_SEARCH_PROB ?? 0.2),
+    margin: Number(process.env.ML_SEARCH_MARGIN ?? 0.25),
+    budget: Number(process.env.ML_SEARCH_BUDGET ?? 15),
+    horizon: process.env.ML_SEARCH_HORIZON ? Number(process.env.ML_SEARCH_HORIZON) : undefined,
+  };
+  const makeAgent = (me: (typeof defs)[number], other: (typeof defs)[number]): Agent =>
+    me.search
+      ? new SearchAgent(me.make(), { ...searchOpts, rollout: { self: me.base, opp: other.base } }, gameCounter * 7919 + ENV.seed)
+      : me.make();
   const t0 = performance.now();
   let started = 0;
   const lane = async (): Promise<void> => {
     while (started < cmd.games) {
       started++;
       const gid = `${ENV.seed}-demo-${gameCounter++}`;
-      const pilots = [pickFrom(defs), pickFrom(defs)];
-      const agents = pilots.map(p => new RecordingAgent(p.make()));
-      const [a0, a1] = agents;
+      const first = pickFrom(defs);
+      // 読みどうしの試合は打ち切り試合が両方の席で走って重いので、読みの相手は読みの無いパイロットから選ぶ
+      const plain = defs.filter(d => !d.search);
+      const pilots = [first, first.search && plain.length ? pickFrom(plain) : pickFrom(defs)];
       const [p0, p1] = pilots;
-      if (!a0 || !a1 || !p0 || !p1) throw new Error('unreachable');
+      if (!p0 || !p1) throw new Error('unreachable');
+      const agents = [new RecordingAgent(makeAgent(p0, p1)), new RecordingAgent(makeAgent(p1, p0))];
+      const [a0, a1] = agents;
+      if (!a0 || !a1) throw new Error('unreachable');
       const rec = await runGame(pairDecks(p0.deck, p1.deck), [a0, a1], { gameId: gid, maxActionsPerTurn: LEARNING_MAX_ACTIONS_PER_TURN });
       const stats = emptyDemoStats();
       for (const a of agents) {
