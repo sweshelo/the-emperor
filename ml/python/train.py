@@ -29,7 +29,7 @@ from coj_ml import checkpoint, evalsuite  # noqa: E402
 from coj_ml.evalsuite import EvalSpec  # noqa: E402
 from coj_ml.cards import DEFAULT_CARDS, DEFAULT_EMB, load_card_tables  # noqa: E402
 from coj_ml.model import Dims, PolicyValueNet, act  # noqa: E402
-from coj_ml.ppo import Potential, PPOConfig, update  # noqa: E402
+from coj_ml.ppo import Potential, PPOConfig, rollout_diagnostics, update  # noqa: E402
 from coj_ml.selfplay import JSON_BACKEND, Worker, play, respawn, summarize  # noqa: E402
 
 
@@ -102,7 +102,13 @@ def main() -> None:
     ap.add_argument("--card-emb", default=str(DEFAULT_EMB), help="テキスト埋め込み（embed_cards.py の出力）")
     ap.add_argument("--no-text", action="store_true", help="テキスト埋め込みを使わない")
     ap.add_argument("--require-text", action="store_true", help="テキスト埋め込みがなければ中止する")
-    ap.add_argument("--id-dropout", type=float, default=0.15, help="学習中にカードIDを不明に置き換える確率")
+    ap.add_argument(
+        "--id-dropout",
+        type=float,
+        default=0.0,
+        help="PPO 更新中にカードIDを不明に置き換える確率（既定 0）。自己対戦の推論はドロップアウトなしなので、"
+        "入れると更新前から方策がずれて見え、clip と KL が膨らむ（docs/training-log.md 2.12。0.15 で固定評価が 21 ポイント下がった）",
+    )
     ap.add_argument("--device", default="auto", help="学習（PPO 更新）のデバイス。auto は CUDA があれば cuda")
     ap.add_argument(
         "--infer-device",
@@ -116,7 +122,12 @@ def main() -> None:
         help="自己対戦中の推論に使う PyTorch の CPU スレッド数（Bun ワーカーと CPU を取り合わないよう絞る）。0 は既定のまま。"
         " PPO 更新では既定のスレッド数（物理コア数）に戻す",
     )
-    ap.add_argument("--potential", default=None, help="有利さの式の係数（fit_potential.py の coef.json）。--shaping と使う")
+    ap.add_argument(
+        "--potential",
+        default=None,
+        help="有利さの式の係数（fit_potential.py の coef.json）。--shaping と使う。"
+        "--shaping なしでも渡すと、価値ヘッドと式の当てはまりを並べて記録する（metrics.jsonl の diag）",
+    )
     ap.add_argument(
         "--shaping",
         type=float,
@@ -129,7 +140,31 @@ def main() -> None:
         default=0,
         help="β をこのイテレーション数かけて 0 まで直線的に下げる（0 は一定）。開始点はチェックポイントに保存し、再開しても引き継ぐ",
     )
+    ap.add_argument(
+        "--shaping-in-value",
+        action="store_true",
+        help="差分報酬を価値ヘッドの学習目標にも入れる（以前の挙動。比較用）。既定では価値ヘッドは勝率だけを学ぶ",
+    )
+    ap.add_argument(
+        "--target-kl",
+        type=float,
+        default=0.0,
+        help="1 エポックの近似 KL（更新前 → 更新後）がこれを超えたら残りのエポックを打ち切る（0 で無効。0.02 程度）",
+    )
+    ap.add_argument(
+        "--anchor",
+        default=None,
+        help="手本の方策のチェックポイント（模倣学習の latest.pt など）。--anchor-kl と使う",
+    )
+    ap.add_argument(
+        "--anchor-kl",
+        type=float,
+        default=0.0,
+        help="手本の方策への KL(手本 || 現在) の係数（0 で無効）。PPO が手本から離れすぎて崩れるのを抑える",
+    )
     args = ap.parse_args()
+    if args.anchor_kl > 0 and not args.anchor:
+        raise SystemExit("--anchor-kl には --anchor（チェックポイント）が必要です")
     mix = [o.strip() for o in args.mix.split(",") if o.strip()]
     eval_specs = [EvalSpec.parse(o) for o in args.eval_opponents.split(",") if o.strip()]
     model_decks = [d.strip() for d in args.model_decks.split(",") if d.strip()]
@@ -163,9 +198,9 @@ def main() -> None:
     ck = checkpoint.load(args.resume) if args.resume else None
     env = checkpoint.vocab_env(ck, out)
     potential: Potential | None = None
-    if args.shaping > 0:
-        if not args.potential:
-            raise SystemExit("--shaping には --potential（coef.json）が必要です")
+    if args.shaping > 0 and not args.potential:
+        raise SystemExit("--shaping には --potential（coef.json）が必要です")
+    if args.potential:
         coef = json.loads(Path(args.potential).read_text(encoding="utf-8"))
         potential = Potential(np.asarray(coef["w"], dtype=np.float64), float(coef["b"]))
         env["ML_POTENTIAL_FEATURES"] = "1"  # 観測に有利さの式の材料（obs["pf"]）を付けさせる
@@ -214,7 +249,13 @@ def main() -> None:
     model = PolicyValueNet(dims, d=args.d, layers=args.layers, text_dim=text_dim, id_dropout=args.id_dropout)
     model.set_card_tables(struct, text)
     model.to(train_dev)
-    cfg = PPOConfig(lr=args.lr, entropy_coef=args.entropy_coef)
+    cfg = PPOConfig(
+        lr=args.lr,
+        entropy_coef=args.entropy_coef,
+        shaping_in_value=args.shaping_in_value,
+        target_kl=args.target_kl,
+        anchor_kl=args.anchor_kl,
+    )
     opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
     start = 0
     total_games = 0
@@ -232,6 +273,20 @@ def main() -> None:
                 group["lr"] = args.lr
         start = ck["iter"] + 1
         total_games = ck.get("total_games", 0)
+    # 手本の方策（KL の罰則用）。学習はしない
+    anchor: PolicyValueNet | None = None
+    if args.anchor and args.anchor_kl > 0:
+        ack = checkpoint.load(args.anchor)
+        if ack.get("dims") != workers[0].dims or ack.get("vocab") != vocab:
+            raise SystemExit(f"{args.anchor} の入力次元・語彙が学習中のモデルと違います")
+        a_args = ack.get("args", {})
+        anchor = PolicyValueNet(dims, d=a_args.get("d", 64), layers=a_args.get("layers", 2), text_dim=ack.get("text_dim", 0))
+        anchor.load_state_dict(ack["model"])
+        anchor.set_card_tables(struct, text)
+        anchor.to(train_dev)
+        for prm in anchor.parameters():
+            prm.requires_grad_(False)
+        del ack
     # 差分報酬の減衰の開始点（再開しても引き継ぐ。β を変えた・初めて使う場合はここから）
     shaping_start = start
     if ck and ck.get("shaping") == args.shaping and ck.get("shaping_start") is not None:
@@ -300,7 +355,8 @@ def main() -> None:
             t_play = time.time() - t0
             torch.set_num_threads(train_threads)
             beta = shaping_beta(it)
-            stats = update(model, opt, episodes, cfg, potential, beta)
+            diag = rollout_diagnostics(episodes, potential, beta)
+            stats = update(model, opt, episodes, cfg, potential, beta, anchor)
             sync_infer_model()
             total_games += len(results)
             t_train = time.time() - t0 - t_play
@@ -310,6 +366,7 @@ def main() -> None:
                 "opponent": opponent,
                 "selfplay": sp,
                 "train": stats,
+                "diag": diag,
                 "time": {"play": round(t_play, 2), "train": round(t_train, 2)},
                 "games_per_sec": round(len(results) / max(t_play, 1e-6), 2),
                 "total_games": total_games,
@@ -319,7 +376,10 @@ def main() -> None:
                 f"({rec['games_per_sec']}/s) samples={stats.get('samples', 0)} "
                 f"vloss={stats.get('value_loss', 0):.3f} ent={stats.get('entropy', 0):.3f} "
                 f"aux_r10={stats.get('aux_recall10', 0):.3f} "
-                + (f"shaping={beta:.2f} " if potential is not None else "")
+                + f"vacc={diag.get('value_sign_acc', 0):.3f} kl={stats.get('approx_kl', 0):.4f} "
+                + (f"akl={stats.get('anchor_kl', 0):.3f} " if anchor is not None else "")
+                + (f"phiacc={diag['phi_sign_acc']:.3f} " if "phi_sign_acc" in diag else "")
+                + (f"shaping={beta:.2f} " if args.shaping > 0 else "")
                 + f"play={t_play:.1f}s train={t_train:.1f}s"
             )
             if (it + 1) % args.eval_every == 0 and args.eval_games > 0:
