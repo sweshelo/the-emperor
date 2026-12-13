@@ -37,6 +37,10 @@ ml/.venv-cuda/Scripts/python -m pip install numpy torch --index-url https://down
 `bun run ml:setup` は仮想環境 `ml/.venv` に CPU 版 PyTorch を入れます（Ubuntu 23.04 以降はシステムの pip に直接入れられないため）。
 以下の `python3` は `ml/.venv/bin/python`（Windows は `ml/.venv-cuda/Scripts/python` など）に読み替えてください。
 
+協力者の PC（Windows + Docker Desktop）で学習を回し、その PC で学習中のモデルと対戦する仕組みは [docker/README.md](docker/README.md)。
+
+人との対戦（手元のサーバを公開）から人の手（BC）と AI の勝ち筋（PPO）を学び、チャット欄の 👍/👎・コメントで悪手を除く・Claude に分析させる仕組みは [docs/live-learning.md](docs/live-learning.md)。
+
 ## よく使うコマンド（ml/scripts/）
 
 下のスクリプトは仮想環境の Python（`ml/.venv-cuda` があればそちら、無ければ `ml/.venv`）を自動で使います。
@@ -163,6 +167,9 @@ python3 ml/python/analyze.py --ckpt ml/runs/exp1/latest.pt --games 4 --opponent 
 | `src/live/tracker.ts` | Sync をまたいで判明情報・履歴を積み上げる記録係（対戦用） |
 | `src/live/player.ts` / `main.ts` | 対戦サーバに 1 プレイヤーとして接続し、メッセージに応じて判断・行動を送る |
 | `python/play_live.py` | チェックポイントを読み込み、`main.ts` を起動して推論を返す（対戦の入口） |
+| `src/live-dataset.ts` / `python/coj_ml/livedata.py` | 実戦の記録（対戦サーバの `MATCH_RECORD_DIR`・ランクマッチ）を各プレイヤーの視点で再現し、人の手を BC の手本、AI の手を PPO の軌跡にする。チャット欄の 👎 が多い手は除外・罰（[docs/live-learning.md](docs/live-learning.md)） |
+| `src/review-report.ts` | チャット欄の 👍/👎・コメントを、盤面つきの Markdown にまとめる（Claude に読ませてルーチンを直す） |
+| `src/live/prompt-trail.ts` | 選択要求の文脈（効果元・アタッカー）の組み立て。対戦用の AI と実戦の記録の変換で共有 |
 | `src/sandbox.ts` | 盤面のスナップショットと、別の Core での再生（選択肢を全部試して比べるための土台）。`tests/replay.test.ts` で再現性を確認 |
 | `python/fit_potential.py` | 自己対戦の局面と勝敗から「有利さの式」（`src/potential.ts`）の係数をロジスティック回帰で当てはめる |
 | `src/evaluator.ts` | 判断の候補（選択肢、メインの操作のどのカードで行うか）を再生して有利さの式で採点し、一番良いものを選ぶ評価器。相手のブロック・インターセプトは 1 段読む（`eval-bench.ts --prompt-only` / `--shallow` で狭められる） |

@@ -1,0 +1,25 @@
+# engine.Dockerfile 用（ビルドコンテキストはリポジトリのルート）
+**/node_modules
+**/.git
+**/__pycache__
+.github
+the-magician
+suit
+src
+tests
+docs
+data
+runs
+decks_rows.csv
+tmpclaude-*
+ml/runs
+ml/data
+ml/.venv*
+ml/movies
+ml/transcripts
+ml/cards/cards.json
+ml/cards/cards-emb.*
+ml/cards/code-features.json
+ml/cards/text-features.json
+ml/docker/dist
+the-fool/.env*

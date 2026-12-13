@@ -1,0 +1,55 @@
+# 協力者 PC 用の Docker イメージ（ml/docker/）を GHCR に置く。
+#   ghcr.io/<owner>/coj-ai      対戦サーバ・AI 対戦ランチャー・学習
+#   ghcr.io/<owner>/coj-ai-web  ブラウザ版（localhost:5000 につなぐ設定）
+# 手動実行（Actions → coj-ai images → Run workflow）か、coj-ai-v* のタグで動く。
+# 初回のあと、GitHub の Packages で 2 つのパッケージを Public にする（協力者がログインなしで pull できるように）。
+name: coj-ai images
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['coj-ai-v*']
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - image: coj-ai
+            dockerfile: ml/docker/engine.Dockerfile
+            context: .
+          - image: coj-ai-web
+            dockerfile: ml/docker/web.Dockerfile
+            context: the-magician
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
+          tags: |
+            type=raw,value=latest
+            type=sha,format=short
+            type=ref,event=tag
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
