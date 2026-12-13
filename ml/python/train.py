@@ -102,7 +102,13 @@ def main() -> None:
     ap.add_argument("--card-emb", default=str(DEFAULT_EMB), help="テキスト埋め込み（embed_cards.py の出力）")
     ap.add_argument("--no-text", action="store_true", help="テキスト埋め込みを使わない")
     ap.add_argument("--require-text", action="store_true", help="テキスト埋め込みがなければ中止する")
-    ap.add_argument("--id-dropout", type=float, default=0.15, help="学習中にカードIDを不明に置き換える確率")
+    ap.add_argument(
+        "--id-dropout",
+        type=float,
+        default=0.0,
+        help="PPO 更新中にカードIDを不明に置き換える確率（既定 0）。自己対戦の推論はドロップアウトなしなので、"
+        "入れると更新前から方策がずれて見え、clip と KL が膨らむ（docs/training-log.md 2.12。0.15 で固定評価が 21 ポイント下がった）",
+    )
     ap.add_argument("--device", default="auto", help="学習（PPO 更新）のデバイス。auto は CUDA があれば cuda")
     ap.add_argument(
         "--infer-device",
