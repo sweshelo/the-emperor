@@ -23,3 +23,6 @@ ml/cards/code-features.json
 ml/cards/text-features.json
 ml/docker/dist
 the-fool/.env*
+ml/cards
+ml/deploy
+**/*.log

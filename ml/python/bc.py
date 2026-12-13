@@ -406,7 +406,10 @@ def main() -> None:
                 "demo_games": demo_games,
                 "pilots": pilots,
             }
-            torch.save(save, out / "latest.pt")
+            # コピー中や停止時に書きかけのモデルを読ませない。
+            temp = out / "latest.pt.tmp"
+            torch.save(save, temp)
+            temp.replace(out / "latest.pt")
             if args.eval_every > 0 and (rnd + 1) % args.eval_every == 0:
                 torch.save(save, out / f"bc_{rnd:04d}.pt")
         metrics.close()

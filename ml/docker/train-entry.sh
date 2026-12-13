@@ -21,6 +21,11 @@ case "$MODE" in
 esac
 export OUT
 
+if [ ! -s "$OUT/latest.pt" ] && [ "${BC:-}" != none ] && [ ! -s "${BC:-}" ]; then
+  echo "[trainer] 開始用モデルがありません。ZIP の seed/latest.pt と config/train.env の BC を確認してください" >&2
+  exec sleep infinity
+fi
+
 # 設定の指紋（train.env で使う変数だけ）
 KEY=$(env | grep -E '^(MODE|OUT|BC|ITERS|ROUNDS|HOURS|WORKERS|GAMES|DECKS|MIX|EVAL|EVAL_EVERY|EVAL_GAMES|ML_DECKS|FRESH|EXTRA_ARGS|RUN_ID)=' \
   | sort | sha1sum | cut -c1-12)

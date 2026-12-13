@@ -55,3 +55,4 @@ ml/.venv/
 /ml/transcripts/
 /ml/cards/cards-emb-v*.npy
 /ml/cards/cards-emb-v*.json
+!/ml/docker/dist/
