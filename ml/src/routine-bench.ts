@@ -16,7 +16,7 @@ import { parseArgs } from 'node:util';
 import { runGame } from './game';
 import { GreedyAgent, RandomAgent, type Agent } from './agents';
 import { deckProblems, generateDeckPool, loadDeckPool, type DeckList } from './decks';
-import { deckSource } from './named-decks';
+import { deckSource, findRoutine } from './named-decks';
 import { GenericRoutineAgent, STRICT_GENERIC_PERSONALITY, sampleGenericPersonality } from './routine-generic';
 import {
   RED_MONO_DECK,
@@ -83,6 +83,8 @@ function makeAgent(kind: string): Agent {
   }
   if (kind === 'random') return new RandomAgent();
   if (kind === 'greedy') return new GreedyAgent();
+  const def = findRoutine(kind);
+  if (def) return def.make(!args.noise);
   throw new Error(`--a / --b は routine / routine-green / routine-hitomi / routine-blue / routine-generic / greedy / random のどれか: ${kind}`);
 }
 

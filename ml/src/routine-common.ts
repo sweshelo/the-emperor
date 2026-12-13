@@ -206,8 +206,30 @@ export function prepareDrive(req: DecisionRequest, me: Player, opts: DrivePrepOp
 export interface BattleUnit {
   id: string;
   bp: number;
+  immortal?: boolean;
+  pierce?: boolean;
+  lv?: number;
+  levels?: readonly number[];
+  heal?: boolean;
   /** 失った・倒した時の価値 */
   value: number;
+}
+
+// battle.ts の通常戦闘。勝者も Lv3 または相手が不滅ならダメージを持ち越す。
+function battle(att: BattleUnit, b: BattleUnit, alive: BattleUnit[]) {
+  const lost = !b.immortal && b.bp <= att.bp;
+  const killed = !att.immortal && att.bp <= b.bp;
+  const damage = lost && !killed && att.pierce ? 1 : 0;
+  const score = (killed ? att.value : 0) - (lost ? b.value : 0);
+  if (lost) return { damage, score, alive: alive.filter(u => u.id !== b.id) };
+  if (!b.immortal && !b.heal && (b.lv === 3 || att.immortal)) {
+    alive = alive.map(u => u.id === b.id ? { ...u, bp: u.bp - att.bp } : u);
+  } else if (killed && b.lv !== undefined && b.lv < 3) {
+    const lv = b.lv + 1;
+    const gain = (b.levels?.[lv - 1] ?? 0) - (b.levels?.[lv - 2] ?? 0);
+    alive = alive.map(u => u.id === b.id ? { ...u, lv, bp: u.bp + gain } : u);
+  }
+  return { damage, score, alive };
 }
 
 /**
@@ -225,16 +247,15 @@ export function simulateAttacks(
   let alive = [...blockers];
   for (const att of [...attackers].sort((a, b) => b.bp - a.bp)) {
     if (hp <= 0) break;
-    const win = alive.filter(u => u.bp > att.bp).sort((a, b) => a.bp - b.bp)[0];
-    const chump = hp <= 1 ? [...alive].sort((a, b) => a.value - b.value)[0] : undefined;
+    const win = alive.filter(u => u.immortal || u.bp > att.bp).sort((a, b) => a.bp - b.bp)[0];
+    const chump = hp <= 1 ? alive.filter(u => !att.pierce || (u.bp === att.bp && !att.immortal))
+      .sort((a, b) => a.value - b.value)[0] : undefined;
     const b = win ?? chump;
     if (b) {
-      if (b.bp >= att.bp) score += att.value;
-      if (b.bp <= att.bp) {
-        score -= b.value;
-        alive = alive.filter(u => u.id !== b.id);
-      }
-      continue;
+      const result = battle(att, b, alive);
+      score += result.score;
+      alive = result.alive;
+      if (!result.damage) continue;
     }
     hp--;
     score -= hp <= 2 ? 1.5 : 1;
@@ -258,15 +279,12 @@ export function evaluateBlock(
   let hp = life;
   let alive = [...mine];
   if (blocker) {
-    if (blocker.bp >= attacker.bp) score += attacker.value;
-    if (blocker.bp <= attacker.bp) {
-      score -= blocker.value;
-      alive = alive.filter(u => u.id !== blocker.id);
-    }
-  } else {
-    hp--;
-    score -= hp <= 2 ? 1.5 : 1;
-  }
+    const result = battle(attacker, blocker, alive);
+    alive = result.alive;
+    score += result.score;
+    hp -= result.damage;
+  } else hp--;
+  if (hp < life) score -= hp <= 2 ? 1.5 : 1;
   const rest = simulateAttacks(others, alive, hp);
   score += rest.score;
   if (rest.hp <= 0) score -= 1000;
@@ -275,32 +293,46 @@ export function evaluateBlock(
 
 /** ブロック・反撃の評価に使うユニットの価値（コスト・進化・複製を考える） */
 export const unitValue = (u: Unit): number => 0.6 + 0.1 * (u.catalog.cost + (u instanceof Evolve ? 3 : 0) - (u.isCopy ? 1 : 0));
-export const toBattle = (u: Unit): BattleUnit => ({ id: u.id, bp: u.currentBP, value: unitValue(u) });
+export const toBattle = (u: Unit): BattleUnit => ({
+  id: u.id, bp: u.currentBP, value: unitValue(u), lv: u.lv, levels: u.catalog.bp,
+  immortal: u.hasKeyword('不滅'), pierce: u.hasKeyword('貫通'), heal: u.hasKeyword('王の治癒力'),
+});
 /** 相手の次のターンにアタックできるか（【攻撃禁止】【呪縛】・ウィルスは除く） */
 export const canAttackNextTurn = (u: Unit): boolean =>
   !u.hasKeyword('攻撃禁止') && !u.hasKeyword('呪縛') && !(u.catalog.species?.includes('ウィルス') ?? false);
 
 /**
  * 相手の次のターンの反撃を受けた後のライフ。exhausted はこのターンにアタックして行動権を失う自分のユニット。
- * アタック済みのユニットは相手のターンにブロックできない。
+ * 不屈ならターン終了時に行動権が戻る。
  */
 export function counterHp(me: Player, exhausted: Set<string>): number {
   const attackers = units(me.opponent.field).filter(canAttackNextTurn).map(toBattle);
   const blockers = units(me.field)
-    .filter(u => u.active && !u.hasKeyword('防御禁止') && !exhausted.has(u.id))
+    .filter(u => !u.hasKeyword('防御禁止') && ((u.active && !exhausted.has(u.id)) || u.hasKeyword('不屈')))
     .map(toBattle);
   return simulateAttacks(attackers, blockers, me.life.current).hp;
 }
 
 /**
- * このターンのアタックで相手のライフを削り切れる見込み。相手は勝てるブロックだけをし、ライフが尽きる時だけ受け止める
- * （simulateAttacks）。アタックは BP の高い順に行う前提（lethalAttacker）
+ * BP 降順で、相手がどのブロック・見送りを選んでも削り切れるか。戦闘中の追加効果は除く。
  */
 export function lethalNow(me: Player): boolean {
   const attackers = units(me.field).filter(canAttackNow);
   if (attackers.length < me.opponent.life.current) return false;
   const blockers = units(me.opponent.field).filter(canBlock).map(toBattle);
-  return simulateAttacks(attackers.map(toBattle), blockers, me.opponent.life.current).hp <= 0;
+  const order = attackers.map(toBattle).sort((a, b) => b.bp - a.bp);
+  function wins(i: number, hp: number, walls: BattleUnit[]): boolean {
+    if (hp <= 0) return true;
+    const att = order[i];
+    if (!att || order.length - i < hp) return false;
+    if (!walls.length) return true;
+    for (const wall of walls) {
+      const result = battle(att, wall, walls);
+      if (!wins(i + 1, hp - result.damage, result.alive)) return false;
+    }
+    return wins(i + 1, hp - 1, walls);
+  }
+  return wins(0, me.opponent.life.current, blockers);
 }
 
 /** リーサルの時に次にアタックするユニット（BP の高い順。ブロックで勝てる相手を先に使わせる） */
@@ -329,6 +361,8 @@ export function attackKeepsSafe(me: Player, unit: Unit): boolean {
  * 一番大きい脅威を削り切れるなら、それは数えない。空ならブロックされても負けない。
  */
 export function attackThreats(attacker: Unit, blockers: Unit[], dmg: number): Unit[] {
+  const immortal = blockers.filter(b => b.hasKeyword('不滅'));
+  if (immortal.length) return immortal;
   const bp = attacker.currentBP;
   let threats = blockers.filter(b => b.currentBP >= bp);
   if (dmg > 0 && threats.length > 0) {

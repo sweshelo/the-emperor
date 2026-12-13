@@ -29,7 +29,7 @@ import {
   canAttackNow,
   chooseBlock,
   isUnitCard,
-  lethalNow,
+  lethalAttacker,
   simulateAttacks,
   units,
   type BattleUnit,
@@ -246,6 +246,8 @@ interface SimOpp {
   /** 効果ダメージが効かない（対象にならない・【不滅】・ジャンヌ） */
   untargetable: boolean;
   immortal: boolean;
+  pierce: boolean;
+  heal: boolean;
   attacksNext: boolean;
 }
 
@@ -347,6 +349,8 @@ function oppFromUnit(u: Unit): SimOpp {
     untargetable: shielded || u.hasKeyword('不滅') ||
       (!u.hasKeyword('沈黙') && u.catalog.ability.includes('効果によるダメージを受けず')),
     immortal: u.hasKeyword('不滅'),
+    pierce: u.hasKeyword('貫通'),
+    heal: u.hasKeyword('王の治癒力'),
     attacksNext: canAttackNextTurn(u),
   };
 }
@@ -472,7 +476,7 @@ function simAttack(src: SimState, key: string): SimState | undefined {
   const att = simBP(u, s);
   const cands = s.opp.filter(o => o.canBlock);
   const forced = cands.filter(o => o.forced).sort((a, b) => b.bp - a.bp)[0];
-  const win = cands.filter(o => o.bp > att).sort((a, b) => a.bp - b.bp)[0];
+  const win = cands.filter(o => o.immortal || o.bp > att).sort((a, b) => a.bp - b.bp)[0];
   const chump = s.oppLife <= 1 ? [...cands].sort((a, b) => a.value - b.value)[0] : undefined;
   const blocker = forced ?? win ?? chump;
   if (!blocker) {
@@ -509,7 +513,7 @@ function simAttack(src: SimState, key: string): SimState | undefined {
     } else simClock(s, u, 1, false);
   } else if (att < bb) {
     removeMine(s, u);
-    if (blocker.lv >= 3) {
+    if (blocker.lv >= 3 && !blocker.immortal && !blocker.heal) {
       blocker.bp -= att;
       if (blocker.bp <= 0) killOpp(s, blocker);
     }
@@ -818,8 +822,9 @@ function simTerminal(s: SimState, start: SimState): number {
   // 反撃：アタック済みでも、Lv3（デメテルの【不屈】）と OC で行動権が戻ったユニットはブロッカーになる
   const blockers: BattleUnit[] = s.field
     .filter(u => !u.noBlock && (u.ready || u.fresh || (u.lv >= 3 && s.demeter > 0)))
-    .map(u => ({ id: u.key, bp: simBP(u, s), value: u.value }));
-  const attackers: BattleUnit[] = s.opp.filter(o => o.attacksNext).map(o => ({ id: o.key, bp: o.bp, value: o.value }));
+    .map(u => ({ id: u.key, bp: simBP(u, s), value: u.value, lv: u.lv }));
+  const attackers: BattleUnit[] = s.opp.filter(o => o.attacksNext)
+    .map(o => ({ id: o.key, bp: o.bp, value: o.value, pierce: o.pierce, immortal: o.immortal }));
   const r = simulateAttacks(attackers, blockers, s.myLife);
   v += r.score;
   if (r.hp <= 0) v -= 50;
@@ -1047,9 +1052,10 @@ export class HitomiRoutineAgent implements Agent {
     const find = (pred: (s: CandidateSpec) => boolean): number => specs.findIndex(pred);
     const dc = countDeck(me);
 
-    // ① リーサル：ブロッカーがおらず、アタッカー数がライフ以上
-    if (lethalNow(me)) {
-      const i = find(s => s.kind === 'attack');
+    // ① リーサル判定で読んだ順に攻撃する
+    const lethal = lethalAttacker(me);
+    if (lethal) {
+      const i = find(s => s.kind === 'attack' && s.card?.id === lethal.id);
       if (i >= 0) return this.markAttack(specs[i]?.card, i);
     }
 

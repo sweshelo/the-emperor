@@ -18,6 +18,7 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { RANKED_DECKS } from './deck-registry';
 
 const { values: args, positionals: rest } = parseArgs({
   allowPositionals: true,
@@ -27,7 +28,7 @@ const { values: args, positionals: rest } = parseArgs({
     mode: { type: 'string', default: 'standard' },
     games: { type: 'string', default: '0' },
     parallel: { type: 'string', default: '1' },
-    decks: { type: 'string', default: 'red,hitomi,green' },
+    decks: { type: 'string', default: RANKED_DECKS.join(',') },
     name: { type: 'string', default: '[AI] Emperor' },
     ckpt: { type: 'string', default: 'ml/runs/ppo/latest.pt' },
     server: { type: 'string', default: 'wss://the-fool.fly.dev/' },
@@ -150,6 +151,10 @@ async function runSlot(slot: number): Promise<void> {
       if (won) wins++;
       failures = 0;
       console.log(`=== ${clock()} [s${slot}] ${won ? '勝ち' : '負け'}（${deck}）。通算 ${wins} 勝 ${finished - wins} 敗 ===`);
+    } else if (code === 4) {
+      // 相手が切断・放置した、または管理画面から打ち切られた。AI の失敗ではないので、続けて失敗した数には入れない
+      failures = 0;
+      console.log(`=== ${clock()} [s${slot}] 決着がつかないまま打ち切りました（相手の切断・放置、または管理画面から。${deck}） ===`);
     } else {
       failures++;
       console.log(`=== ${clock()} [s${slot}] 失敗しました（終了コード ${code}、${failures} 回続けて） ===`);

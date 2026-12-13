@@ -26,8 +26,24 @@ import {
 } from './routine-common';
 import { GenericRoutineAgent, STRICT_GENERIC_PERSONALITY } from './routine-generic';
 import { registryDeck } from './deck-registry';
+import { appendFileSync } from 'node:fs';
+
+/** 調査用: CHINJU_STATS=<path> で、ターンの最初と私怒の発動を JSONL で書き出す */
+function stat(rec: Record<string, unknown>): void {
+  const path = process.env.CHINJU_STATS;
+  if (path) appendFileSync(path, JSON.stringify({ pid: process.pid, ...rec }) + '\n');
+}
 
 // ---------------- デッキ ----------------
+
+/**
+ * 切り分け用: CHINJU_OFF=finish,rush,charge,search,merge,swing,slot,leaf,save,mit,chain,keep,room2,kapa,pairpick,split（strict は CHINJU_ON） で個別に止める（Codex レビュー 2026-12-13）
+ */
+const CHINJU_OFF = new Set((process.env.CHINJU_OFF ?? '').split(','));
+/** 既定では切っておく規則（CHINJU_ON=strict で入れる）。strict は測ると勝率が下がった（11.6% → 9.0%） */
+const DEFAULT_OFF = new Set(['strict']);
+const CHINJU_ON = new Set((process.env.CHINJU_ON ?? '').split(','));
+const on = (name: string): boolean => (DEFAULT_OFF.has(name) ? CHINJU_ON.has(name) : !CHINJU_OFF.has(name));
 
 export const CHINJU = {
   nicola: '2-0-007',
@@ -418,6 +434,7 @@ export class ChinjuRoutineAgent implements Agent {
   private planReported = '';
   /** 私を怒らせるなを撃ったターン（そのターンはアタックするターン） */
   private firedTurn = -1;
+  private statTurn = -1;
   private turnSeen = -1;
 
   constructor(
@@ -434,6 +451,7 @@ export class ChinjuRoutineAgent implements Agent {
       this.arkTurn = -1;
       this.turnSeen = -1;
       this.firedTurn = -1;
+      this.statTurn = -1;
       this.planReported = '';
     }
     const me = req.core.players.find(p => p.id === req.playerId);
@@ -451,6 +469,10 @@ export class ChinjuRoutineAgent implements Agent {
         // ターンの方針（ドロー・発動・アタック）をログに残す。ターンの最初と、方針が変わった時
         const turn = this.turnOf(req.core);
         const plan = this.turnPlan(me, turn);
+        if (this.statTurn !== turn) {
+          this.statTurn = turn;
+          stat({ g: req.gameId, t: turn, ev: 'turn', opp: me.opponent.life.current, life: me.life.current, purple: me.purple ?? 0, cp: me.cp.current, hand: me.hand.length, mode: plan.mode, anger: [...me.hand, ...me.trigger].some(c => idOf(c) === CHINJU.anger) });
+        }
         const key = `${turn}:${plan.mode}`;
         const report = key !== this.planReported;
         this.planReported = key;
@@ -458,6 +480,12 @@ export class ChinjuRoutineAgent implements Agent {
         if (report) this.why = `${this.why ?? ''}［方針: ${PLAN_LABEL[plan.mode]}（${plan.why}）］`;
         const spec = req.specs[index];
         if (spec?.kind === 'drive') this.lastDriven = spec.card;
+        if (this.firedTurn === turn) {
+          const c = spec?.card;
+          stat({ g: req.gameId, t: turn, ev: 'act', kind: spec?.kind, lv: c?.lv, name: c?.catalog.name, cp: me.cp.current, hand: me.hand.length, field: me.field.length,
+            ready: units(me.field).filter(canAttackNow).length, blockers: units(me.opponent.field).filter(canBlock).length, lv3: lv3Groups(me.hand).length,
+            lv3cost: lv3Groups(me.hand).map(u => driveCost(me, u)), opp: me.opponent.life.current, why: this.why });
+        }
         break;
       }
       case 'intercept':
@@ -532,6 +560,13 @@ export class ChinjuRoutineAgent implements Agent {
     const arkMode = this.arkTurn === turn && this.arkStillPossible(me);
     if (this.arkTurn === turn && !arkMode) this.arkTurn = -1;
 
+    // ②' 手札込みのリーサル（finish）: 相手にブロッカーがいない時、場のアタッカーと出せる OC アタッカーで点数が足りるなら、
+    // 私怒のための OC の温存をやめて出して殴る
+    if (on('finish')) {
+      const fin = this.finishStep(req, me);
+      if (fin >= 0) return fin;
+    }
+
     // ④ 召喚の候補を見積もる（私怒を後回しにするかの判断にも使う）
     const cands = this.driveCandidates(req, me, arkMode, plan);
     const best = cands[0];
@@ -541,7 +576,9 @@ export class ChinjuRoutineAgent implements Agent {
     // サーチ・ドローの召喚を先にし、その後でも私怒（引き金 + 2）を払えるうちは後回しにする
     // 方針がドロー・アタックの時は、私怒の準備をしない（撃てる条件が立てば、判断のたびに見直して発動に移る）
     const fire = plan.mode === 'fire';
-    const postpone = !arkMode && fire && this.angerLater(me, best?.v ?? 0, best?.est);
+    // keep: 先に引く召喚で CP を使ってから撃つと、撃った後の Lv3 を出す CP が残らない（計測: ターン開始 5.5 → 発動直前 3.7 → 後 1.7）。
+    // 撃てるなら先に撃つ（ユーザー 2026-12-13: CP を残して Lv3 を次々展開する）
+    const postpone = !arkMode && fire && !on('keep') && this.angerLater(me, best?.v ?? 0, best?.est);
     if (!arkMode && fire && !postpone) {
       const prep = this.angerPrep(req, me);
       if (prep >= 0) return prep;
@@ -561,7 +598,12 @@ export class ChinjuRoutineAgent implements Agent {
       const ov = this.overrideStep(req, me);
       if (ov >= 0) return ov;
       // 戻ったら、まずリーナ（OC で捨札から回収: OC しきれていないユニットの同名か、コストが足りない OC ユニットの軽減）。ユーザー
-      const atk = cands.find(c => c.est.attacker && c.v > 0 && idOf(c.est.card) === CHINJU.rina) ?? cands.find(c => c.est.attacker && c.v > 0);
+      // kapa: 撃った後はまずカパじい（OC で珍獣を 2 枚サーチし、戻ったユニットと Lv3 の組を作る）、次にリーナ
+      const firstId = on('kapa') ? CHINJU.kapa : CHINJU.rina;
+      const atk =
+        cands.find(c => c.est.attacker && c.v > 0 && idOf(c.est.card) === firstId) ??
+        cands.find(c => c.est.attacker && c.v > 0 && idOf(c.est.card) === CHINJU.rina) ??
+        cands.find(c => c.est.attacker && c.v > 0);
       if (atk) {
         const zone0 = this.zoneStep(req, me, atk.est, plan);
         if (zone0 >= 0) return zone0;
@@ -578,7 +620,9 @@ export class ChinjuRoutineAgent implements Agent {
     // ③' 動き出し: 紫ゲージ 0 なら、まずかぐやを出す（手札に戻って紫 +2。ユーザー）
     // 私怒でゲージを吐いた後（紫 1 以下で私怒がまだ使える）も、かぐやは供給要員に戻る（ユーザー）
     const angerLeft = [...me.hand, ...me.trigger, ...me.deck].some(c => idOf(c) === CHINJU.anger);
-    if (!arkMode && ((me.purple ?? 0) === 0 || ((me.purple ?? 0) <= 1 && angerLeft))) {
+    // 私怒を撃ったターン（アタックするターン）は、CP を打点に使う（rush）
+    const rushing = on('rush') && plan.mode === 'attack';
+    if (!arkMode && !rushing && ((me.purple ?? 0) === 0 || ((me.purple ?? 0) <= 1 && angerLeft))) {
       const k = find(s => s.kind === 'drive' && s.card !== undefined && idOf(s.card) === CHINJU.kaguya);
       if (k >= 0) return this.tag(k, '③\' 動き出し: かぐやで紫ゲージ +2');
     }
@@ -601,8 +645,22 @@ export class ChinjuRoutineAgent implements Agent {
     const zone = this.zoneStep(req, me, best && best.v > 0 ? best.est : undefined, plan);
     if (zone >= 0) return zone;
 
+    // ⑥⁻ 重ねれば Lv3 になるオーバーライドは、サーチより先に（merge）。1 枚引いて OC のアタッカーができる
+    if (on('merge') && !arkMode) {
+      const ov3 = this.overrideStep(req, me, true);
+      if (ov3 >= 0) return ov3;
+    }
+
     // ⑥ サーチできる召喚が残っている間は、オーバーライドより先に出す
-    if (best && best.v > 0 && best.est.searches > 0) return this.tag(best.i, `⑥ サーチの召喚: ${this.describe(best.est)}`);
+    // search: 一番良い候補がドローの召喚でも、溢れずにサーチできる召喚が残っていれば先に出す
+    const searchCand = on('search') ? cands.find(c => c.v > 0 && c.est.searches > 0 && c.est.waste === 0) : best && best.est.searches > 0 ? best : undefined;
+    if (searchCand && searchCand.v > 0) {
+      if (searchCand !== best) {
+        const zone1 = this.zoneStep(req, me, searchCand.est, plan);
+        if (zone1 >= 0) return zone1;
+      }
+      return this.tag(searchCand.i, `⑥ サーチの召喚: ${this.describe(searchCand.est)}`);
+    }
 
     // ⑥' 後回しにした私怒（サーチの召喚が尽きた）
     if (!arkMode && postpone) {
@@ -613,6 +671,12 @@ export class ChinjuRoutineAgent implements Agent {
     // ⑦ オーバーライド（Lv3 を作るものを優先。1 枚引く）
     const ov = this.overrideStep(req, me);
     if (ov >= 0) return ov;
+
+    // ⑦'⁻ 撤退で場を空ける前に、ブロッカーのいない相手へは殴れるユニットで殴っておく（swing）
+    if (on('swing') && me.field.length >= MAX_FIELD && units(me.opponent.field).filter(canBlock).length === 0) {
+      const sw = this.attackStep(req, me);
+      if (sw >= 0) return sw;
+    }
 
     // ⑦' 場が埋まっていて、手札に引ける召喚があるなら、場の価値の低いユニットを撤退させて回す（珍獣の盤面は使い捨て）
     const cycle = this.cycleStep(req, me);
@@ -681,6 +745,9 @@ export class ChinjuRoutineAgent implements Agent {
     const dmg = this.angerDamage(me, cpAfter);
     const redeploy = this.redeployCount(me, cpAfter);
     if (this.angerGo(me, full ? 0 : 1, cpAfter)) return undefined; // 撃つ条件は立っている（このターンに撃つ）
+    // mit: 手札のユニットを 1 枚軽減に置けば撃てる
+    const slotForMit = MAX_TRIGGER - me.trigger.length - (me.trigger.some(t => idOf(t) === CHINJU.anger) ? 0 : 1) >= 1;
+    if (on('mit') && !full && slotForMit && me.hand.some(h => isUnitCard(h) && h.id !== trigger.id && idOf(h) !== CHINJU.kaguya && this.angerGo(me, 1, cpAfter, h))) return undefined;
     return `相手 ${opp} 体（3 体以上なら撃つ）。撃った後の CP ${cpAfter} で Lv3 ${dmg} 体・出し直し ${redeploy} 体（どちらか 1 体以上が要る）`;
   }
 
@@ -803,6 +870,7 @@ export class ChinjuRoutineAgent implements Agent {
     const angerCostNow = [...me.hand, ...me.trigger].find(c => idOf(c) === CHINJU.anger)?.catalog.cost ?? 0;
     const angerThisTurn = this.angerArmed(me) && this.angerGo(me, 1, me.cp.current - 1 - angerCostNow);
     const mustBlock = counterHp(me, new Set()) <= 0;
+    const finishing = me.opponent.life.current <= units(me.field).filter(canAttackNow).length + 1;
     const out = raw.map(({ i, est }) => {
       const id = idOf(est.card);
       let v = 0.5; // 体が増える（CP は持ち越せない）
@@ -832,6 +900,8 @@ export class ChinjuRoutineAgent implements Agent {
       // OC のリーナ・カパじいは出せる時に出す（カパじいは珍獣を早く引き切る）。ただし私を怒らせるなを持っている間は、
       // 撃った後に殴る要員が要るので、どちらか 1 組（手札で Lv3 になるもの）は温めておく（ユーザー）
       if (est.attacker && OC_PREMISE.has(id) && plan.mode !== 'attack' && angerHeld && !mustBlock && !this.ocReserveLeft(me, est.card)) v = -1;
+      // kapa: 私怒を持っている間は、Lv3 のカパじいを撃った後まで温存する（OC のサーチ 2 で後続の OC 珍獣に繋げる。ユーザー 2026-12-13）
+      if (on('kapa') && id === CHINJU.kapa && est.attacker && plan.mode !== 'attack' && angerHeld && !mustBlock && !finishing) v = -1;
       if (arkMode) {
         // アーク: 場を 5 体に、手札を 7 枚に
         if (me.field.length < 5) v += 0.8;
@@ -850,7 +920,11 @@ export class ChinjuRoutineAgent implements Agent {
     // トリガーゾーンは相手の破壊の対象になる。置くのは使う直前（次に出すユニットで発動・使用できるものだけ）。ユーザー
     const free = MAX_TRIGGER - me.trigger.length;
     if (free <= 0 || !next) return -1;
-    const sets = req.specs.flatMap((s, i) => (s.kind === 'triggerSet' && s.card && s.card.id !== next.card.id ? [{ i, c: s.card }] : []));
+    // slot: 私怒を手札に持っている間は 1 枠空けておく（私怒そのものを置く時は除く）
+    const reserve = on('slot') && me.hand.some(c => idOf(c) === CHINJU.anger) && free <= 1;
+    const sets = req.specs.flatMap((s, i) =>
+      s.kind === 'triggerSet' && s.card && s.card.id !== next.card.id && (!reserve || idOf(s.card) === CHINJU.anger) ? [{ i, c: s.card }] : []
+    );
     const pick = (id: string): { i: number; c: Card } | undefined => sets.find(x => idOf(x.c) === id);
     // ユニット自身の効果が先に解決し、トリガー・インターセプトはその後（ユーザー）。ユニットが引いて手札が埋まると、
     // 後から置いたもののドロー・サーチが溢れる。
@@ -974,12 +1048,50 @@ export class ChinjuRoutineAgent implements Agent {
     return this.tag(best.i, `④'' 軽減を置く（${best.c.catalog.name}、このターンに出せる価値 +${(best.gain).toFixed(2)}${arkMode ? '・アーク狙い' : ''}）`);
   }
 
+  /**
+   * 手札込みのリーサル（finish）。相手にブロッカーがいなければ、場で殴れる数 + CP と場の空きで出せる OC アタッカーの数が
+   * 相手のライフ以上なら、まず殴り、次に OC アタッカーを安い順に出す（私怒のための温存はしない）
+   */
+  private finishStep(req: DecisionRequest, me: Player): number {
+    if (units(me.opponent.field).filter(canBlock).length > 0) return -1;
+    const ready = units(me.field).filter(canAttackNow).length;
+    const atks = req.specs
+      .flatMap((s, i) => (s.kind === 'drive' && s.card ? [{ i, est: estimateDrive(me, s.card) }] : []))
+      .filter(x => x.est.attacker)
+      .sort((a, b) => a.est.cost - b.est.cost);
+    let cp = me.cp.current;
+    let slots = MAX_FIELD - me.field.length;
+    let more = 0;
+    for (const a of atks) {
+      if (slots <= 0 || a.est.cost > cp) continue;
+      cp -= a.est.cost;
+      slots--;
+      more++;
+    }
+    if (ready + more < me.opponent.life.current || (more === 0 && ready === 0)) return -1;
+    const atk = this.attackStep(req, me);
+    if (atk >= 0) return atk;
+    const first = atks.find(a => a.est.cost <= me.cp.current && me.field.length < MAX_FIELD);
+    return first ? this.tag(first.i, `②' 手札込みのリーサル: ${this.describe(first.est)}`) : -1;
+  }
+
   /** オーバーライド。Lv3 を作るもの、次に Lv3 になるものの順。1 枚引くので手札が上限なら引けない */
-  private overrideStep(req: DecisionRequest, me: Player): number {
-    const ovs = req.specs.flatMap((s, i) => (s.kind === 'override' && s.card ? [{ i, c: s.card }] : []));
+  private overrideStep(req: DecisionRequest, me: Player, onlyLv3 = false): number {
+    const ovs = req.specs.flatMap((s, i) =>
+      s.kind === 'override' && s.card && (!onlyLv3 || (isUnitCard(s.card) && s.card.lv === 2 && me.hand.length < MAX_HAND)) ? [{ i, c: s.card }] : []
+    );
     if (ovs.length === 0) return -1;
     // デッキが 1 枚以下の時に引くと 2 周目のデッキになり、一葉の 2 枚引きが 1 枚になる。一葉（手札・トリガーゾーン）を先に使う（ユーザー）
-    if (me.deck.length <= 1 && [...me.hand, ...me.trigger].some(c => idOf(c) === CHINJU.leaf)) return -1;
+    // leaf: 一葉を使える見込み（緑のユニットが場にいるか、出せる緑のユニットが手札にある）がある時だけ待つ
+    const leafUsable = (): boolean => {
+      const inZone = me.trigger.some(c => idOf(c) === CHINJU.leaf);
+      const inHand = me.hand.some(c => idOf(c) === CHINJU.leaf);
+      if (!inZone && !(inHand && me.trigger.length < MAX_TRIGGER)) return false;
+      const greenHand = me.hand.some(c => isUnitCard(c) && colorOf(c) === GREEN && driveCost(me, c) <= me.cp.current);
+      return me.field.length < MAX_FIELD && (greenHand || units(me.field).some(u => colorOf(u) === GREEN));
+    };
+    const leafHeld = [...me.hand, ...me.trigger].some(c => idOf(c) === CHINJU.leaf);
+    if (me.deck.length <= 1 && leafHeld && (!on('leaf') || leafUsable())) return -1;
     // デッキが 0 でも引けば 2 周目のデッキになる（このデッキでは早く引ききるのが良い）
     const score = (c: Card): number =>
       (isUnitCard(c) ? 2 : 0) + (c.lv === 2 ? 2 : 0) + (idOf(c) === CHINJU.kapa || idOf(c) === CHINJU.rina ? 1 : 0);
@@ -1067,25 +1179,32 @@ export class ChinjuRoutineAgent implements Agent {
     // 私怒は紫のインターセプト: 紫のユニットが場にいる（または出すユニットが紫）必要がある。ここでは紫ゲージと置き場所だけ見る
     const inZone = me.trigger.some(t => idOf(t) === CHINJU.anger);
     const inHand = me.hand.some(c => idOf(c) === CHINJU.anger) && me.trigger.length < MAX_TRIGGER;
-    return (me.purple ?? 0) >= 3 && (inZone || inHand);
+    // chain: 紫 2 でも、未知との遭遇（紫 +1）を同じ召喚で先に使えば撃てる
+    const enc = on('chain') && [...me.hand, ...me.trigger].some(c => idOf(c) === CHINJU.encounter);
+    return ((me.purple ?? 0) >= 3 || ((me.purple ?? 0) === 2 && enc)) && (inZone || inHand);
   }
 
   /**
    * 私怒を撃った後に入れられる点数の見積もり。手札に戻る自分のユニット（Lv1 に戻る）と手札で Lv3 を作り、
    * 残りの CP で出してアタックする（相手の場は空になる前提）
    */
-  private angerDamage(me: Player, cpAfter: number): number {
+  private angerDamage(me: Player, cpAfter: number, extraMit?: Card): number {
     // 戻ったユニットは Lv1 になる（手札の同名とオーバーライドして Lv3 を作れる）
     const back = units(me.field);
     const backIds = new Set(back.map(u => u.id));
-    const handAfter = [...me.hand, ...back].slice(0, MAX_HAND);
+    const handAfter = [...me.hand.filter(c => c.id !== extraMit?.id), ...back].slice(0, MAX_HAND);
     const groups = lv3Groups(handAfter, c => (backIds.has(c.id) ? 1 : Math.max(1, c.lv)));
-    const costs = groups.map(c => Math.max(0, c.currentCost - (me.trigger.some(t => isUnitCard(t) && colorOf(t) === colorOf(c)) ? 1 : 0)));
-    costs.sort((a, b) => a - b);
+    // 軽減は色ごとに 1 回（トリガーゾーンの同色ユニット 1 枚で 1 体）
+    const mit = new Set([...me.trigger.filter(isUnitCard), ...(extraMit ? [extraMit] : [])].map(colorOf));
+    const sorted = groups.sort((a, b) => a.currentCost - b.currentCost);
     let cp = cpAfter;
     let n = 0;
-    for (const c of costs) {
-      if (c > cp || n >= MAX_FIELD) break;
+    for (const g of sorted) {
+      if (n >= MAX_FIELD) break;
+      const off = mit.has(colorOf(g)) && g.currentCost > 0 ? 1 : 0;
+      const c = g.currentCost - off;
+      if (c > cp) continue;
+      if (off) mit.delete(colorOf(g));
       cp -= c;
       n++;
     }
@@ -1110,7 +1229,7 @@ export class ChinjuRoutineAgent implements Agent {
   }
 
   /** 私怒で相手の盤面を一掃でき、2 点ほど入るか、CP が大量に残って再展開できるか（ユーザーの GO 条件） */
-  private angerGo(me: Player, entering: number, cpAfter: number): boolean {
+  private angerGo(me: Player, entering: number, cpAfter: number, extraMit?: Card): boolean {
     const oppUnits = units(me.opponent.field);
     const opp = oppUnits.length;
     // 【固着】は相手の効果で手札に戻らない。私怒は相手の場からランダムに選ぶので、固着持ちも選ばれて残る（ユーザー: 固着チェック）
@@ -1122,10 +1241,14 @@ export class ChinjuRoutineAgent implements Agent {
     // 自分の数が相手の数以上なら全員が選ばれ、固着持ち以外は全部戻る
     const own = me.field.length + entering;
     if (own < opp) return false;
+    // strict: 撃った後に Lv3 のアタッカーを出せる時だけ撃つ（計測: 撃った直後の CP 1.65・アタック 0.55 回。ユーザー 2026-12-13）
+    if (on('strict')) return this.angerDamage(me, cpAfter, extraMit) - fixed >= 1;
     // 相手の場が 3 体以上（戻せる数で）なら、全部戻せるだけで撃つ（ユーザー）
     if (movable >= 3) return true;
     // それ以外は、撃った後に Lv3 を 1 体か、出し直しを 1 体以上できれば撃つ（ユーザー）。固着持ちは残ってブロックする
-    return this.angerDamage(me, cpAfter) - fixed >= 1 || this.redeployCount(me, cpAfter) >= 1;
+    // split: 相手が 2 体以下の時は守りの意味が薄い。出し直しだけでは撃たず、Lv3 を出せる時に撃つ
+    if (on('split')) return this.angerDamage(me, cpAfter, extraMit) - fixed >= 1;
+    return this.angerDamage(me, cpAfter, extraMit) - fixed >= 1 || this.redeployCount(me, cpAfter) >= 1;
   }
 
   /**
@@ -1135,6 +1258,8 @@ export class ChinjuRoutineAgent implements Agent {
    */
   private angerPrep(req: DecisionRequest, me: Player): number {
     if (!this.angerArmed(me)) return -1;
+    // keep: 引き金は、払う CP から戻る CP（ドーバーデーモンの CP+1）を引いた正味の CP で選ぶ
+    const netCost = (c: Card): number => driveCost(me, c) - (on('keep') ? estimateDrive(me, c).cpGain : 0);
     const cp = me.cp.current;
     // 私怒は紫のインターセプト。紫のユニットが場にいなければ、引き金は紫のユニットにする
     const purpleOnField = units(me.field).some(u => colorOf(u) === PURPLE);
@@ -1143,7 +1268,7 @@ export class ChinjuRoutineAgent implements Agent {
       .filter(c => purpleOnField || colorOf(c) === PURPLE)
       // 引き金は Lv1 だけ（Lv2 はオーバーライドで Lv3 にする大事なカード。出しても戻って Lv1 になる）
       .filter(c => c.lv <= 1)
-      .sort((a, b) => driveCost(me, a) - driveCost(me, b) || chinjuKeepValue(me, a) - chinjuKeepValue(me, b))[0];
+      .sort((a, b) => netCost(a) - netCost(b) || chinjuKeepValue(me, a) - chinjuKeepValue(me, b))[0];
     if (!trigger) return -1;
     // 私怒自身のコストも引いて判定する（発動時の判定と揃える。揃っていないと、置いて引き金を出しても撃たない）
     const angerCost = [...me.hand, ...me.trigger].find(c => idOf(c) === CHINJU.anger)?.catalog.cost ?? 0;
@@ -1156,7 +1281,30 @@ export class ChinjuRoutineAgent implements Agent {
       gardenCard && gardenSlot && (purpleOnField || colorOf(trigger) === PURPLE) && cp - driveCost(me, trigger) >= gardenCard.catalog.cost
         ? 2 - gardenCard.catalog.cost
         : 0;
-    if (!this.angerGo(me, full ? 0 : 1, cp - driveCost(me, trigger) - angerCost + gardenGain)) return -1;
+    // charge: 未知との遭遇（緑と紫のユニット）も私怒より先に使う。CP+1（コスト 0 のぶん）・紫 +1 を残す
+    const encCard = on('charge') || ((me.purple ?? 0) < 3 && on('chain')) ? [...me.trigger, ...me.hand].find(c => idOf(c) === CHINJU.encounter) : undefined;
+    const encColors = fieldColors(me.field, trigger);
+    const encInZone = encCard !== undefined && me.trigger.some(t => t.id === encCard.id);
+    const encSlot = encInZone || MAX_TRIGGER - me.trigger.length >= (angerInZone ? 1 : 2) + (gardenCard && !me.trigger.some(t => t.id === gardenCard.id) && gardenGain > 0 ? 1 : 0);
+    const encUsable = encCard !== undefined && encSlot && encColors.has(GREEN) && encColors.has(PURPLE);
+    const encGain = encCard && encUsable ? 1 - encCard.catalog.cost : 0;
+    // chain: 紫 2 の時は、未知との遭遇で 3 にできる時だけ
+    if ((me.purple ?? 0) < 3 && !(on('chain') && encUsable)) return -1;
+    const cpAfterAll = cp - driveCost(me, trigger) - angerCost + gardenGain + encGain;
+    if (!this.angerGo(me, full ? 0 : 1, cpAfterAll)) {
+      // mit: 撃った後の Lv3 と同じ色のユニットを軽減に置けば撃てる（Lv3 を出せる）なら、先に置く。私怒の枠は残す
+      if (!on('mit') || full) return -1;
+      const slotsLeft = MAX_TRIGGER - me.trigger.length - (angerInZone ? 0 : 1);
+      if (slotsLeft < 1) return -1;
+      const mitSet = req.specs
+        .flatMap((s, i) => (s.kind === 'triggerSet' && s.card && isUnitCard(s.card) && s.card.id !== trigger.id && idOf(s.card) !== CHINJU.kaguya
+          && !me.trigger.some(t => isUnitCard(t) && colorOf(t) === colorOf(s.card ?? t)) ? [{ i, c: s.card }] : []))
+        .filter(x => this.angerGo(me, 1, cpAfterAll, x.c))
+        .sort((a, b) => chinjuKeepValue(me, a.c) - chinjuKeepValue(me, b.c))[0];
+      if (mitSet) stat({ g: req.gameId, ev: 'mit' });
+      if (mitSet) return this.tag(mitSet.i, `③ 私怒の準備: 撃った後の Lv3 の軽減に ${mitSet.c.catalog.name} を置く`);
+      return -1;
+    }
     // 私怒は紫のインターセプト。引き金が紫でなければ、場で唯一の紫のユニットは撤退させない（外すと撃てなくなる）
     const lastPurple = (u: Unit): boolean =>
       colorOf(trigger) !== PURPLE && colorOf(u) === PURPLE && !units(me.field).some(f => f.id !== u.id && colorOf(f) === PURPLE);
@@ -1187,13 +1335,52 @@ export class ChinjuRoutineAgent implements Agent {
         .sort((a, b) => colorLoss(me, a.u) - colorLoss(me, b.u) || a.u.currentBP - b.u.currentBP)[0];
       if (useless) return this.tag(useless.i, `③ 私怒の準備: 戻してもメリットのない ${useless.u.catalog.name} を撤退`);
     }
+    // mit: 撃った後に Lv3 にして出すユニットと同じ色のユニットを、先に軽減としてトリガーゾーンに置く（手札の空きも作る）。
+    // 私怒・ナイトガーデン・未知のための枠は残す
+    if (on('mit') && !me.trigger.some(t => isUnitCard(t))) {
+      const pendingSets = (me.trigger.some(t => idOf(t) === CHINJU.garden) ? 0 : gardenGain > 0 ? 1 : 0) + (encCard && !encInZone && encGain > 0 ? 1 : 0);
+      if (MAX_TRIGGER - me.trigger.length > pendingSets) {
+        const back = [...units(me.field), trigger];
+        const backIds = new Set(back.map(u => u.id));
+        const handAfter = [...me.hand.filter(c => c.id !== trigger.id), ...back];
+        const groups = lv3Groups(handAfter, c => (backIds.has(c.id) ? 1 : Math.max(1, c.lv)));
+        const cpAfter = cp - driveCost(me, trigger) - angerCost + gardenGain + encGain;
+        const need = groups.filter(g => g.currentCost > cpAfter && g.currentCost - 1 <= cpAfter).map(colorOf);
+        const spare = req.specs
+          .flatMap((s, i) => (s.kind === 'triggerSet' && s.card && isUnitCard(s.card) && s.card.id !== trigger.id && need.includes(colorOf(s.card))
+            && !groups.some(g => sameName(g, s.card ?? g)) && idOf(s.card) !== CHINJU.kaguya ? [{ i, c: s.card }] : []))
+          .sort((a, b) => chinjuKeepValue(me, a.c) - chinjuKeepValue(me, b.c))[0];
+        if (spare) return this.tag(spare.i, `③ 私怒の準備: 撃った後の Lv3 の軽減に ${spare.c.catalog.name} を置く`);
+      }
+    }
     const bounce = Math.min(me.field.length + 1, opp + Math.max(0, excess));
-    const over = me.hand.length - 1 + bounce - MAX_HAND;
-    if (over > 0 && me.trigger.length < MAX_TRIGGER) {
+    // room2: 引き金自身のドロー・サーチ、先に使うナイトガーデンの 1 枚も数える。待避できるのは、インターセプト・トリガーに加えて、
+    // 撃った後に Lv3 の組にならないユニット（同名が手札・戻るユニットに無い）。置いたユニットは軽減にもなる
+    const room2 = on('room2');
+    const pre = room2 ? estimateDrive(me, trigger).gained + (gardenGain > 0 ? 1 : 0) : 0;
+    const over = me.hand.length - 1 + pre + bounce - MAX_HAND;
+    const pending = room2 ? (me.trigger.some(t => idOf(t) === CHINJU.garden) || gardenGain <= 0 ? 0 : 1) + (encCard && !encInZone && encGain > 0 ? 1 : 0) : 0;
+    if (over > 0 && MAX_TRIGGER - me.trigger.length > pending) {
+      const backAll = [...units(me.field), trigger];
+      const lonely = (c: Card): boolean =>
+        isUnitCard(c) && idOf(c) !== CHINJU.anger && !backAll.some(u => u.id !== c.id && sameName(u, c)) && !me.hand.some(h => h.id !== c.id && sameName(h, c));
       const low = req.specs
-        .flatMap((s, i) => (s.kind === 'triggerSet' && s.card && s.card.id !== trigger.id && idOf(s.card) !== CHINJU.anger && stashable(me, s.card) ? [{ i, v: stashOrder(me, s.card) }] : []))
+        .flatMap((s, i) => {
+          if (s.kind !== 'triggerSet' || !s.card || s.card.id === trigger.id || idOf(s.card) === CHINJU.anger) return [];
+          if (stashable(me, s.card)) return [{ i, v: stashOrder(me, s.card) }];
+          if (room2 && lonely(s.card)) return [{ i, v: 50 + chinjuKeepValue(me, s.card) }];
+          return [];
+        })
         .sort((a, b) => a.v - b.v)[0];
-      if (low) return this.tag(low.i, '③ 私怒の準備: バウンスで溢れるので手札を待避');
+      if (low) {
+        stat({ g: req.gameId, ev: 'room', over });
+        return this.tag(low.i, `③ 私怒の準備: バウンスで ${over} 枚溢れるので手札を待避`);
+      }
+    }
+    // charge: 未知との遭遇が手札にあれば一緒に置く（私怒より先に使う）
+    if (encCard && !encInZone && encGain > 0 && me.trigger.length < MAX_TRIGGER) {
+      const enc = req.specs.findIndex(s => s.kind === 'triggerSet' && s.card !== undefined && s.card.id === encCard.id);
+      if (enc >= 0) return this.tag(enc, '③ 私怒の準備: 先に使う未知との遭遇を置く');
     }
     // ナイトガーデンが手札にあれば、私怒より先に使えるように一緒に置く（私怒で紫ゲージが減ると使えなくなる）
     if (!me.trigger.some(t => idOf(t) === CHINJU.garden) && me.trigger.length < MAX_TRIGGER && me.hand.length - 1 < MAX_HAND) {
@@ -1282,12 +1469,14 @@ export class ChinjuRoutineAgent implements Agent {
       const id = idOf(c);
       if (id === CHINJU.anger) {
         // 私怒は紫ゲージを 3 減らすので、ナイトガーデン・未知・一葉（使うもの）を先に使う（ユーザー）
+        // save: 私怒で戻る味方の分の手札の空きを、先に引くカードで潰さない（溢れたユニットは捨札に行く）
+        const spare = on('save') && this.angerGo(me, 0, me.cp.current - c.catalog.cost) ? MAX_HAND - me.hand.length - me.field.length : 99;
         const others = cands.some(o => {
           const oid = idOf(o.c);
           return (
             oid === CHINJU.encounter ||
-            (oid === CHINJU.garden && (room >= 1 || me.hand.some(h => isUnitCard(h)))) ||
-            (oid === CHINJU.leaf && room >= (me.deck.length <= 1 ? 2 : 1) && !leafWait(me, undefined))
+            (oid === CHINJU.garden && (room >= 1 || me.hand.some(h => isUnitCard(h))) && spare >= 1) ||
+            (oid === CHINJU.leaf && room >= (me.deck.length <= 1 ? 2 : 1) && !leafWait(me, undefined) && spare >= (me.deck.length <= 1 ? 2 : 1))
           );
         });
         if (others) continue;
@@ -1295,6 +1484,7 @@ export class ChinjuRoutineAgent implements Agent {
         const ocTrigger = this.lastDriven !== undefined && this.lastDriven.lv >= 3;
         if (!arkMode && !ocTrigger && this.angerGo(me, 0, me.cp.current - c.catalog.cost)) {
           this.firedTurn = this.turnOf(req.core);
+          stat({ g: req.gameId, t: this.firedTurn, ev: 'fire', opp: me.opponent.life.current, oppUnits: units(me.opponent.field).length, cp: me.cp.current });
           return this.tag(i, '私を怒らせるな: 相手の場を全部戻せる（相手 3 体以上、または撃った後に Lv3・出し直しができる）');
         }
         continue;
@@ -1327,6 +1517,8 @@ export class ChinjuRoutineAgent implements Agent {
       let v = chinjuKeepValue(me, c);
       const same = me.hand.filter(h => sameName(h, c));
       if (isUnitCard(c) && same.reduce((n, h) => n + Math.max(1, h.lv), 0) + 1 >= 3) v += 3;
+      // pairpick: 同名が手札にあれば（次の 1 枚で Lv3 に近づく）、組の材料として少し優先する
+      else if (on('pairpick') && isUnitCard(c) && same.length > 0) v += 1.5;
       if (idOf(c) === CHINJU.anger && (me.purple ?? 0) >= 3) v += 2;
       // コストが 1 足りない OC ユニット（手札で Lv3）があるなら、その色の軽減になるユニット（ユーザー）
       if (isUnitCard(c) && !me.trigger.some(t => isUnitCard(t) && colorOf(t) === colorOf(c))) {

@@ -32,6 +32,14 @@ import {
   STRICT_CHINJU_PERSONALITY,
   sampleChinjuPersonality,
 } from './routine-chinju';
+import { makeBushin } from './routine-bushin';
+import { makeShiseiju } from './routine-shiseiju';
+import { makeHimiko } from './routine-himiko';
+import { makeBukubu } from './routine-bukubu';
+import { makeKok } from './routine-kok';
+import { makePurple, makePurpleEvo } from './routine-purple';
+import { makeTriangle } from './routine-triangle';
+import { makeWarrior } from './routine-warrior';
 
 /** 規定のデッキ（台帳のセット named。key → デッキ） */
 export const NAMED_DECKS: Record<string, DeckList> = Object.fromEntries(deckSet('named').map(e => [e.key, toDeckList(e)]));
@@ -71,6 +79,16 @@ export const ROUTINES: RoutineDef[] = [
     deck: 'chinju',
     make: strict => new ChinjuRoutineAgent(strict ? STRICT_CHINJU_PERSONALITY : sampleChinjuPersonality()),
   },
+  // デッキ専用 playbook（routine-deck.ts の枠。ml/docs/deck-routines.md）。バリエーションは `routine-bushin@bushin-crusade` のように指定する
+  { name: 'routine-bushin', deck: 'bushin', make: makeBushin },
+  { name: 'routine-shiseiju', deck: 'shiseiju-tetra', make: makeShiseiju },
+  { name: 'routine-himiko', deck: 'himiko', make: makeHimiko },
+  { name: 'routine-bukubu', deck: 'bukubu', make: makeBukubu },
+  { name: 'routine-kok', deck: 'kok', make: makeKok },
+  { name: 'routine-purple', deck: 'purple', make: makePurple },
+  { name: 'routine-purple-evo', deck: 'purple-evo', make: makePurpleEvo },
+  { name: 'routine-triangle', deck: 'triangle', make: makeTriangle },
+  { name: 'routine-warrior', deck: 'warrior', make: makeWarrior },
   {
     name: 'routine-generic',
     make: strict => new GenericRoutineAgent(strict ? STRICT_GENERIC_PERSONALITY : sampleGenericPersonality()),

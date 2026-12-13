@@ -900,7 +900,10 @@ export class GreenRoutineAgent implements Agent {
 
     // ⑥ アタック（負けないアタックだけ）
     const oppBlockers = units(me.opponent.field).filter(canBlock);
-    for (const u of units(me.field).filter(canAttackNow).sort((a, b) => b.currentBP - a.currentBP)) {
+    // 素通りなら小型から通し、反撃に備えて大型を残す。
+    const attackers = units(me.field).filter(canAttackNow);
+    attackers.sort((a, b) => oppBlockers.length ? b.currentBP - a.currentBP : a.currentBP - b.currentBP);
+    for (const u of attackers) {
       const i = find(s => s.kind === 'attack' && s.card?.id === u.id);
       if (i < 0) continue;
       const safe = attackThreats(u, oppBlockers, 0).length === 0 || this.rng() < this.personality.riskyAttack;

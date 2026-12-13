@@ -435,7 +435,7 @@ function terminal(src: RState, start: RState): number {
   for (const u of s.field) if (u.id === RED.lilith && canAttack(u)) simDamage(s, 3000);
   const bl = blockers(s);
   const toBattle = (u: RMine): BattleUnit => ({ id: u.uid, bp: attackBP(u), value: 1 });
-  const safe = s.field.filter(u => canAttack(u) && !bl.some(o => o.bp >= attackBP(u))).map(toBattle);
+  const safe = s.field.filter(u => canAttack(u) && !bl.some(o => o.immortal || o.bp >= attackBP(u))).map(toBattle);
   const res = simulateAttacks(
     safe,
     bl.map(o => ({ id: o.uid, bp: o.bp, value: killValue(o) })),

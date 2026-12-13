@@ -329,7 +329,10 @@ export class RoutineAgent implements Agent {
     if (twinkle >= 0 && hand.length <= 2) return twinkle;
 
     // ⑪ アタック（負けないアタックだけ）。フェリアもアタックしてよい（Lv1 のまま場に残れば、次のターンのコンボの起点になる）
-    for (const u of field.filter(canAttackNow).sort((a, b) => b.currentBP - a.currentBP)) {
+    // 素通りなら小型から通し、反撃に備えて大型を残す。
+    const attackers = field.filter(canAttackNow);
+    attackers.sort((a, b) => oppBlockers.length ? b.currentBP - a.currentBP : a.currentBP - b.currentBP);
+    for (const u of attackers) {
       const i = attackOf(u);
       if (i < 0) continue;
       const dmg = idOf(u) === RED.lilith ? 3000 : 0;

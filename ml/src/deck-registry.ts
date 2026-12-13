@@ -27,6 +27,11 @@ export const NAMED_DECKS_FILE = join(import.meta.dir, '..', 'decks', 'named.json
 export const DECKS_FILE = join(import.meta.dir, '..', 'data', 'decks.jsonl');
 const DECK_FILES = [NAMED_DECKS_FILE, DECKS_FILE];
 
+/** ランクマッチ（ranked.ts）で AI が順に使うデッキ（台帳の key）。人に見せる既定のデッキ（export-default-decks.ts）もこれ */
+export const RANKED_DECKS = [
+  'kok', 'bukubu', 'kok-rp', 'bushin', 'red', 'kok-rp-dakki', 'bushin-crusade', 'hitomi', 'green', 'blue',
+] as const;
+
 export interface DeckEntry extends DeckList {
   key: string;
   aliases?: string[];
