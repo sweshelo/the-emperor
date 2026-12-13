@@ -1,56 +1,38 @@
-# 協力者 PC で学習・対戦する（Docker）
+# 協力者 PC で bc-v3 を追加学習する
 
-開発者ではない協力者の PC（Windows + Docker Desktop）で学習を回し、その PC で学習中のモデルとすぐ対戦できるようにする仕組み。
-協力者は共有フォルダの `.bat` をダブルクリックするだけで使う（git・ビルド不要）。協力者向けの説明は
-[dist/はじめにお読みください.txt](dist/はじめにお読みください.txt)。
+協力者には Google ドライブなどで **配布 ZIP だけ**を渡す。Git や Python は不要。Windows と Docker Desktop の Linux コンテナで CPU 学習する。操作手順は [はじめにお読みください](dist/はじめにお読みください.txt) に同梱している。
 
-```
-共有フォルダ COJ-AI/（Google ドライブ。協力者はミラーリングで同期）
-  1_対戦する.bat / 2_学習を始める.bat / 3_学習を止める.bat / 9_更新する.bat / compose.yml
-  config/train.env   開発者が書く: 何を・どれだけ学習するか
-  cards/  data/      開発者が置く: カードの特徴表・埋め込み、デッキの台帳（公開イメージには入れない）
-  runs/              協力者の PC が書く: 学習の出力（→ 開発者に同期で届く）
-```
+## 配布物の作成
 
-| サービス | イメージ | 役割 |
-| --- | --- | --- |
-| `server` | `ghcr.io/sweshelo/coj-ai` | 対戦サーバ（the-fool）`localhost:5000` |
-| `web` | `ghcr.io/sweshelo/coj-ai-web` | ブラウザ版（the-magician）`localhost:3000` |
-| `launcher` | `ghcr.io/sweshelo/coj-ai` | AI 対戦ランチャー（[src/launcher/server.ts](../src/launcher/server.ts)）`localhost:8080` |
-| `trainer` | `ghcr.io/sweshelo/coj-ai` | 学習（[train-entry.sh](train-entry.sh) → `ml/scripts/train.sh` / `bc.sh`）。profile `train` |
+リポジトリ直下で、使用したカード表・埋め込みが手元にあることを確認して実行する。出力先は毎回新しい名前にする。
 
-## 初回の配布
+~~~powershell
+.\ml\docker\make-share.ps1 -Dest .\ml\runs\dist\COJ-AI-20261214 -Seed bc-v3/latest.pt
+~~~
 
-1. イメージを作る: GitHub の Actions → **coj-ai images** → Run workflow（または `coj-ai-v*` のタグを push）。
-   初回のあと、GitHub の Packages で `coj-ai` と `coj-ai-web` を **Public** にする（ユーザーのデータは入っていない）
-2. Google ドライブに `COJ-AI` フォルダを作り、協力者と共有（編集者）
-3. 共有フォルダに中身を並べる（`config/train.env` は既にあれば残す）:
-   ```powershell
-   .\ml\docker\make-share.ps1 -Dest "$HOME\My Drive\COJ-AI" -Checkpoints bc-chinju/latest.pt,ppo-chinju/best.pt
-   ```
-   `-Checkpoints` には、train.env の `BC=`（学習の出発点）と、対戦相手に出したいモデルを入れる
-4. `config/train.env` を書く（[dist/config/train.env](dist/config/train.env) が例）。`MODE=ppo|bc` 以外は
-   `ml/scripts/train.sh` / `bc.sh` の環境変数そのまま。Python に渡す追加の引数は `EXTRA_ARGS`
-5. 協力者に「はじめにお読みください.txt」のとおりに進めてもらう
+- 出力は指定したフォルダと同名の ZIP。作成時に表示される SHA256 を添えて渡す。学習中のコピーでハッシュが合わなければ、保存の終わった bc-v3/bc_0349.pt などを指定する。
+- seed/latest.pt は配布時の固定モデル。seed/source.txt に元の相対パスと SHA256 を記録する。配布するのはこのモデルと cards.json、cards-emb.npy、cards-emb.json、起動ファイルだけ。規定デッキはイメージ内の台帳から読む。ml/data、過去の試行、ログは含めない。
+- [train.env](dist/config/train.env) は bc-v3 の19デッキの教師・評価設定を固定した。台帳を増やした場合は --pilots と --eval-opponents も見直す。評価は10ラウンドごとに各条件10試合。CPU で重い場合は WORKERS=2 などを追記する。
+- 配布先で ZIP をすべて展開し、2_学習を始める.bat を実行。モデルだけ別送する場合は同じカード表を使った配布物の seed/latest.pt に置く。信頼できる提供元の .pt だけを使う。
+- 初回は seed/latest.pt、次回は runs/bc-v3/latest.pt から重み・Adam・ラウンド番号を引き継ぐ。サンプルバッファと乱数系列は再作成される。ROUNDS=120 は起動時点からの追加数。途中停止後の再起動でも改めて120回になる。完走後は .done が再実行を防ぐ。同設定でさらに回すときは RUN_ID を変える。
+- 別のモデルに切り替えるときは新しい場所に展開する。使用中の出力があると seed を差し替えても優先されない。
 
-## 学習の内容を変える
+## 結果の管理
 
-`config/train.env` を書き換え、協力者に「3_学習を止める → 2_学習を始める」を頼む。
-同じ設定で最後まで終わった学習は、コンテナが再起動してもやり直さない（`$OUT/.done` に設定の指紋を書く）。
-同じ設定でもう一度回すときは `RUN_ID` を変える。`HOURS` は起動ごとの上限なので、PC の再起動で途中から再開すると延びる。
+開発 PC では ml/runs/bc-v3 を採用中のモデル、ml/runs/scratch/<試行名> をテスト用、ml/runs/dist を配布作業用、ml/runs/incoming/<協力者>/<日付> を返却用に分ける。テストでは --out を明示する。実行中のフォルダは移動しない。
 
-## コードを更新する
+協力者ごとに同期対象外のローカルフォルダを用意する。返却時は停止して latest.pt、config.json、metrics.jsonl をまとめて送ってもらう。複数人で同じモデルから開始した結果は独立した候補になる。固定評価で採用する1つを選んで次回の seed にする。学習回数を合算したいときは前の人の結果を次の人へ順番に渡す。
 
-main に入れて Actions を回し、協力者に「9_更新する.bat」を頼む（学習中なら新しい版で続きから再開する）。
-`cards/` を作り直したとき（`export-cards.ts`・`embed_cards.py`）は `make-share.ps1` をもう一度実行する。
-カードの表と埋め込みは、学習の出発点のチェックポイントを作ったときと同じものを渡すこと。
+## イメージ
+
+compose.yml は GHCR の coj-ai（エンジン）と coj-ai-web（対戦画面）の専用タグを指定する。bc-v3-* のタグを push すると同名のタグで配布し、latest は変更しない。この作業ブランチでは compose.yml またはワークフローを変更した場合も専用タグを再ビルドする。次の版では両ファイルのタグも合わせる。非公開パッケージの場合は読み取り権限と Docker ログインが必要。9_更新する.bat は指定タグを再取得する。
 
 ## 手元で試す
 
 ```powershell
 docker build -f ml/docker/engine.Dockerfile -t coj-ai:dev .
 docker build -f ml/docker/web.Dockerfile -t coj-ai-web:dev the-magician
-.\ml\docker\make-share.ps1 -Dest $env:TEMP\coj-ai-share -Checkpoints ppo-chinju/best.pt
+.\ml\docker\make-share.ps1 -Dest $env:TEMP\coj-ai-share -Seed bc-v3/latest.pt
 cd $env:TEMP\coj-ai-share
 $env:COJ_AI_IMAGE = 'coj-ai:dev'; $env:COJ_AI_WEB_IMAGE = 'coj-ai-web:dev'
 docker compose up -d server web launcher     # http://localhost:8080
@@ -69,5 +51,5 @@ docker build -f ml/docker/web.Dockerfile -t coj-ai-web:dev $D
 ## 注意
 
 - ブラウザ版のデッキは localStorage（オリジンごと）なので、本番サイトのデッキは引き継がれない
-- Google ドライブの「ストリーミング」（仮想ドライブ）は Docker からマウントできないことがある。協力者にはミラーリングを使ってもらう
+- ZIP はローカルに展開する。Google ドライブ上の仮想ドライブは Docker がマウントできない場合がある
 - ワーカー数はコンテナ内の CPU 数から自動（`ml/scripts/common.sh` の `default_workers`、最大 12）。Docker Desktop（WSL2）は既定で全コアを使える
