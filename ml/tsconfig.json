@@ -8,6 +8,6 @@
       "@/*": ["../the-fool/src/*"]
     }
   },
-  "include": ["src/**/*", "tests/**/*", "tools/**/*"],
+  "include": ["src/**/*", "tests/**/*", "tools/**/*", "lab/**/*.ts"],
   "exclude": []
 }

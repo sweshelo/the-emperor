@@ -18,7 +18,8 @@
     "ml:setup": "bash ml/scripts/setup.sh",
     "ml:bench": "bun run ml/src/bench.ts",
     "ml:test": "bun test ml/tests",
-    "ml:typecheck": "tsc --noEmit -p ml/tsconfig.json",
+    "ml:typecheck": "tsc --noEmit -p ml/tsconfig.json && tsc --noEmit -p ml/lab/tsconfig.json",
+    "ml:lab": "bun run ml/lab/server.ts",
     "ml:train": "ml/.venv/bin/python ml/python/train.py",
     "ml:analyze": "ml/.venv/bin/python ml/python/analyze.py"
   },
@@ -26,6 +27,7 @@
     "@types/bun": "latest",
     "@types/node": "^22.10.5",
     "@types/react": "^19.2.8",
+    "@types/react-dom": "^19.3.0",
     "eslint": "^9.18.0",
     "oxlint": "^0.16.0",
     "typescript-eslint": "^8.20.0"
@@ -41,6 +43,7 @@
     "ink-spinner": "^5.0.0",
     "ink-text-input": "^6.0.0",
     "react": "^19.2.3",
+    "react-dom": "19.2.3",
     "zod": "^4.3.5"
   }
 }
