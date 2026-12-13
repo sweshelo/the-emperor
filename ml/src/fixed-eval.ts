@@ -15,10 +15,12 @@
  * --a / --b のエージェント: model / greedy / random / ルーチンの名前（named-decks.ts の ROUTINES。性格は固定）。
  * 後ろに +eval（評価器）・+guard（悪手の安全網）を付けられる（例 model+eval+guard）。
  * --matchups: 「A のデッキ:B のデッキ」をカンマ区切りで。デッキは named-decks.ts の名前、pool
- * （ML_DECKS か自動生成デッキ）、ml/data/<名前>.json のプール、`<プール>/<デッキ名>` のどれか。プールからはシードで決まる 1 つを使う。
+ * （ML_DECKS か自動生成デッキ）、台帳（ml/data/decks.jsonl）のセットか ml/data/<名前>.json のプール、`<プール>/<デッキ名>` のどれか。プールからはシードで決まる 1 つを使う。
  * B のデッキを mirror にすると A と同じデッキ（例 decks-2-holdout:mirror は、手本に無いデッキどうしのミラー）。
  * 省略時は、B がルーチンならそのデッキのミラー、それ以外は pool:pool。
  * 悪手の判定は blunders.ts。両側の判断を数える（相手のルーチンの悪手率も物差しの確認になる）。
+ * 相手（B）のデッキの主軸（archetypes.ts）ごとに、A の勝率とターン終了時の盤面の残し方（threat-probe.ts）も集計する。
+ * 例 --matchups decks-2-holdout:decks-2#joka,decks-2-holdout:decks-2#oberon で主軸を指定して当てられる。
  *
  * stdout は推論のやり取りに使うことがあるので、試合ごとの結果は --out（JSON Lines）に、ログと集計は stderr に出す。
  */
@@ -36,8 +38,11 @@ import { EvaluatorAgent } from './evaluator';
 import { loadPotential, type Potential } from './potential';
 import { connectStdioModel, type StdioModel } from './stdio-model';
 import { AuditAgent, GuardAgent } from './guard';
+import { SearchAgent } from './search';
 import { BLUNDER_KINDS, totalOf, type BlunderCounts, type BlunderTally } from './blunders';
 import { paired, wilson } from './stats';
+import { archetypeLabel } from './archetypes';
+import { TurnEndProbe, addTurnEndStats, emptyTurnEndStats, type TurnEndStats } from './threat-probe';
 
 // ---------------- エージェントの指定 ----------------
 
@@ -45,14 +50,21 @@ export interface AgentSpec {
   base: string;
   eval: boolean;
   guard: boolean;
+  /** 読み（search.ts）。メインの判断を候補ごとに最後まで打って選び直す。打ち切り試合の相手は、相手側のエージェント */
+  search: boolean;
 }
 
 export function parseAgentSpec(s: string): AgentSpec {
   const [base = '', ...mods] = s.split('+').map(x => x.trim());
-  for (const m of mods) if (m !== 'eval' && m !== 'guard') throw new Error(`エージェントの修飾は +eval / +guard だけ: ${s}`);
+  for (const m of mods)
+    if (m !== 'eval' && m !== 'guard' && m !== 'search') throw new Error(`エージェントの修飾は +eval / +guard / +search だけ: ${s}`);
   const known = ['model', 'greedy', 'random', ...ROUTINES.map(r => r.name)];
   if (!known.includes(base)) throw new Error(`エージェントは ${known.join(' / ')} のどれか: ${base}`);
-  return { base, eval: mods.includes('eval'), guard: mods.includes('guard') };
+  const search = mods.includes('search');
+  // model+search は、打ち切り試合の自分側を --search-rollout のルーチンで打つ
+  if (search && !findRoutine(base) && base !== 'model')
+    throw new Error(`+search はルーチンか model にだけ付けられる（打ち切り試合を自分のルーチンで打つ）: ${s}`);
+  return { base, eval: mods.includes('eval'), guard: mods.includes('guard'), search };
 }
 
 export interface Matchup {
@@ -87,6 +99,10 @@ interface SideRecord {
   blunders: BlunderCounts;
   suspects: BlunderCounts;
   guardFixed?: BlunderCounts;
+  /** デッキの主軸（archetypes.ts。当てはまらなければ other） */
+  archetype?: string;
+  /** ターン終了時の盤面の残し方 */
+  turnEnd?: TurnEndStats;
 }
 
 export interface FixedEvalRecord {
@@ -143,6 +159,24 @@ export interface Summary {
   winRateA: number;
   ci95: [number, number];
   byMatchup: Record<string, { games: number; winRateA: number; ci95: [number, number] }>;
+  /**
+   * B のデッキの主軸ごとの A の勝率と、A のターン終了時の盤面（平均ユニット数・4 体以上の割合・
+   * BP3000 以下 / Lv2 以上のユニットの平均数）。主軸に応じて盤面の残し方を変えているかを見る
+   */
+  byArchetypeB: Record<
+    string,
+    {
+      games: number;
+      winRateA: number;
+      ci95: [number, number];
+      field: number;
+      field4: number;
+      lowBp: number;
+      lv2: number;
+      /** B が主軸のキーカードを使えた回数（1 試合あたり、主軸ごと） */
+      keyUsedB: Record<string, number>;
+    }
+  >;
   /** 100 判断あたりの明らかな悪手の数（A / B） */
   blundersPer100: { a: number; b: number };
   /** 1 試合あたりの悪手・疑いの数（種類ごと） */
@@ -159,6 +193,28 @@ export function summarize(records: readonly FixedEvalRecord[]): Summary {
     const rs = ok.filter(r => r.matchup === m);
     const w = wilson(rs.filter(r => r.won).length, rs.length);
     byMatchup[m] = { games: rs.length, winRateA: w.rate, ci95: [w.lo, w.hi] };
+  }
+  const byArchetypeB: Summary['byArchetypeB'] = {};
+  for (const arch of new Set(ok.map(r => r.b.archetype ?? 'other'))) {
+    const rs = ok.filter(r => (r.b.archetype ?? 'other') === arch);
+    const w = wilson(rs.filter(r => r.won).length, rs.length);
+    const t = emptyTurnEndStats();
+    for (const r of rs) addTurnEndStats(t, r.a.turnEnd);
+    const tb = emptyTurnEndStats();
+    for (const r of rs) addTurnEndStats(tb, r.b.turnEnd);
+    const keyUsedB: Record<string, number> = {};
+    for (const [k, v] of Object.entries(tb.keyUsed ?? {})) keyUsedB[k] = Number((v / Math.max(rs.length, 1)).toFixed(2));
+    const per = (x: number): number => Number((x / Math.max(t.turns, 1)).toFixed(3));
+    byArchetypeB[arch] = {
+      games: rs.length,
+      winRateA: w.rate,
+      ci95: [w.lo, w.hi],
+      field: per(t.field),
+      field4: per(t.field4),
+      lowBp: per(t.lowBp),
+      lv2: per(t.lv2),
+      keyUsedB,
+    };
   }
   const side = (pick: (r: FixedEvalRecord) => SideRecord) => {
     const t: BlunderTally = { decisions: 0, blunders: zero(), suspects: zero() };
@@ -188,6 +244,7 @@ export function summarize(records: readonly FixedEvalRecord[]): Summary {
     winRateA: ci.rate,
     ci95: [ci.lo, ci.hi],
     byMatchup,
+    byArchetypeB,
     blundersPer100: { a: per100(A.t), b: per100(B.t) },
     perGameA: { blunders: perGame(A.t.blunders), suspects: perGame(A.t.suspects), guardFixed: perGame(A.fixed) },
     perGameB: { blunders: perGame(B.t.blunders), suspects: perGame(B.t.suspects) },
@@ -199,6 +256,20 @@ function printSummary(s: Summary): void {
   log(`  A の勝率 ${pct(s.winRateA)}（95% 信頼区間 ${pct(s.ci95[0])}〜${pct(s.ci95[1])}）`);
   for (const [m, v] of Object.entries(s.byMatchup)) {
     log(`  ${m}: ${pct(v.winRateA)}（${pct(v.ci95[0])}〜${pct(v.ci95[1])}、${v.games} 試合）`);
+  }
+  if (Object.keys(s.byArchetypeB).length > 1 || !s.byArchetypeB.other) {
+    log('  B の主軸ごと（A の勝率 / A のターン終了時: 平均ユニット数・4 体以上の割合・BP3000 以下・Lv2 以上）:');
+    for (const [arch, v] of Object.entries(s.byArchetypeB)) {
+      log(
+        `    ${arch}: ${pct(v.winRateA)}（${pct(v.ci95[0])}〜${pct(v.ci95[1])}、${v.games} 試合）` +
+          ` / ${v.field} 体・4 体以上 ${pct(v.field4)}・BP3000 以下 ${v.lowBp}・Lv2 以上 ${v.lv2}` +
+          (Object.keys(v.keyUsedB).length
+            ? ` / B のキーカード使用（1 試合あたり）${Object.entries(v.keyUsedB)
+                .map(([k, n]) => `${k} ${n}`)
+                .join('、')}`
+            : '')
+      );
+    }
   }
   log(`  明らかな悪手（100 判断あたり）: A ${s.blundersPer100.a} / B ${s.blundersPer100.b}`);
   const line = (c: BlunderCounts): string =>
@@ -241,6 +312,18 @@ const parseCli = () =>
       decks: { type: 'string', default: process.env.ML_DECKS },
       potential: { type: 'string' },
       samples: { type: 'string', default: '4' },
+      'search-candidates': { type: 'string', default: '4' },
+      'search-samples': { type: 'string', default: '4' },
+      'search-prob': { type: 'string', default: '0.2' },
+      'search-margin': { type: 'string', default: '0.25' },
+      'search-horizon': { type: 'string' },
+      // draw: 読みの点を「打ち切り試合で引いた枚数 − 上限で引けなかった回数」にする（search.ts の objective）
+      'search-objective': { type: 'string', default: 'win' },
+      'search-min-z': { type: 'string' },
+      /** model+search の打ち切り試合で、自分の席を打つルーチン（例 routine-chinju） */
+      'search-rollout': { type: 'string' },
+      'search-draw-until-turn': { type: 'string' },
+      'search-draw-min-life': { type: 'string' },
       summary: { type: 'string' },
       vs: { type: 'string' },
     },
@@ -281,6 +364,12 @@ async function run(args: Cli): Promise<void> {
     if (!r) throw new Error(`unknown agent: ${spec.base}`);
     return r.make(true);
   };
+  const rolloutSelf = (spec: AgentSpec): Agent => {
+    if (spec.base !== 'model') return baseAgent(spec);
+    const r = findRoutine(args['search-rollout'] ?? '');
+    if (!r) throw new Error('model+search には --search-rollout <ルーチン名> が要る');
+    return r.make(true);
+  };
   // デッキの指定ごとに候補を先に読んでおく（名前の誤り・ファイルが無いことをここで止める）
   const candidates = new Map<string, DeckList[]>();
   for (const name of new Set(matchups.flatMap(m => [m.a, m.b]))) {
@@ -298,6 +387,7 @@ async function run(args: Cli): Promise<void> {
       `（担当 ${shardI}/${shardN}、seed ${ENV.seed}）`
   );
   const records: FixedEvalRecord[] = [];
+  const searchAgents: SearchAgent[] = [];
   for (let mi = 0; mi < matchups.length; mi++) {
     const mu = matchups[mi];
     if (!mu) continue;
@@ -307,17 +397,39 @@ async function run(args: Cli): Promise<void> {
       const deckA = pickDeck(mu.a, seed);
       const deckB = mu.b === MIRROR_DECK ? deckA : pickDeck(mu.b, seed + 1);
       for (const seatA of [0, 1]) {
-        const room = new HeadlessRoom('fixed-eval');
+        // エンジンの乱数は試合（Core）ごと。試合条件のシードから決める
+        const room = new HeadlessRoom('fixed-eval', { seed: `fixed-${seed}` });
         const recorder = specA.eval || specB.eval ? new WindowRecorder(room) : undefined;
-        const build = (spec: AgentSpec): { audit: AuditAgent; guard?: GuardAgent } => {
+        const build = (spec: AgentSpec, other: AgentSpec): { audit: AuditAgent; guard?: GuardAgent; probe: TurnEndProbe } => {
           let ag = baseAgent(spec);
+          if (spec.search) {
+            const search = new SearchAgent(
+              ag,
+              {
+                candidates: Number(args['search-candidates']),
+                samples: Number(args['search-samples']),
+                prob: Number(args['search-prob']),
+                margin: Number(args['search-margin']),
+                horizon: args['search-horizon'] ? Number(args['search-horizon']) : undefined,
+                objective: args['search-objective'] === 'draw' ? 'draw' : 'win',
+                minZ: args['search-min-z'] ? Number(args['search-min-z']) : undefined,
+                drawUntilTurn: args['search-draw-until-turn'] ? Number(args['search-draw-until-turn']) : undefined,
+                drawMinLife: args['search-draw-min-life'] ? Number(args['search-draw-min-life']) : undefined,
+                rollout: { self: () => rolloutSelf(spec), opp: () => baseAgent(other) },
+              },
+              seed
+            );
+            searchAgents.push(search);
+            ag = search;
+          }
           if (spec.eval && potential) ag = new EvaluatorAgent(ag, () => recorder, { potential, samples: Number(args.samples) });
           const guard = spec.guard ? new GuardAgent(ag) : undefined;
-          return { audit: new AuditAgent(guard ?? ag), guard };
+          const audit = new AuditAgent(guard ?? ag);
+          return { audit, guard, probe: new TurnEndProbe(audit) };
         };
-        const A = build(specA);
-        const B = build(specB);
-        const agents: [Agent, Agent] = seatA === 0 ? [A.audit, B.audit] : [B.audit, A.audit];
+        const A = build(specA, specB);
+        const B = build(specB, specA);
+        const agents: [Agent, Agent] = seatA === 0 ? [A.probe, B.probe] : [B.probe, A.probe];
         const decks: [DeckList, DeckList] = seatA === 0 ? [deckA, deckB] : [deckB, deckA];
         Math.random = mulberry32(seed);
         const rec = await runGame(decks, agents, { room, stallTimeoutMs: specA.eval || specB.eval ? 300_000 : 60_000 });
@@ -339,6 +451,8 @@ async function run(args: Cli): Promise<void> {
             blunders: A.audit.tally.blunders,
             suspects: A.audit.tally.suspects,
             guardFixed: A.guard?.stats.fixed,
+            archetype: archetypeLabel(deckA),
+            turnEnd: A.probe.stats,
           },
           b: {
             agent: args.b,
@@ -347,10 +461,28 @@ async function run(args: Cli): Promise<void> {
             blunders: B.audit.tally.blunders,
             suspects: B.audit.tally.suspects,
             guardFixed: B.guard?.stats.fixed,
+            archetype: archetypeLabel(deckB),
+            turnEnd: B.probe.stats,
           },
         };
         records.push(r);
         if (out) appendFileSync(out, JSON.stringify(r) + '\n');
+        if (searchAgents.length) {
+          const st = searchAgents.reduce(
+            (a, x) => ({
+              searched: a.searched + x.stats.searched,
+              overridden: a.overridden + x.stats.overridden,
+              rollouts: a.rollouts + x.stats.rollouts,
+              failed: a.failed + x.stats.failed,
+              ms: a.ms + x.stats.ms,
+            }),
+            { searched: 0, overridden: 0, rollouts: 0, failed: 0, ms: 0 }
+          );
+          log(
+            `[search] ${r.key} ${r.won ? '勝ち' : '負け'}: 読んだ判断 ${st.searched}、替えた ${st.overridden}、` +
+              `打ち切り試合 ${st.rollouts}（失敗 ${st.failed}）、${(st.ms / 1000).toFixed(0)} 秒`
+          );
+        }
       }
       if (records.length % 20 === 0) {
         const s = summarize(records);

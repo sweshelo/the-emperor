@@ -1,0 +1,5 @@
+# web.Dockerfile 用（ビルドコンテキストは the-magician）
+**/node_modules
+**/.git
+.next
+.env*

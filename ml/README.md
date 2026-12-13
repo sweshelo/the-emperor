@@ -37,6 +37,10 @@ ml/.venv-cuda/Scripts/python -m pip install numpy torch --index-url https://down
 `bun run ml:setup` は仮想環境 `ml/.venv` に CPU 版 PyTorch を入れます（Ubuntu 23.04 以降はシステムの pip に直接入れられないため）。
 以下の `python3` は `ml/.venv/bin/python`（Windows は `ml/.venv-cuda/Scripts/python` など）に読み替えてください。
 
+協力者の PC（Windows + Docker Desktop）で学習を回し、その PC で学習中のモデルと対戦する仕組みは [docker/README.md](docker/README.md)。
+
+人との対戦（手元のサーバを公開）から人の手（BC）と AI の勝ち筋（PPO）を学び、チャット欄の 👍/👎・コメントで悪手を除く・Claude に分析させる仕組みは [docs/live-learning.md](docs/live-learning.md)。
+
 ## よく使うコマンド（ml/scripts/）
 
 下のスクリプトは仮想環境の Python（`ml/.venv-cuda` があればそちら、無ければ `ml/.venv`）を自動で使います。
@@ -99,15 +103,15 @@ python3 ml/python/bc.py --rounds 40 --workers 12 --games 8 --out ml/runs/bc-rg
 # 続けて PPO（幅・層数はチェックポイントから読む。--lr と --entropy-coef（既定 0.01）は再開時にも反映される）
 python3 ml/python/train.py --resume ml/runs/bc-rg/latest.pt --model-decks red,green --out ml/runs/ppo-rg ...
 # 汎用ルーチンの手本も混ぜる（`ルーチン@デッキ`。規定のデッキに近いものを外して split-decks.ts で手本用・評価用に分けたプール。docs/generic-routine.md）
-ML_DECKS=ml/data/decks-2-holdout.json python3 ml/python/bc.py --pilots routine-generic@decks-2-train,routine,routine-green,routine-hitomi,routine-blue \
+ML_DECKS=decks-2-holdout python3 ml/python/bc.py --pilots routine-generic@decks-2-train,routine,routine-green,routine-hitomi,routine-blue \
   --eval-opponents routine:red,routine-green:green,routine-hitomi:hitomi,routine-blue:blue,greedy,routine-generic@decks-2-holdout --out ml/runs/bc-generic-v2
 # 学習デッキを規定の 4 つから広げる（--model-decks / --pilots / --matchups 共通のデッキの指定）
-#   - 規定のデッキ（red など）、pool（ML_DECKS）、ml/data/<名前>.json のプール（試合ごとに抽選）、<プール>/<デッキ名>
+#   - 規定のデッキ（red など）、pool（ML_DECKS）、台帳のセットか ml/data/<名前>.json のプール（試合ごとに抽選）、<プール>/<デッキ名>
 #   - 末尾の *N で重み（例 decks-2-train*4 は、規定のデッキ 1 つの 4 倍の頻度でプールから引く）
 #   - 相手のデッキを mirror にすると、その試合のモデルと同じデッキ（例 routine-generic@mirror。fixed-eval.ts は decks-2-holdout:mirror）
-ML_DECKS=ml/data/decks-2-holdout.json python3 ml/python/bc.py --pilots routine-generic@decks-2-train*4,routine-generic@mirror*2,routine,routine-green,routine-hitomi,routine-blue \
+ML_DECKS=decks-2-holdout python3 ml/python/bc.py --pilots routine-generic@decks-2-train*4,routine-generic@mirror*2,routine,routine-green,routine-hitomi,routine-blue \
   --eval-opponents routine:red,routine-green:green,routine-hitomi:hitomi,routine-blue:blue,routine-generic@mirror:decks-2-holdout --out ml/runs/bc-multi
-ML_DECKS=ml/data/decks-2-holdout.json python3 ml/python/train.py --resume ml/runs/bc-multi/latest.pt --out ml/runs/ppo-multi \
+ML_DECKS=decks-2-holdout python3 ml/python/train.py --resume ml/runs/bc-multi/latest.pt --out ml/runs/ppo-multi \
   --model-decks red,green,hitomi,blue,decks-2-train*4 --opponent mix \
   --mix self,routine-generic@mirror,routine,routine-green,routine-hitomi,routine-blue,routine-generic@mirror \
   --eval-opponents routine:red,routine-green:green,routine-hitomi:hitomi,routine-blue:blue,routine-generic@mirror:decks-2-holdout
@@ -150,7 +154,7 @@ python3 ml/python/analyze.py --ckpt ml/runs/exp1/latest.pt --games 4 --opponent 
 | `src/routine-common.ts` | ルーチンのデッキに依らない部分（ブロック・アタック・リーサルの判断、ユニットを出す前のトリガーのセットと手札の空き、ダメージが通らない相手・ウィルスを対象にしない）。赤単・緑単・ヒトミデメテルから使う。説明は [docs/routine-common.md](docs/routine-common.md) |
 | `src/routine-bench.ts` | ルーチンと greedy を、デッキを固定したまま席を入れ替えて対戦させ、勝率を測る |
 | `src/worker.ts` | Python と JSONL で通信する自己対戦ワーカー。複数試合の推論要求をまとめてバッチ送信。`demo` コマンドでルーチン同士の手本を返す |
-| `src/named-decks.ts` | 名前で指定できる規定のデッキと、それを回すルーチンの対応。**新しい色のデッキとルーチンはここに足す**。パイロットは `ルーチン名[-strict][@デッキ]` で指定でき（`routine-generic@decks-2` など）、デッキは規定のデッキ・`pool`・`ml/data/<名前>.json` のプール |
+| `src/named-decks.ts` | 名前で指定できる規定のデッキと、それを回すルーチンの対応。**新しい色のルーチンはここに足す**（デッキの中身は台帳 `decks/named.jsonl`）。パイロットは `ルーチン名[-strict][@デッキ]` で指定でき（`routine-generic@decks-2` など）、デッキは規定のデッキ・`pool`・台帳のセット・`ml/data/<名前>.json` のプール |
 | `src/demo.ts` | `RecordingAgent`：ルーチンの判断を、モデルと同じ観測・候補の並びで記録する（モデルにない discard は除く） |
 | `python/bc.py` | 模倣学習。ルーチン同士の手本を集めながら方策・価値・補助課題を学習する |
 | `python/eval_suite.py` / `python/coj_ml/evalsuite.py` | 規定のデッキでルーチンと戦わせた対戦表（勝率と 95% 信頼区間） |
@@ -163,6 +167,9 @@ python3 ml/python/analyze.py --ckpt ml/runs/exp1/latest.pt --games 4 --opponent 
 | `src/live/tracker.ts` | Sync をまたいで判明情報・履歴を積み上げる記録係（対戦用） |
 | `src/live/player.ts` / `main.ts` | 対戦サーバに 1 プレイヤーとして接続し、メッセージに応じて判断・行動を送る |
 | `python/play_live.py` | チェックポイントを読み込み、`main.ts` を起動して推論を返す（対戦の入口） |
+| `src/live-dataset.ts` / `python/coj_ml/livedata.py` | 実戦の記録（対戦サーバの `MATCH_RECORD_DIR`・ランクマッチ）を各プレイヤーの視点で再現し、人の手を BC の手本、AI の手を PPO の軌跡にする。チャット欄の 👎 が多い手は除外・罰（[docs/live-learning.md](docs/live-learning.md)） |
+| `src/review-report.ts` | チャット欄の 👍/👎・コメントを、盤面つきの Markdown にまとめる（Claude に読ませてルーチンを直す） |
+| `src/live/prompt-trail.ts` | 選択要求の文脈（効果元・アタッカー）の組み立て。対戦用の AI と実戦の記録の変換で共有 |
 | `src/sandbox.ts` | 盤面のスナップショットと、別の Core での再生（選択肢を全部試して比べるための土台）。`tests/replay.test.ts` で再現性を確認 |
 | `python/fit_potential.py` | 自己対戦の局面と勝敗から「有利さの式」（`src/potential.ts`）の係数をロジスティック回帰で当てはめる |
 | `src/evaluator.ts` | 判断の候補（選択肢、メインの操作のどのカードで行うか）を再生して有利さの式で採点し、一番良いものを選ぶ評価器。相手のブロック・インターセプトは 1 段読む（`eval-bench.ts --prompt-only` / `--shallow` で狭められる） |
@@ -199,6 +206,22 @@ python ml/python/eval_bench.py --ckpt ml/runs/real-decks/latest.pt --a model --a
 | `config.json` | 学習設定・入力次元・語彙・使用デッキ |
 | `vocab.json` | 語彙（カードIDの並び。`card_emb` の行と対応）。チェックポイントにも同じものが入る |
 
+## デッキの台帳
+
+デッキの中身と付帯情報（説明・狙い・コンボ・DB の ID など）は、台帳に 1 行 1 デッキ（JSONL）でまとめています（`src/deck-registry.ts`）。
+
+| ファイル | 中身 | git |
+| --- | --- | --- |
+| `decks/named.jsonl` | 規定のデッキ（red / green / hitomi / blue / chinju。セット `named`） | 管理する |
+| `data/decks.jsonl` | それ以外（`decks-2`・`decks-2-train`・`decks-2-holdout`・`new-decks`・`decks-claude`・`archetypes`）。実ユーザーのデッキを含む | しない（`ml/data` は .gitignore） |
+| `data/pool.json` | 自動生成を含む大きなプール（`import-decks.ts`。`ML_DECKS` で使う） | しない |
+
+- 1 行の項目: `key`（一意、英数字）・`name`・`aliases`（別名）・`sets`（所属するセット）・`order`（セットの中の並び）・`routine`・`description` / `plan` / `keycards` / `combo`・`source`（移した元）・`meta`・`cards`・`jokers`
+- デッキの指定（`--model-decks`・`--pilots`・`--matchups`・`ML_DECKS`・`--deck`）のプール名は、台帳のセット名（例 `routine-generic@decks-2-train`、`ML_DECKS=decks-2-holdout`）。`<セット>/<名前>` の名前は name・aliases・key のどれでもよい（`decks-2/赤単` は red）
+- 前の `ml/data/<セット>.json` を指定しても、ファイルが無ければ同じ名前のセットを読む。前のファイルは `ml/data/archive/` に置いた
+- セットを作り直す道具（`split-decks.ts`・`archetype-decks.ts`）は、`--out` にセット名を渡すと台帳を書き換える
+- 同じ中身のデッキは 1 行にまとめた（赤単 = red「赤単ラー」、怒珍・new-decks の chinju = chinju「珍獣」）。プールから引いたデッキの名前は台帳の name になる
+
 ## 実デッキからのデッキプール作成
 
 本番 Supabase の `decks` と `get_card_usage_ranking()` から、学習用デッキプールを作ります。
@@ -216,15 +239,15 @@ ML_DECKS=ml/data/pool.json python3 ml/python/train.py ...
 
 ```sh
 bun run ml/src/import-decks.ts --from ml/data/decks-2.csv --out ml/data/decks-2.json --synth 0 --use-title
-bun run ml/src/live/main.ts --deck ml/data/decks-2.json --deck-name 赤単 --policy greedy --room <ルームID>
+bun run ml/src/live/main.ts --deck decks-2 --deck-name 赤単 --policy greedy --room <ルームID>
 ```
 
 クラウドで長時間回す手順は [cloud/README.md](cloud/README.md) を参照してください。
 
-## 観測フォーマット（v2 / v3）
+## 観測フォーマット（v2 / v3。v5 は「相手デッキの推定」）
 
 `encode.ts` の `OBS_VERSION`。入力の形が変わるとチェックポイントの互換が無くなるため、
-`train.py` / `analyze.py` は次元が一致しない場合に停止します（別の `--out` で学習し直す）。
+`train.py` / `analyze.py` は次元が一致しない場合に停止します（別の `--out` で学習し直すか、`--upgrade-obs` で引き継ぐ）。
 
 | 追加 | 内容 | 狙い |
 | --- | --- | --- |
@@ -240,6 +263,37 @@ bun run ml/src/live/main.ts --deck ml/data/decks-2.json --deck-name 赤単 --pol
 
 解決中のスタックは `the-fool` の `resolveStack` が pop してから解決するため `core.stack` に残りません。
 エンジンを改変せずに文脈を取るため、`src/stack-tracker.ts` で `Stack.prototype.resolve` を包んで追跡しています。
+
+## 相手デッキの推定（観測 v5・信念トークン）
+
+相手の公開情報から主軸を推定し、それに応じた動き（ジョカが来そうなら盤面を 3 体以下に、オベロンが来そうなら BP3000 以下を残さない、など）を
+**手書きのルールではなく学習で**身につけるための仕組みです。
+
+| 追加 | 内容 |
+| --- | --- |
+| 観測 v5 | 紫ゲージ（両者）、消滅ゾーン（両者、種類ごとに集約）、相手のジョーカー。ジョーカーで公開されるのはキャラクターと要求ゲージ量だけなので、使われるまでは同じキャラ・ゲージ量の候補を全て `count = 1/候補数` で並べる（相手のジョーカーの使用は対戦サーバの Sync に含まれず対戦時に再現できないので、使われても判明扱いにしない） |
+| 補助課題（残りカード全体） | 相手の「まだ正体を知らない残りカード全体」（手札・伏せ・山札）の構成を当てる。これが主軸の推定そのもの。ログの `deck_mass` は実際に残っているカードに置いた確率の合計（1 に近いほど当てている） |
+| 信念トークン（`--belief`） | 上の予測確率でカードの表現（ID・効果構造・テキスト）を重み付け平均し、状態に足す。方策は「全体破壊のカードが残っていそう」をカードの効果として参照できる。予測は補助課題だけで学び、方策の勾配では動かさない |
+| 主軸（`src/archetypes.ts`） | 学習には使わず、相手のプールの絞り込み（`<プール>#joka`）と評価の内訳だけに使う。ジョカ・オベロン・ヘブンズドラゴン・ライブオンステージ。`#<カードID>` でも指定できる |
+| 行動の物差し（`src/threat-probe.ts`） | fixed-eval で、相手の主軸ごとに A の勝率と、ターン終了時の盤面（平均ユニット数・4 体以上の割合・BP3000 以下・Lv2 以上）を集計する。B がキーカードを実際に使えた回数（ユニットは場に出した回数、トリガー・インターセプトは発動した回数。効果の条件を満たしたかは見ない）も出すので、相手のデッキと回し方が脅威として機能しているかを確かめられる |
+
+古いチェックポイント（v4。例 ppo-v8）は、そのまま対戦・評価・再開できます（チェックポイントの版を環境変数 `ML_OBS_VERSION` でワーカーに渡し、古い形の観測を作る。
+v4 の観測がこの変更の前と同じであることは、12 試合の全観測のハッシュで確かめています）。
+新しい形に引き継ぐときは `--upgrade-obs`（と `--belief`）を付けます。足した列（紫ゲージ・ゾーンの印など）と信念トークンの重みは 0 で始まります。
+ただし新しく加わるカード（消滅ゾーン・相手のジョーカーの候補）はトークンとして Transformer に入るので、引き継いだ直後の判断も少しは変わりえます
+（盤面・手札などの既存の情報の扱いは引き継がれます）。オプティマイザの状態は作り直します。
+
+```sh
+# 1. 条件（紫ゲージ・消滅など）まで組んだデッキを台帳に登録する。合成した場合は fixed-eval のキーカード使用回数で確かめる。
+bun run ml/src/archetype-decks.ts --pool decks-2-train --min 8 --out archetypes   # 台帳のセット archetypes を書き換える
+# 2. ppo-v8 を v5 + 信念トークンで引き継ぎ、主軸のデッキを混ぜた相手で PPO
+python3 ml/python/train.py --resume ml/runs/ppo-v8/ckpt_0119.pt --upgrade-obs --belief --out ml/runs/ppo-v9 \
+  --model-decks red,green,hitomi,blue,decks-2-train*4 --opponent mix \
+  --mix self,routine-generic@mirror,routine-generic@archetypes,routine-generic@decks-2-train,self,routine-generic@archetypes,routine,routine-green
+# 3. 主軸ごとの勝率と盤面の残し方を、引き継ぐ前後で比べる
+python3 ml/python/fixed_eval.py --ckpt ml/runs/ppo-v9/latest.pt -- --a model --b routine-generic \
+  --matchups decks-2-holdout:archetypes,decks-2-holdout:decks-2-holdout --seeds 100 --out runs/eval/v9-arch.jsonl
+```
 
 ## 語彙（カードID ↔ 埋め込み）の固定
 
@@ -310,6 +364,27 @@ PowerShell では `$env:ML_DECKS="ml/data/pool.json"` を先に実行してく�
 選んだ手・評価値（V(s)、-1〜+1 の勝率見込み）・上位候補の確率がターミナルに表示されます。
 モデルを使わずに接続だけ試すときは `bun run ml/src/live/main.ts --room <ID> --policy greedy` です。
 
+### ランクマッチ（本番のマッチング）に参加させる
+
+`ml/scripts/ranked.ps1`（`ranked.sh`）は、モデルをマッチングのキューに入れ、成立した試合を行います。
+`-Games 1` で 1 試合だけ、省略（0）で止めるまで（Ctrl+C）続けます。デッキは `-Deck`（既定 `red,hitomi,green`）を試合ごとに順に使います。
+アカウントのユーザー ID（Supabase の UUID）が要ります。サーバはこの ID のプレイ可能回数を確かめ、1 試合ごとに 1 回消費します。
+接続先の既定は `wss://the-fool.fly.dev/`（`RANKED_SERVER_URL` で変更）。AI ごとに、キューに入れない・接続が切れる・試合が始まらないといった失敗が 3 回続くと止まります。
+`-Parallel N`（sh は `PARALLEL=N`）で同じアカウントの AI を N 体まで並行させます。サーバは同じアカウント同士でもマッチングさせ、
+その部屋は始まらない（同じ ID の 2 人目が「再接続」扱いになる）ため、キューで待つ AI は常に 1 体だけにしています
+（`main.ts` の `--queue-lock`。ロックは `ml/runs/live/ranked-<ID の先頭>.lock`）。試合が決まると次の AI がキューに入り、試合は並行で進みます。
+万一始まらない部屋に入っても、`--start-timeout`（既定 120 秒）で抜けます。中身は `ml/src/ranked.ts`。
+
+```powershell
+.\ml\scripts\ranked.ps1 -Id <UUID> -Games 1            # 1 試合だけ（standard）
+.\ml\scripts\ranked.ps1 -Id <UUID>                     # 止めるまで続ける
+.\ml\scripts\ranked.ps1 -Id <UUID> -Parallel 3         # 3 体まで並行
+.\ml\scripts\ranked.ps1 -Id <UUID> -Mode freedom -Deck green
+```
+
+試合ごとに、サーバとのやり取り（受け取った Sync などと、送った操作）をすべて `ml/data/ranked/<日時>-<モード>-s<枠>.jsonl` に記録します
+（1 行目は試合の情報、最後の行は結果）。人間の手を学ぶための材料です。`main.ts` の `--matching <mode>` と `--record <file>` を使っています。
+
 ### ルーチン（赤単ラー）と対戦する
 
 `--policy routine` で、規定の赤単を規定のルーチン（[docs/red-mono-routine.md](docs/red-mono-routine.md)）で回す相手が参加します。
@@ -328,7 +403,7 @@ bun run ml/src/live/main.ts --policy routine --name ルーチン --room <ルー�
 ### 汎用ルーチンと対戦する（ルーチンの改善用）
 
 `--policy routine-generic`（`routine-generic-noise`）で、汎用ルーチン（[docs/generic-routine.md](docs/generic-routine.md)）が参加します。
-デッキは `ml/data/decks-2.json` から抽選します（未実装カードを含むデッキは除く）。`--deck-name 赤単` で固定、`--deck <プール>` で別のプール、`--deck-name red` で規定のデッキ。
+デッキは台帳のセット `decks-2` から抽選します（未実装カードを含むデッキは除く）。`--deck-name 赤単` で固定、`--deck <プール>` で別のプール、`--deck-name red` で規定のデッキ。
 判断ごとに理由（どの段で選んだか）を `← ④ 展開の計画: 召喚 A → 召喚 B` のように表示し、ログを `ml/runs/live/<日時>-routine-generic.log` に保存します（`--log-file` で変更）。
 おかしな手があったら、このログの該当行を添えて直す場所を探します。
 

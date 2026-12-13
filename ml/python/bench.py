@@ -19,6 +19,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from coj_ml import checkpoint  # noqa: E402
 from coj_ml.cards import DEFAULT_CARDS, DEFAULT_EMB, load_card_tables  # noqa: E402
 from coj_ml.model import Dims, PolicyValueNet, act  # noqa: E402
 from coj_ml.ppo import PPOConfig, update  # noqa: E402
@@ -80,7 +81,7 @@ def main() -> None:
             a = ck.get("args", {})
             d, layers = a.get("d", d), a.get("layers", layers)
             state = ck["model"]
-        base = PolicyValueNet(dims, d=d, layers=layers, text_dim=text_dim, id_dropout=0.15)
+        base = PolicyValueNet(dims, d=d, layers=layers, text_dim=text_dim, id_dropout=0.15, belief=state is None or checkpoint.has_belief(state))
         if state is not None:
             base.load_state_dict(state)
         base.set_card_tables(struct, text)

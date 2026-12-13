@@ -4,12 +4,15 @@
  */
 import type { Core } from '@/package/core/index';
 import type { Player } from '@/package/core/class/Player';
-import { Evolve, Unit } from '@/package/core/class/card';
+import { Evolve, Unit, type Card } from '@/package/core/class/card';
 import { Joker } from '@/package/core/class/card/Joker';
 import type { Message } from '@/submodule/suit/types/message/message';
 import type { Payload } from '@/submodule/suit/types/message/payload';
 import { JOKER_GAUGE_AMOUNT } from '@/submodule/suit/constant/joker';
 import type { CandidateSpec } from './encode';
+
+/** 診断用: ML_NO_WITHDRAW=1 で撤退を合法手から外す（撤退の癖が負けの原因かを確かめる） */
+const NO_WITHDRAW = process.env.ML_NO_WITHDRAW === '1';
 
 export interface MainAction {
   spec: CandidateSpec;
@@ -58,8 +61,21 @@ function canJoker(core: Core, player: Player, joker: Joker): boolean {
 }
 
 export interface EnumerateOptions {
-  /** 手札を捨てる候補も出す（ルール型の相手用。モデルの観測には含めない） */
-  discard?: boolean;
+  /** 手札を捨てる候補も出す。true: 手札の全部（ルール型）、'valuable': 捨てる価値のあるカードだけ（モデル） */
+  discard?: boolean | 'valuable';
+}
+
+const GARP = '2-3-230';
+
+/**
+ * 捨てる価値のある手札（ユーザー: バリューがある時だけ）。
+ * - インターセプト: 手札のガープで、捨札から Lv+2 でトリガーゾーンへ拾い直せる（Lv3 のキングオブキングスなど）
+ * ユニットは出さない（ユーザー: 捨てるくらいなら軽減に回したほうがよい。軽減でも捨札に行くので、至上のコレクターの種族も足せる）
+ */
+export function valuableDiscards(player: Player): Card[] {
+  const garp = player.hand.some(c => c.catalog.id === GARP);
+  if (!garp) return [];
+  return player.hand.filter(c => !(c instanceof Joker) && c.catalog.type === 'intercept');
 }
 
 export function enumerateMainActions(core: Core, player: Player, opts: EnumerateOptions = {}): MainAction[] {
@@ -141,7 +157,7 @@ export function enumerateMainActions(core: Core, player: Player, opts: Enumerate
       });
     }
     const isVirus = unit.catalog.species?.includes('ウィルス') ?? false;
-    if (!unit.hasKeyword('撤退禁止') && !isVirus) {
+    if (!unit.hasKeyword('撤退禁止') && !isVirus && !NO_WITHDRAW) {
       actions.push({
         spec: { kind: 'withdraw', card: unit },
         message: toMessage({ type: 'Withdrawal', player: pid, target: unit }),
@@ -163,7 +179,8 @@ export function enumerateMainActions(core: Core, player: Player, opts: Enumerate
 
   // 手札を捨てる（ジョーカー以外）
   if (opts.discard) {
-    for (const card of player.hand) {
+    const pool = opts.discard === 'valuable' ? valuableDiscards(player) : player.hand;
+    for (const card of pool) {
       if (card instanceof Joker) continue;
       actions.push({
         spec: { kind: 'discard', card },

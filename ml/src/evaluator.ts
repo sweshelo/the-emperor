@@ -156,7 +156,8 @@ async function scoreTrial(
   lookahead: boolean
 ): Promise<number | undefined> {
   Math.random = mulberry32(seed);
-  const room = restore(det);
+  // エンジンの乱数は試合ごと（Core ごと）なので、試すたびに同じシードで作り直す
+  const room = restore(det, `eval-${seed}`);
   const r = await replay(room, trial.messages, trial.answers, { timeoutMs: opts.timeoutMs ?? 3000, onExtraPrompt: defaultAnswer });
   if (!r.ok) return undefined;
   const winScore = opts.winScore ?? 20;
@@ -282,7 +283,7 @@ export const emptyStats = (): EvaluatorStats => ({
 /** メインの操作のうち、同じ種類の中でどのカードで行うかを比べるもの（ターン終了・トリガーセットは比べない） */
 const MAIN_KINDS = new Set(['drive', 'evolve', 'override', 'attack', 'boot', 'joker', 'withdraw']);
 
-const sameSpec = (a: CandidateSpec, b: CandidateSpec): boolean =>
+export const sameSpec = (a: CandidateSpec, b: CandidateSpec): boolean =>
   a.kind === b.kind && a.card?.id === b.card?.id && a.card2?.id === b.card2?.id && a.optionIndex === b.optionIndex;
 
 /** 点数が最も高い候補（元の選択より良くなければ undefined。差なしは tie） */
@@ -305,6 +306,7 @@ function pickBest(scores: readonly number[], baseIndex: number): { best?: number
 export class EvaluatorAgent implements Agent {
   readonly name: string;
   readonly record: boolean;
+  readonly wantsDiscard?: boolean | 'valuable';
   readonly stats: EvaluatorStats = emptyStats();
   private seed = 1;
 
@@ -315,6 +317,7 @@ export class EvaluatorAgent implements Agent {
   ) {
     this.name = `${base.name}+eval`;
     this.record = base.record;
+    this.wantsDiscard = base.wantsDiscard;
   }
 
   async decide(req: DecisionRequest): Promise<DecisionResult> {

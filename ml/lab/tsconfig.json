@@ -1,0 +1,8 @@
+{
+  // 画面（ブラウザ）側だけ。サーバ側（*.ts）は ml/tsconfig.json で検査する
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ESNext", "DOM", "DOM.Iterable"]
+  },
+  "include": ["*.tsx"]
+}

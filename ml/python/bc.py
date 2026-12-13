@@ -36,11 +36,13 @@ import torch.nn.functional as F
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from coj_ml import checkpoint, evalsuite  # noqa: E402
+from coj_ml.aux_labels import deck_loss, hidden_loss, pad_ids  # noqa: E402
 from coj_ml.cards import DEFAULT_CARDS, DEFAULT_EMB, load_card_tables  # noqa: E402
 from coj_ml.evalsuite import EvalSpec  # noqa: E402
 from coj_ml.model import Dims, PolicyValueNet, act, collate, model_device  # noqa: E402
 from coj_ml.selfplay import JSON_BACKEND, Episode, Worker, collect_demos, respawn  # noqa: E402
 from train import resolve_device  # noqa: E402
+from coj_ml import livedata  # noqa: E402
 
 
 def compact(obs: dict[str, Any]) -> dict[str, Any]:
@@ -61,48 +63,42 @@ def compact(obs: dict[str, Any]) -> dict[str, Any]:
 
 
 class Sample:
-    __slots__ = ("obs", "a", "z", "aux")
+    __slots__ = ("obs", "a", "z", "aux", "aux_deck")
 
-    def __init__(self, obs: dict[str, Any], a: int, z: float, aux: list[int]):
+    def __init__(self, obs: dict[str, Any], a: int, z: float, aux: list[int], aux_deck: np.ndarray):
         self.obs = obs
         self.a = a
         self.z = z
         self.aux = aux
+        self.aux_deck = aux_deck
 
 
 def to_samples(episodes: list[Episode]) -> list[Sample]:
-    return [Sample(compact(s.obs), s.a, ep.reward, s.aux) for ep in episodes for s in ep.steps]
+    return [Sample(compact(s.obs), s.a, ep.reward, s.aux, np.asarray(s.aux_deck, dtype=np.int16)) for ep in episodes for s in ep.steps]
 
 
-def losses(model: PolicyValueNet, batch: list[Sample], value_coef: float, aux_coef: float) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+def losses(
+    model: PolicyValueNet, batch: list[Sample], value_coef: float, aux_coef: float, deck_coef: float = 0.1
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     dev = model_device(model)
     b = collate([s.obs for s in batch], dev)
-    logits, value, hidden = model.forward_all(b)
+    logits, value, hidden, deck = model.forward_all(b)
     a = torch.tensor([s.a for s in batch], device=dev)
     z = torch.tensor([s.z for s in batch], device=dev, dtype=value.dtype)
     pl = F.cross_entropy(logits, a)
     vl = F.mse_loss(value, z)
-    # 補助課題: 相手の非公開カードの多ラベル分類（ppo.update と同じ）
-    K = max(1, max(len(s.aux) for s in batch))
-    aux_np = np.full((len(batch), K), -1, dtype=np.int64)
-    for i, s in enumerate(batch):
-        if s.aux:
-            aux_np[i, : len(s.aux)] = s.aux
-    ai = torch.from_numpy(aux_np).to(dev)
-    has = ai[:, 0] >= 0
-    if bool(has.any()):
-        ai = ai[has]
-        h = hidden[has]
-        target = torch.zeros(h.size(0), model.dims.vocab, device=dev, dtype=h.dtype)
-        target.scatter_add_(1, ai.clamp(min=0), (ai >= 0).to(h.dtype)).clamp_(max=1.0)
-        al = F.binary_cross_entropy_with_logits(h, target)
-    else:
-        al = torch.zeros((), device=dev)
-    loss = pl + value_coef * vl + aux_coef * al
+    # 補助課題: 相手の非公開カードの多ラベル分類と、残りカード全体の構成（ppo.update と同じ）
+    al, _ = hidden_loss(hidden, pad_ids([s.aux for s in batch], dev))
+    dl, dmass = deck_loss(deck, pad_ids([s.aux_deck for s in batch], dev))
+    loss = pl + value_coef * vl + aux_coef * al + deck_coef * dl
     with torch.no_grad():
         acc = (logits.argmax(-1) == a).float().mean()
         vsign = ((value > 0) == (z > 0)).float()[z != 0].mean() if bool((z != 0).any()) else torch.zeros((), device=dev)
-    return loss, {"policy_ce": pl.detach(), "acc": acc, "value_mse": vl.detach(), "value_sign": vsign, "aux": al.detach()}
+    stats = {"policy_ce": pl.detach(), "acc": acc, "value_mse": vl.detach(), "value_sign": vsign, "aux": al.detach()}
+    if deck is not None:
+        stats["deck_ce"] = dl.detach()
+        stats["deck_mass"] = dmass
+    return loss, stats
 
 
 def mean_stats(acc: list[dict[str, torch.Tensor]], weights: list[int]) -> dict[str, float]:
@@ -113,13 +109,15 @@ def mean_stats(acc: list[dict[str, torch.Tensor]], weights: list[int]) -> dict[s
 
 
 @torch.no_grad()
-def validate(model: PolicyValueNet, samples: list[Sample], batch_size: int, value_coef: float, aux_coef: float) -> dict[str, float]:
+def validate(
+    model: PolicyValueNet, samples: list[Sample], batch_size: int, value_coef: float, aux_coef: float, deck_coef: float = 0.1
+) -> dict[str, float]:
     model.eval()
     acc: list[dict[str, torch.Tensor]] = []
     ws: list[int] = []
     for i in range(0, len(samples), batch_size):
         batch = samples[i : i + batch_size]
-        _, st = losses(model, batch, value_coef, aux_coef)
+        _, st = losses(model, batch, value_coef, aux_coef, deck_coef)
         acc.append(st)
         ws.append(len(batch))
     return mean_stats(acc, ws)
@@ -135,7 +133,7 @@ def train_epochs(
         perm = np.random.permutation(len(buffer))
         for i in range(0, len(perm), args.batch_size):
             batch = [buffer[j] for j in perm[i : i + args.batch_size]]
-            loss, st = losses(model, batch, args.value_coef, args.aux_coef)
+            loss, st = losses(model, batch, args.value_coef, args.aux_coef, args.deck_coef)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
@@ -167,6 +165,7 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--value-coef", type=float, default=0.5)
     ap.add_argument("--aux-coef", type=float, default=0.2)
+    ap.add_argument("--deck-coef", type=float, default=0.1, help="補助課題（相手の残りカード全体の構成の予測）の重み。--belief のモデルだけ")
     ap.add_argument("--max-grad-norm", type=float, default=1.0)
     ap.add_argument("--eval-every", type=int, default=5)
     ap.add_argument("--eval-games", type=int, default=10, help="評価 1 種類・1 ワーカーあたりの試合数")
@@ -178,9 +177,18 @@ def main() -> None:
     ap.add_argument("--resume", default=None, help="模倣学習の続きから（bc.py の latest.pt）")
     ap.add_argument("--hours", type=float, default=0, help="この時間を超えたら終了する。0 は無制限")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--worker-salt", type=int, help="比較実験用に対局ワーカーの乱数系列を固定")
+    ap.add_argument("--reset-optimizer", action="store_true", help="再開時に Adam の状態を初期化")
     ap.add_argument("--d", type=int, default=None, help="モデルの幅。新規は 128（train.py と同じ）。再開時はチェックポイントの値")
     ap.add_argument("--layers", type=int, default=None, help="Transformer の層数。新規は 4。再開時はチェックポイントの値")
     ap.add_argument("--id-dropout", type=float, default=0.15)
+    ap.add_argument(
+        "--belief",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="信念トークン（相手の残りカード全体の予測を判断に使う）。新規は有効、再開時はチェックポイントに合わせる",
+    )
+    ap.add_argument("--upgrade-obs", action="store_true", help="古い観測フォーマットのチェックポイントを現在のフォーマットで引き継ぐ（train.py と同じ）")
     ap.add_argument("--cards", default=str(DEFAULT_CARDS))
     ap.add_argument("--card-emb", default=str(DEFAULT_EMB))
     ap.add_argument("--no-text", action="store_true")
@@ -190,6 +198,16 @@ def main() -> None:
         action="store_true",
         help="学習中に次のラウンドの手本を作らない（既定は作る。CPU の試合と GPU の学習を同時に進める）",
     )
+    ap.add_argument(
+        "--live-data",
+        default="",
+        help="実戦の記録（カンマ区切りのファイル・ディレクトリ。対戦サーバの MATCH_RECORD_DIR）。人の手を手本に混ぜる。"
+        " チャット欄で 👎 が多かった手は手本にしない",
+    )
+    ap.add_argument("--live-weight", type=int, default=2, help="人の手本を 1 ラウンドに何回ずつ学習するか（ルーチンの手本は 1 回）")
+    ap.add_argument("--live-every", type=int, default=5, help="このラウンドごとに新しい記録を探す")
+    ap.add_argument("--live-only-wins", action="store_true", help="勝った側の人の手だけを手本にする")
+    ap.add_argument("--live-keep-bad", action="store_true", help="👎 が多かった手も手本にする（比較用）")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -203,8 +221,10 @@ def main() -> None:
 
     ck = checkpoint.load(args.resume) if args.resume else None
     env = checkpoint.vocab_env(ck, out)
+    if args.upgrade_obs:
+        env.pop("ML_OBS_VERSION", None)
     os.environ.update(env)
-    salt = int(time.time()) % 100000
+    salt = args.worker_salt if args.worker_salt is not None else int(time.time()) % 100000
     def worker_seed(i: int, gen: int = 0) -> int:
         return args.seed * 1000 + salt * 100 + i + 1 + gen * 1_000_003
 
@@ -231,8 +251,8 @@ def main() -> None:
             EvalSpec(p, d if d in w0.named_decks else None) for p in eval_pilots for d in [evalsuite.pilot_deck(p, routines)]
         ]
         evalsuite.validate(specs, w0)
-        if ck and ck.get("dims") != w0.dims:
-            raise SystemExit(f"チェックポイントの入力次元が現在の観測と一致しません（{ck.get('dims')} != {w0.dims}）")
+        if ck and ck.get("dims") != w0.dims and not args.upgrade_obs:
+            raise SystemExit(f"チェックポイントの入力次元が現在の観測と一致しません（{ck.get('dims')} != {w0.dims}）。引き継ぐなら --upgrade-obs")
 
         struct, text, card_meta = load_card_tables(w0.dims, Path(args.cards), None if args.no_text else Path(args.card_emb))
         text_dim = 0 if text is None else int(text.shape[1])
@@ -241,16 +261,29 @@ def main() -> None:
             args.d = ck_args.get("d", 64) if ck else 128
         if args.layers is None:
             args.layers = ck_args.get("layers", 2) if ck else 4
-        model = PolicyValueNet(Dims.from_json(w0.dims), d=args.d, layers=args.layers, text_dim=text_dim, id_dropout=args.id_dropout)
+        if args.belief is None:
+            args.belief = checkpoint.has_belief(ck["model"]) if ck else True
+        model = PolicyValueNet(
+            Dims.from_json(w0.dims), d=args.d, layers=args.layers, text_dim=text_dim, id_dropout=args.id_dropout, belief=args.belief
+        )
         model.set_card_tables(struct, text)
+        same_shape = not ck or (ck.get("dims") == w0.dims and checkpoint.has_belief(ck["model"]) == args.belief)
+        if ck:
+            if same_shape:
+                model.load_state_dict(ck["model"])
+            else:
+                for note in checkpoint.transfer(model, ck, w0.dims, w0.layout):
+                    print(f"[transfer] {note}", flush=True)
+            model.set_card_tables(struct, text)
         model.to(dev)
         opt = torch.optim.Adam(model.parameters(), lr=args.lr)
         start = 0
         demo_games = 0
         if ck:
-            model.load_state_dict(ck["model"])
-            model.set_card_tables(struct, text)
-            opt.load_state_dict(ck["opt"])
+            if same_shape and not args.reset_optimizer:
+                opt.load_state_dict(ck["opt"])
+        print(f"worker salt={salt} Adam states={len(opt.state)}", flush=True)
+        if ck:
             for group in opt.param_groups:
                 group["lr"] = args.lr
             start = ck.get("bc_round", -1) + 1
@@ -286,6 +319,24 @@ def main() -> None:
 
         end = start + args.rounds
         buffer: deque[Sample] = deque(maxlen=args.buffer)
+        # 人の手本（実戦の記録から。バッファとは別に持ち、捨てない）
+        live_paths = [p.strip() for p in args.live_data.split(",") if p.strip()]
+        live_seen: set[str] = set()
+        live_samples: list[Sample] = []
+
+        def load_live() -> dict[str, Any]:
+            new_files = livedata.settled_files(live_paths, live_seen)
+            if not new_files:
+                return {}
+            eps, summary = livedata.convert(new_files, env, side="human")
+            live_seen.update(new_files)
+            rows, st = livedata.bc_samples(eps, only_wins=args.live_only_wins, keep_bad=args.live_keep_bad)
+            live_samples.extend(Sample(compact(o), a, z, [], np.zeros(0, dtype=np.int16)) for o, a, z in rows)
+            st["files"] = len(new_files)
+            st["unmatched"] = summary.get("stats", {}).get("unmatched", 0)
+            print(f"live: 記録 {len(new_files)} から人の手本 {st['samples']}（👎 で除外 {st['bad_skipped']}）、合計 {len(live_samples)}", flush=True)
+            return st
+
         for rnd in range(start, end):
             if time.time() > deadline:
                 print("time budget reached", flush=True)
@@ -302,10 +353,13 @@ def main() -> None:
             errors = sum(1 for r in results if r.get("error"))
             skipped = {k: sum(r["stats"][k] for r in results) for k in ("recorded", "skippedDiscard", "skippedSingle")}
             demo_games += len(results) - errors
-            held_out = validate(model, new, args.batch_size, args.value_coef, args.aux_coef) if new else {}
+            held_out = validate(model, new, args.batch_size, args.value_coef, args.aux_coef, args.deck_coef) if new else {}
             buffer.extend(new)
+            live_stats = load_live() if live_paths and args.live_every > 0 and (rnd - start) % args.live_every == 0 else {}
+            held_live = validate(model, live_samples, args.batch_size, args.value_coef, args.aux_coef, args.deck_coef) if live_samples else {}
             t1 = time.time()
-            train_stats = train_epochs(model, opt, list(buffer), args) if buffer else {}
+            train_set = list(buffer) + live_samples * max(0, args.live_weight)
+            train_stats = train_epochs(model, opt, train_set, args) if train_set else {}
             t_train = time.time() - t1
             rec: dict[str, Any] = {
                 "round": rnd,
@@ -316,6 +370,7 @@ def main() -> None:
                 "buffer": len(buffer),
                 "record": skipped,
                 "held_out": held_out,
+                **({"live": {**live_stats, "total": len(live_samples), "fit": held_live}} if live_samples else {}),
                 "train": train_stats,
                 "time": {"demo": round(t_demo, 1), "wait": round(t_wait, 1), "train": round(t_train, 1)},
             }
@@ -323,7 +378,9 @@ def main() -> None:
                 f"[bc {rnd:4d}] games={len(results)} err={errors} samples={len(new)} buffer={len(buffer)} "
                 f"held-out acc={held_out.get('acc', 0):.3f} ce={held_out.get('policy_ce', 0):.3f} "
                 f"vmse={held_out.get('value_mse', 0):.3f} vsign={held_out.get('value_sign', 0):.3f} "
-                f"| train acc={train_stats.get('acc', 0):.3f} demo={t_demo:.0f}s wait={t_wait:.0f}s train={t_train:.0f}s"
+                + (f"deck_mass={held_out.get('deck_mass', 0):.3f} " if "deck_mass" in held_out else "")
+                + (f"human acc={held_live.get('acc', 0):.3f}({len(live_samples)}) " if live_samples else "")
+                + f"| train acc={train_stats.get('acc', 0):.3f} demo={t_demo:.0f}s wait={t_wait:.0f}s train={t_train:.0f}s"
             )
             if will_eval:
                 if infer_model is not model:
@@ -349,7 +406,10 @@ def main() -> None:
                 "demo_games": demo_games,
                 "pilots": pilots,
             }
-            torch.save(save, out / "latest.pt")
+            # コピー中や停止時に書きかけのモデルを読ませない。
+            temp = out / "latest.pt.tmp"
+            torch.save(save, temp)
+            temp.replace(out / "latest.pt")
             if args.eval_every > 0 and (rnd + 1) % args.eval_every == 0:
                 torch.save(save, out / f"bc_{rnd:04d}.pt")
         metrics.close()

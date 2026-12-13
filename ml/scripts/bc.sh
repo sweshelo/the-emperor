@@ -22,6 +22,9 @@ RESUME=()
 if [ -z "${FRESH:-}" ] && [ -f "$OUT/latest.pt" ]; then
   echo "==> $OUT/latest.pt から続けます（最初からなら FRESH=1）" >&2
   RESUME=(--resume "$OUT/latest.pt")
+elif [ -z "${FRESH:-}" ] && [ -n "${BC:-}" ]; then
+  echo "==> 配布された $BC から続けます" >&2
+  RESUME=(--resume "$BC")
 fi
 
 mkdir -p "$OUT"

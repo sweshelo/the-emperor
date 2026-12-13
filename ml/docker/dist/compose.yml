@@ -1,0 +1,46 @@
+# COJ AI（協力者 PC 用）。このフォルダの .bat から使うので、直接触る必要はありません。
+#   1_対戦する.bat      server・web・launcher を起動
+#   2_学習を始める.bat  上に加えて trainer を起動
+name: coj-ai
+
+x-engine: &engine
+  image: ${COJ_AI_IMAGE:-ghcr.io/sweshelo/coj-ai:bc-v3-20261214}
+  volumes:
+    - ./runs:/app/ml/runs
+    - ./seed:/app/ml/seed:ro
+    - ./data:/app/ml/data:ro     # デッキの台帳など（開発者が置く）
+    - ./cards:/app/ml/cards:ro   # カードの特徴表と埋め込み（開発者が置く）
+
+services:
+  server: # 対戦サーバ（the-fool）
+    <<: *engine
+    working_dir: /app/the-fool
+    command: ["bun", "run", "src/index.ts"]
+    environment:
+      PORT: "5000"
+    ports: ["127.0.0.1:5000:5000"]
+    restart: unless-stopped
+
+  web: # ブラウザ版（the-magician）
+    image: ${COJ_AI_WEB_IMAGE:-ghcr.io/sweshelo/coj-ai-web:bc-v3-20261214}
+    ports: ["127.0.0.1:3000:3000"]
+    restart: unless-stopped
+
+  launcher: # AI 対戦ランチャー http://localhost:8080
+    <<: *engine
+    command: ["bun", "run", "ml/src/launcher/server.ts"]
+    env_file: ./config/train.env # 学習の出力先を知るため（読むだけ）
+    environment:
+      LAUNCHER_PORT: "8080"
+      WEB_URL: http://localhost:3000
+      GAME_SERVER_URL: ws://server:5000
+    ports: ["127.0.0.1:8080:8080"]
+    depends_on: [server, web]
+    restart: unless-stopped
+
+  trainer: # 学習（config/train.env のとおり）
+    <<: *engine
+    profiles: ["train"]
+    command: ["bash", "ml/docker/train-entry.sh"]
+    env_file: ./config/train.env
+    restart: unless-stopped

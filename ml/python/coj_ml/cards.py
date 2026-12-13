@@ -12,6 +12,7 @@ import torch
 
 ML_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_CARDS = ML_DIR / "cards" / "cards.json"
+# 2026-12-13 から v3（ml/lab/kernel_emb.py：効果の近さをカーネル PCA で 64 次元に）。以前の v1（embed_cards.py の既定）は cards-emb-v1.npy
 DEFAULT_EMB = ML_DIR / "cards" / "cards-emb.npy"
 
 

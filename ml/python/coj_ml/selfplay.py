@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from .aux_labels import split_aux
+
 try:
     # 観測の JSON は大きく、読み込みが Python 側の処理時間の多くを占めるので、あれば高速な orjson を使う
     import orjson
@@ -48,6 +50,10 @@ class Step:
     logp: float
     v: float
     aux: list[int] = field(default_factory=list)
+    # 補助課題（belief）: 相手のまだ見ていない残りカード全体（1 枚ごとの語彙インデックス）
+    aux_deck: list[int] = field(default_factory=list)
+    # その手に付く途中の報酬（実戦でチャット欄の 👎 が多かった手の罰など。自己対戦では 0）
+    r: float = 0.0
 
 
 @dataclass
@@ -97,11 +103,14 @@ class Worker:
         if hello.get("t") != "hello":
             raise RuntimeError(f"unexpected hello: {hello}")
         self.dims: dict[str, Any] = hello["dims"]
+        # 列の名前（観測の形が変わったチェックポイントの引き継ぎ用。古いワーカーは送らない）
+        self.layout: dict[str, Any] = hello.get("layout") or {}
         self.vocab: list[str] = hello.get("vocab", [])
         self.decks: list[str] = hello.get("decks", [])
         self.pf_names: list[str] = hello.get("pfNames", [])
         # 名前で指定できる規定のデッキと、ルーチン（{name, deck}）の一覧
         self.named_decks: list[str] = hello.get("namedDecks", [])
+        self.deck_sets: list[str] = hello.get("deckSets", [])
         self.routines: list[dict[str, str]] = hello.get("routines", [])
 
     def _read_loop(self) -> None:
@@ -152,7 +161,7 @@ def respawn(workers: list[Worker], seed_of: Callable[[int], int], env: dict[str,
     """全ワーカーを閉じて作り直し、同じリストの中身を入れ替える（リストを持っている側はそのまま使える）。
 
     長く動かした Bun のワーカーは、1 判断あたりの CPU 時間とメモリが増えていく
-    （調査は ml/runs/overnight/notes.md）。作り直すと元の速さに戻る。
+    （調査は ml/runs/archive/overnight-1209/notes.md）。作り直すと元の速さに戻る。
     seed_of(i) は i 番目のワーカーの新しいシード。前と同じシードにすると同じ乱数列の試合を繰り返すので変えること。
     """
     for w in workers:
@@ -201,7 +210,7 @@ def play(
         res = infer([r["obs"] for r in reqs], [bool(r.get("greedy")) for r in reqs])
         for r, out in zip(reqs, res):
             traj.setdefault((r["gid"], r["seat"]), []).append(
-                Step(r["obs"], out["a"], out["logp"], out["v"], r.get("aux") or [])
+                Step(r["obs"], out["a"], out["logp"], out["v"], *split_aux(r.get("aux")))
             )
         i = 0
         for w, m in msgs:
@@ -218,7 +227,8 @@ def play(
                 continue
             winner = msg["winner"]
             reward = 0.0 if winner is None else (1.0 if winner == seat else -1.0)
-            episodes.append(Episode(steps, reward, {"gid": gid, "seat": seat}))
+            decks = msg.get("decks") or []
+            episodes.append(Episode(steps, reward, {"gid": gid, "seat": seat, "deck": decks[seat] if seat < len(decks) else ""}))
 
     try:
         remaining = len(workers)
@@ -298,7 +308,7 @@ def collect_demos(
             elif t == "demo":
                 winner = msg.get("winner")
                 for seat, rec in enumerate(msg.pop("seats", [])):
-                    steps = [Step(st["obs"], int(st["a"]), 0.0, 0.0, st.get("aux") or []) for st in rec["steps"]]
+                    steps = [Step(st["obs"], int(st["a"]), 0.0, 0.0, *split_aux(st.get("aux"))) for st in rec["steps"]]
                     if not steps:
                         continue
                     reward = 0.0 if winner is None else (1.0 if winner == seat else -1.0)

@@ -31,6 +31,7 @@ from coj_ml.cards import DEFAULT_CARDS, DEFAULT_EMB, load_card_tables  # noqa: E
 from coj_ml.model import Dims, PolicyValueNet, act  # noqa: E402
 from coj_ml.ppo import Potential, PPOConfig, update  # noqa: E402
 from coj_ml.selfplay import JSON_BACKEND, Worker, play, respawn, summarize  # noqa: E402
+from coj_ml import livedata  # noqa: E402
 
 
 def resolve_device(name: str) -> torch.device:
@@ -73,7 +74,7 @@ def main() -> None:
         "--model-decks",
         default="",
         help="モデルの席のデッキを、この一覧から試合ごとに抽選する（例 red,green）。"
-        "項目は規定のデッキ（ml/src/named-decks.ts の名前）、pool（ML_DECKS）、ml/data/<名前>.json のプール（試合ごとにその中から抽選）、"
+        "項目は規定のデッキ（ml/src/named-decks.ts の名前）、pool（ML_DECKS）、台帳（ml/data/decks.jsonl）のセットか ml/data/<名前>.json のプール（試合ごとにその中から抽選）、"
         "<プール>/<デッキ名> のどれでもよく、末尾の *N で重みを付けられる（例 red,green,hitomi,blue,decks-2-train*4）。"
         "自己対戦では両方の席に使う。省略時は ML_DECKS（プール）から",
     )
@@ -98,6 +99,20 @@ def main() -> None:
         default=PPOConfig.entropy_coef,
         help="エントロピー項の係数。下げると方策が決まった手に寄りやすい（再開時にもこの値を使う）",
     )
+    ap.add_argument(
+        "--belief",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="信念トークン（相手の残りカード全体を予測し、その期待値を判断に使う）。新規は有効、再開時はチェックポイントに合わせる。"
+        " --belief で古いチェックポイントに足すと、足した直後の判断は元のまま（状態に足す層を 0 で開始）",
+    )
+    ap.add_argument(
+        "--upgrade-obs",
+        action="store_true",
+        help="古い観測フォーマットのチェックポイント（例 v4 の ppo-v8）を現在のフォーマットで引き継ぐ。"
+        " 新しい列の重みは 0 で開始（新しいゾーンのカードはトークンとして加わるので判断は少し変わりうる）。オプティマイザは作り直す",
+    )
+    ap.add_argument("--deck-coef", type=float, default=None, help="補助課題（相手の残りカード全体の構成の予測）の重み。既定 0.1")
     ap.add_argument("--cards", default=str(DEFAULT_CARDS), help="カードの特徴表（なければ自動で書き出す）")
     ap.add_argument("--card-emb", default=str(DEFAULT_EMB), help="テキスト埋め込み（embed_cards.py の出力）")
     ap.add_argument("--no-text", action="store_true", help="テキスト埋め込みを使わない")
@@ -129,6 +144,16 @@ def main() -> None:
         default=0,
         help="β をこのイテレーション数かけて 0 まで直線的に下げる（0 は一定）。開始点はチェックポイントに保存し、再開しても引き継ぐ",
     )
+    ap.add_argument(
+        "--live-data",
+        default="",
+        help="実戦の記録（カンマ区切りのファイル・ディレクトリ。対戦サーバの MATCH_RECORD_DIR やランクマッチの ml/data/ranked）。"
+        " AI 側の手を PPO の軌跡に混ぜる（1 つの記録は 1 回だけ使う。使った記録はチェックポイントに残す）",
+    )
+    ap.add_argument("--live-every", type=int, default=1, help="このイテレーションごとに新しい記録を探す")
+    ap.add_argument("--live-max", type=int, default=64, help="1 イテレーションに混ぜる実戦の軌跡の上限")
+    ap.add_argument("--live-penalty", type=float, default=0.5, help="チャット欄で 👎 が多かった AI の手に足す負の報酬")
+    ap.add_argument("--live-bonus", type=float, default=0.0, help="👍 が多かった AI の手に足す正の報酬（既定 0）")
     args = ap.parse_args()
     mix = [o.strip() for o in args.mix.split(",") if o.strip()]
     eval_specs = [EvalSpec.parse(o) for o in args.eval_opponents.split(",") if o.strip()]
@@ -162,6 +187,9 @@ def main() -> None:
     # 再開時はチェックポイントの語彙でワーカーを起動する（カタログ更新で埋め込みがずれないように）
     ck = checkpoint.load(args.resume) if args.resume else None
     env = checkpoint.vocab_env(ck, out)
+    if args.upgrade_obs:
+        # 現在の観測フォーマットでワーカーを起動し、重みを写して引き継ぐ
+        env.pop("ML_OBS_VERSION", None)
     potential: Potential | None = None
     if args.shaping > 0:
         if not args.potential:
@@ -175,12 +203,12 @@ def main() -> None:
         return args.seed * 1000 + run_salt * 100 + i + 1 + gen * 1_000_003
 
     workers = [Worker(seed=worker_seed(i), env=env) for i in range(args.workers)]
-    if ck and ck.get("dims") != workers[0].dims:
+    if ck and ck.get("dims") != workers[0].dims and not args.upgrade_obs:
         for w in workers:
             w.close()
         raise SystemExit(
             f"チェックポイントの入力次元が現在の観測と一致しません（{ck.get('dims')} != {workers[0].dims}）。"
-            " 観測フォーマットが変わっているため、別の --out で学習し直してください。"
+            " 引き継ぐなら --upgrade-obs を付けてください（別の --out を推奨）。"
         )
     vocab = workers[0].vocab
     # 相手・デッキの名前はワーカーが知っている（規定のデッキとルーチンの一覧）ので、起動後に確かめる
@@ -211,20 +239,34 @@ def main() -> None:
         args.d = ck_args.get("d", 64) if ck else 128
     if args.layers is None:
         args.layers = ck_args.get("layers", 2) if ck else 4
-    model = PolicyValueNet(dims, d=args.d, layers=args.layers, text_dim=text_dim, id_dropout=args.id_dropout)
+    if args.belief is None:
+        args.belief = checkpoint.has_belief(ck["model"]) if ck else True
+    model = PolicyValueNet(dims, d=args.d, layers=args.layers, text_dim=text_dim, id_dropout=args.id_dropout, belief=args.belief)
     model.set_card_tables(struct, text)
-    model.to(train_dev)
     cfg = PPOConfig(lr=args.lr, entropy_coef=args.entropy_coef)
-    opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
+    if args.deck_coef is not None:
+        cfg.deck_coef = args.deck_coef
     start = 0
     total_games = 0
+    same_shape = True
     if ck:
         if ck.get("text_dim", 0) != text_dim:
             raise SystemExit(f"チェックポイントのテキスト埋め込み次元 {ck.get('text_dim', 0)} != 現在 {text_dim}。")
-        model.load_state_dict(ck["model"])
+        same_shape = ck.get("dims") == workers[0].dims and checkpoint.has_belief(ck["model"]) == args.belief
+        if same_shape:
+            model.load_state_dict(ck["model"])
+        else:
+            for note in checkpoint.transfer(model, ck, workers[0].dims, workers[0].layout):
+                print(f"[transfer] {note}", flush=True)
         # 表は最新の特徴表で上書き（LLM 出力の修正を反映。形が同じなら学習済みの射影はそのまま使える）
         model.set_card_tables(struct, text)
-        opt.load_state_dict(ck["opt"])
+    model.to(train_dev)
+    opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
+    if ck:
+        if same_shape:
+            opt.load_state_dict(ck["opt"])
+        else:
+            print("[transfer] モデルの形が変わったため、オプティマイザの状態は引き継がずに作り直します", flush=True)
         # 学習率はオプティマイザの状態と一緒に読み込まれるので、--lr で上書きする（模倣学習から始める場合など）
         for group in opt.param_groups:
             if group["lr"] != args.lr:
@@ -236,6 +278,11 @@ def main() -> None:
     shaping_start = start
     if ck and ck.get("shaping") == args.shaping and ck.get("shaping_start") is not None:
         shaping_start = ck["shaping_start"]
+    # 実戦の記録: 使ったファイル（再開しても使い直さない）と、まだ混ぜていない軌跡
+    live_paths = [p.strip() for p in args.live_data.split(",") if p.strip()]
+    live_seen: set[str] = set(ck.get("live_seen", [])) if ck else set()
+    live_queue: list = []
+    live_total = 0
 
     def shaping_beta(it: int) -> float:
         if potential is None:
@@ -299,6 +346,27 @@ def main() -> None:
             )
             t_play = time.time() - t0
             torch.set_num_threads(train_threads)
+            live_info: dict = {}
+            if live_paths and args.live_every > 0 and (it - start) % args.live_every == 0:
+                new_files = livedata.settled_files(live_paths, live_seen)
+                if new_files:
+                    eps, summary = livedata.convert(new_files, env, side="ai")
+                    live_queue.extend(livedata.ppo_episodes(eps, args.live_penalty, args.live_bonus))
+                    live_seen.update(new_files)
+                    live_info["converted"] = summary.get("stats", {})
+            if live_queue:
+                take, live_queue = live_queue[: args.live_max], live_queue[args.live_max :]
+                livedata.fill_logp_v(model, take)
+                episodes = episodes + take
+                live_total += len(take)
+                live_info.update(
+                    {
+                        "episodes": len(take),
+                        "wins": sum(1 for e in take if e.reward > 0),
+                        "bad_steps": sum(1 for e in take for st in e.steps if st.r < 0),
+                        "total": live_total,
+                    }
+                )
             beta = shaping_beta(it)
             stats = update(model, opt, episodes, cfg, potential, beta)
             sync_infer_model()
@@ -314,12 +382,16 @@ def main() -> None:
                 "games_per_sec": round(len(results) / max(t_play, 1e-6), 2),
                 "total_games": total_games,
             }
+            if live_info:
+                rec["live"] = live_info
             line = (
                 f"[iter {it:4d}] {opponent:7s} games={len(results)} total={total_games} "
                 f"({rec['games_per_sec']}/s) samples={stats.get('samples', 0)} "
                 f"vloss={stats.get('value_loss', 0):.3f} ent={stats.get('entropy', 0):.3f} "
                 f"aux_r10={stats.get('aux_recall10', 0):.3f} "
+                + (f"deck_mass={stats.get('deck_mass', 0):.3f} " if args.belief else "")
                 + (f"shaping={beta:.2f} " if potential is not None else "")
+                + (f"live={live_info['episodes']}({live_info['wins']}勝) " if "episodes" in live_info else "")
                 + f"play={t_play:.1f}s train={t_train:.1f}s"
             )
             if (it + 1) % args.eval_every == 0 and args.eval_games > 0:
@@ -329,7 +401,7 @@ def main() -> None:
             print(line, flush=True)
             metrics.write(json.dumps(rec, ensure_ascii=False) + "\n")
             metrics.flush()
-            ck = {"model": model.state_dict(), "opt": opt.state_dict(), "iter": it, "total_games": total_games, "dims": workers[0].dims, "vocab": vocab, "text_dim": text_dim, "cards": card_meta, "args": vars(args), "shaping": args.shaping, "shaping_start": shaping_start}
+            ck = {"model": model.state_dict(), "opt": opt.state_dict(), "iter": it, "total_games": total_games, "dims": workers[0].dims, "vocab": vocab, "text_dim": text_dim, "cards": card_meta, "args": vars(args), "shaping": args.shaping, "shaping_start": shaping_start, "live_seen": sorted(live_seen)}
             torch.save(ck, out / "latest.pt")
             if (it + 1) % args.eval_every == 0:
                 torch.save(ck, out / f"ckpt_{it:04d}.pt")

@@ -17,6 +17,7 @@ import type { Agent } from '../agents';
 import type { DeckList } from '../decks';
 import { findCard } from '../cards';
 import { LiveTracker } from './tracker';
+import { PromptTrail } from './prompt-trail';
 import type { SyncBody } from './shadow';
 
 export interface LiveOptions {
@@ -32,7 +33,20 @@ export interface LiveOptions {
   maxActionsPerTurn: number;
   /** マリガンの上限回数（学習時と同じ） */
   maxMulligans: number;
+  /** 相手が切断してから、戻るのを待つ時間。過ぎたら試合を打ち切って抜ける（既定 30 秒） */
+  opponentGraceMs?: number;
+  /** サーバから何も届かないまま、この時間が過ぎたら試合を打ち切って抜ける（相手が放置したとき。既定 10 分） */
+  idleMs?: number;
 }
+
+/** 相手の切断で試合を打ち切ったときの終わり方 */
+export const OPPONENT_LEFT = 'opponent-left';
+/** サーバの管理画面から打ち切られたときの終わり方 */
+export const ABORTED = 'aborted';
+/** 何も届かなくなったので打ち切ったときの終わり方 */
+export const IDLE = 'idle';
+/** 決着がつかないまま抜けた終わり方（勝ち負けに数えない） */
+export const UNFINISHED_REASONS: ReadonlySet<string> = new Set([OPPONENT_LEFT, ABORTED, IDLE]);
 
 /** サーバへ送るメッセージ */
 export interface OutMessage {
@@ -45,14 +59,14 @@ type Pending = { kind: 'choices'; promptId: string; choices: Choices } | { kind:
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
 
 /** Sync の body の最低限の形を確かめる（中身は StateLoader が解釈する） */
-function isSyncBody(v: unknown): v is SyncBody {
+export function isSyncBody(v: unknown): v is SyncBody {
   return isRecord(v) && isRecord(v.rule) && isRecord(v.game) && typeof v.game.turn === 'number' && isRecord(v.players);
 }
 
 const CHOICE_TYPES = ['option', 'unit', 'block', 'intercept', 'card'];
 
 /** 選択要求の最低限の形を確かめる */
-function isChoices(v: unknown): v is Choices {
+export function isChoices(v: unknown): v is Choices {
   return (
     isRecord(v) &&
     typeof v.type === 'string' &&
@@ -63,7 +77,7 @@ function isChoices(v: unknown): v is Choices {
 }
 
 /** エンジン用のメッセージ（Card を含む）を、カード ID だけの送信用ペイロードにする */
-function toWire(payload: Payload): Record<string, unknown> {
+export function toWire(payload: Payload): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(payload)) out[k] = v instanceof Card ? { id: v.id } : v;
   return out;
@@ -84,13 +98,13 @@ export class LivePlayer {
   /** 行動を送ってから、サーバの反応（何らかのメッセージ）を待っている間の送信時刻 */
   private awaitingSince: number | undefined;
   private timer: ReturnType<typeof realSetTimeout> | undefined;
-  /** 効果表示のスタック ID → 効果元ユニットの ID（選択要求の文脈に使う） */
-  private stackSource = new Map<string, string>();
-  /** 宣言中のアタッカー（ブロック選択の文脈に使う） */
-  private attackerId: string | undefined;
+  /** 選択要求の文脈（効果元・アタッカー） */
+  private trail = new PromptTrail();
   private turnKey = '';
   private actionsThisTurn = 0;
   private mulligans = 0;
+  private opponentGone: ReturnType<typeof realSetTimeout> | undefined;
+  private idle: ReturnType<typeof realSetTimeout> | undefined;
   private finished: (result: { winner: string | undefined; reason: string }) => void = () => {};
   readonly done: Promise<{ winner: string | undefined; reason: string }>;
 
@@ -109,6 +123,8 @@ export class LivePlayer {
   handle(payload: unknown): void {
     if (!isRecord(payload) || typeof payload.type !== 'string') return;
     this.awaitingSince = undefined;
+    this.resetIdle();
+    this.trail.observe(payload);
     switch (payload.type) {
       case 'Sync': {
         if (typeof payload.selfId === 'string' && payload.selfId !== this.opts.playerId) return;
@@ -128,8 +144,7 @@ export class LivePlayer {
         this.pending.push({ kind: 'mulligan' });
         break;
       case 'DisplayEffect': {
-        const { promptId, stackId, unitId, title } = payload;
-        if (typeof stackId === 'string' && typeof unitId === 'string') this.stackSource.set(stackId, unitId);
+        const { promptId, title } = payload;
         if (typeof title === 'string') log(`[effect] ${title}`);
         if (typeof promptId === 'string') {
           // 人のクライアントが先に閉じていればサーバ側で無視される
@@ -137,23 +152,35 @@ export class LivePlayer {
         }
         break;
       }
-      case 'VisualEffect':
-        if (isRecord(payload.body) && payload.body.effect === 'attack' && typeof payload.body.attackerId === 'string') {
-          this.attackerId = payload.body.attackerId;
-        }
-        break;
       case 'SituationCompleted': {
         const winner = typeof payload.winner === 'string' ? payload.winner : undefined;
-        const reason = typeof payload.reason === 'string' ? payload.reason : 'unknown';
+        const reason = payload.aborted === true ? ABORTED : typeof payload.reason === 'string' ? payload.reason : 'unknown';
         log(`[game] 終了: ${winner === this.opts.playerId ? '勝ち' : winner ? '負け' : '引き分け'}（${reason}）`);
+        this.clearOpponentGone();
+        if (this.idle) clearTimeout(this.idle);
         this.finished({ winner, reason });
         return;
       }
       case 'Error':
         log(`[server error] ${String(payload.message)}`);
         break;
-      case 'PlayerDisconnected':
-        log('[game] 相手が切断しました');
+      case 'PlayerDisconnected': {
+        if (payload.disconnectedPlayerId === this.opts.playerId) break;
+        const graceMs = this.opts.opponentGraceMs ?? 30_000;
+        log(`[game] 相手が切断しました。${Math.round(graceMs / 1000)} 秒待って戻らなければ抜けます`);
+        this.clearOpponentGone();
+        this.opponentGone = realSetTimeout(() => {
+          this.opponentGone = undefined;
+          if (this.idle) clearTimeout(this.idle);
+          log('[game] 相手が戻らないので、試合を打ち切って抜けます');
+          this.finished({ winner: undefined, reason: OPPONENT_LEFT });
+        }, graceMs);
+        break;
+      }
+      case 'PlayerReconnected':
+        if (payload.reconnectedPlayerId === this.opts.playerId || this.opponentGone === undefined) break;
+        log('[game] 相手が戻りました');
+        this.clearOpponentGone();
         break;
       default:
         break;
@@ -161,8 +188,28 @@ export class LivePlayer {
     this.bump();
   }
 
-  /** 盤面が落ち着いたら次の判断をする（メッセージが届くたびに待ち直す） */
-  private bump(delay: number = this.opts.quietMs): void {
+  private resetIdle(): void {
+    if (this.idle) clearTimeout(this.idle);
+    const idleMs = this.opts.idleMs ?? 600_000;
+    this.idle = realSetTimeout(() => {
+      log(`[game] ${idleMs >= 60_000 ? `${Math.round(idleMs / 60000)} 分` : `${Math.round(idleMs / 1000)} 秒`}間なにも届かないので、試合を打ち切って抜けます`);
+      this.clearOpponentGone();
+      this.finished({ winner: undefined, reason: IDLE });
+    }, idleMs);
+  }
+
+  private clearOpponentGone(): void {
+    if (this.opponentGone) clearTimeout(this.opponentGone);
+    this.opponentGone = undefined;
+  }
+
+  /**
+   * 盤面が落ち着いたら次の判断をする（メッセージが届くたびに待ち直す）。
+   * マリガンは待たずに最高速度で答える（サーバは引き直した手札の Sync を MulliganStart より先に送る。
+   * 後に続く Sync は相手側の引きなので、待ち直さない）
+   */
+  private bump(delay?: number): void {
+    delay ??= this.pending[0]?.kind === 'mulligan' ? 0 : this.opts.quietMs;
     if (this.timer) clearTimeout(this.timer);
     this.timer = realSetTimeout(() => {
       this.timer = undefined;
@@ -233,7 +280,7 @@ export class LivePlayer {
       log(`--- ラウンド ${body.game.round} ターン ${body.game.turn}（自分の手番）`);
     }
     const shadow = this.tracker.shadow();
-    let candidates = enumerateMainActions(shadow.core, shadow.me, { discard: this.agent.wantsDiscard === true });
+    let candidates = enumerateMainActions(shadow.core, shadow.me, { discard: this.agent.wantsDiscard });
     if (this.actionsThisTurn >= this.opts.maxActionsPerTurn) candidates = candidates.filter(c => c.spec.kind === 'turnEnd');
     const i = await this.decide(
       'main',
@@ -250,24 +297,10 @@ export class LivePlayer {
     this.sendCore(toWire(chosen.message.payload));
   }
 
-  private promptContext(promptId: string, choices: Choices): PromptContext {
-    const shadow = this.tracker.shadow();
-    if (choices.type === 'block') {
-      const attacker = this.attackerId ? findCard(shadow.core, this.attackerId) : undefined;
-      return attacker ? { source: attacker, event: 'attack' } : {};
-    }
-    // System.prompt の promptId は `${stack.id}_${Date.now()}`。効果表示（DisplayEffect）で届いた効果元を引く
-    // 起点イベントの種類はサーバから届かないため渡さない
-    const cut = promptId.lastIndexOf('_');
-    const unitId = cut > 0 ? this.stackSource.get(promptId.slice(0, cut)) : undefined;
-    const source = unitId ? findCard(shadow.core, unitId) : undefined;
-    return source ? { source } : {};
-  }
-
   private async answerChoices(promptId: string, choices: Choices): Promise<void> {
     if (choices.type !== 'option') this.tracker.reveal(choices.items);
-    const prompt = this.promptContext(promptId, choices);
     const shadow = this.tracker.shadow();
+    const prompt = this.trail.context(promptId, choices, shadow.core);
     let ids: string[] = [];
     switch (choices.type) {
       case 'option': {
@@ -315,7 +348,6 @@ export class LivePlayer {
     const i = await this.decide('mulligan', specs);
     const retry = specs[i]?.kind === 'mulliganRetry';
     if (retry) this.mulligans++;
-    await sleep(this.opts.thinkMs);
     this.sendCore({ type: 'Mulligan', player: this.opts.playerId, action: retry ? 'retry' : 'done' });
   }
 }

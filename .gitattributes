@@ -1,0 +1,3 @@
+# 協力者 PC 用の配布物: .bat と説明は Windows の改行
+ml/docker/dist/*.bat text eol=crlf
+ml/docker/dist/*.txt text eol=crlf

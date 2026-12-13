@@ -206,14 +206,14 @@ describe('マリガン', () => {
     });
   });
 
-  test('試合では 10 回まで引き直せる（ルーチンはベストの手札が来るまで引き直す）', async () => {
+  test('マリガン上限を10回に設定した試合で、引き直しが上限を超えない', async () => {
     const agent = new BlueRoutineAgent();
     const opp = pool[0];
     if (!opp) throw new Error('deck pool is empty');
     let most = 0;
     for (let i = 0; i < 4; i++) {
       const before = agent.stats.mulligan;
-      await runGame([BLUE_MONO_DECK, opp], [agent, new GreedyAgent()]);
+      await runGame([BLUE_MONO_DECK, opp], [agent, new GreedyAgent()], { maxMulligans: 10, seed: 'blue-mulligan-' + i });
       most = Math.max(most, agent.stats.mulligan - before);
     }
     expect(most).toBeLessThanOrEqual(10);

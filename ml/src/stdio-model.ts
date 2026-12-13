@@ -6,7 +6,7 @@
  *   Python → Bun: {"t":"ready"} / {"a":選んだ候補,"v":評価値,"p":[候補ごとの確率]}
  */
 import { log } from './env';
-import { DIMS, type Observation } from './encode';
+import { DIMS, DISCARD_IN_OBS, type Observation } from './encode';
 import type { Agent, DecisionRequest, DecisionResult } from './agents';
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
@@ -14,6 +14,8 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'obj
 export class StdioModel implements Agent {
   readonly name = 'model';
   readonly record = false;
+  /** 観測 v6 以上なら、価値のある「手札を捨てる」も候補に出す */
+  readonly wantsDiscard = DISCARD_IN_OBS ? ('valuable' as const) : undefined;
   private waiting: ((v: Record<string, unknown>) => void)[] = [];
 
   /** @param verbose 判断のたびに上位の候補と確率をログに出す */

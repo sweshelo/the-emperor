@@ -46,7 +46,7 @@ export class GuardAgent implements Agent {
   readonly name: string;
   readonly record: boolean;
   readonly wantsAux?: boolean;
-  readonly wantsDiscard?: boolean;
+  readonly wantsDiscard?: boolean | 'valuable';
   readonly stats: GuardStats = { fixed: emptyBlunderCounts(), unfixable: 0 };
 
   /** @param verbose 手を替えたことをログに出す（対戦用） */
@@ -80,7 +80,7 @@ export class AuditAgent implements Agent {
   readonly name: string;
   readonly record: boolean;
   readonly wantsAux?: boolean;
-  readonly wantsDiscard?: boolean;
+  readonly wantsDiscard?: boolean | 'valuable';
   readonly tally: BlunderTally = emptyTally();
 
   constructor(
