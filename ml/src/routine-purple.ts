@@ -476,4 +476,3 @@ export const purplePlaybook = makePlaybook('purple');
 export const purpleEvoPlaybook = makePlaybook('purple-evo');
 export const makePurple = (strict: boolean): DeckRoutineAgent => new DeckRoutineAgent(purplePlaybook, strict);
 export const makePurpleEvo = (strict: boolean): DeckRoutineAgent => new DeckRoutineAgent(purpleEvoPlaybook, strict);
-
