@@ -306,6 +306,7 @@ function pickBest(scores: readonly number[], baseIndex: number): { best?: number
 export class EvaluatorAgent implements Agent {
   readonly name: string;
   readonly record: boolean;
+  readonly wantsDiscard?: boolean | 'valuable';
   readonly stats: EvaluatorStats = emptyStats();
   private seed = 1;
 
@@ -316,6 +317,7 @@ export class EvaluatorAgent implements Agent {
   ) {
     this.name = `${base.name}+eval`;
     this.record = base.record;
+    this.wantsDiscard = base.wantsDiscard;
   }
 
   async decide(req: DecisionRequest): Promise<DecisionResult> {

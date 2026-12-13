@@ -15,7 +15,7 @@ import type { Knowledge } from './knowledge';
 import { CARD_TEXT_DIM } from './card-text';
 
 /** 現在の観測フォーマットのバージョン。入力の形を変えたら上げる（古いチェックポイントとの取り違え防止） */
-export const LATEST_OBS_VERSION = 5;
+export const LATEST_OBS_VERSION = 6;
 /**
  * 実際に使う観測フォーマットのバージョン。
  * 環境変数 ML_OBS_VERSION で古い形（4 以上）を指定でき、古いチェックポイントでもそのまま対戦・評価・学習の再開ができる。
@@ -38,6 +38,8 @@ export const ADDED_IN: Readonly<Record<string, number>> = {
   'g:oppPurple': 5,
   'g:myDelete': 5,
   'g:oppDelete': 5,
+  // v6: 候補の種類に「手札を捨てる」（価値のある時だけ出る。ガープの回収・至上のコレクターの種族など）
+  'kind:discard': 6,
 };
 const inVersion = (name: string): boolean => (ADDED_IN[name] ?? 4) <= OBS_VERSION;
 
@@ -211,13 +213,17 @@ export const ACTION_KINDS = [
 ] as const;
 export type ActionKind = (typeof ACTION_KINDS)[number];
 /**
- * 観測（モデルの入力）に含めない候補の種類。ルール型の相手だけが使う（wantsDiscard）。
- * ACTION_KINDS に足すと候補の次元が変わり、既存のチェックポイントが読めなくなるため分けている。
+ * 手札を捨てる候補。v5 以前の観測には含めない（ルール型の相手だけが使う）。v6 から候補の種類の末尾に足す
+ * （古い版では候補の次元が変わらないので、既存のチェックポイントがそのまま読める）
  */
 export type ExtraActionKind = 'discard';
 export type CandidateKind = ActionKind | ExtraActionKind;
+/** 観測に discard の候補が入るか（v6 以上） */
+export const DISCARD_IN_OBS = inVersion('kind:discard');
+/** 観測の候補の種類（one-hot の並び） */
+export const OBS_KINDS: readonly CandidateKind[] = DISCARD_IN_OBS ? [...ACTION_KINDS, 'discard'] : ACTION_KINDS;
 export const MAX_OPTION_INDEX = 4;
-export const CANDIDATE_DIM = ACTION_KINDS.length + MAX_OPTION_INDEX + 1;
+export const CANDIDATE_DIM = OBS_KINDS.length + MAX_OPTION_INDEX + 1;
 
 export interface Observation {
   /** 意思決定の文脈 */
@@ -260,6 +266,8 @@ export interface PromptContext {
   source?: Card;
   /** 効果の起点になったイベント（drive, attack, turnStart ...） */
   event?: string;
+  /** 選択のタイトル（選略の名前など。効果元が分からない時の手がかり。観測には入れない） */
+  title?: string;
 }
 
 export interface CandidateSpec {
@@ -569,7 +577,7 @@ export class ObservationBuilder {
     const cref: number[] = [];
     const cref2: number[] = [];
     for (const c of candidates) {
-      const kind = oneHot(ACTION_KINDS.length, ACTION_KINDS.findIndex(k => k === c.kind));
+      const kind = oneHot(OBS_KINDS.length, OBS_KINDS.findIndex(k => k === c.kind));
       const opt = oneHot(MAX_OPTION_INDEX, c.optionIndex ?? -1);
       const isOpp = c.card && c.card.owner.id !== this.me.id ? 1 : 0;
       cf.push([...kind, ...opt, isOpp]);
@@ -625,6 +633,12 @@ export const LAYOUT = {
   latestObsVersion: LATEST_OBS_VERSION,
   entity: ENTITY_COLUMNS,
   global: GLOBAL_COLUMNS,
+  /** 候補の特徴量の列（種類の one-hot・選択肢番号・相手のカードか） */
+  candidate: [
+    ...OBS_KINDS.map(k => `kind:${k}`),
+    ...Array.from({ length: MAX_OPTION_INDEX }, (_, i) => `opt:${i}`),
+    'cand:isOpp',
+  ],
   addedIn: ADDED_IN,
 };
 

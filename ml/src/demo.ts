@@ -7,7 +7,8 @@
  * - discard を除くと候補が 1 つ以下になる判断も記録しない（モデルには問い合わせが来ない）
  */
 import type { Agent, DecisionRequest, DecisionResult } from './agents';
-import type { AuxTargets, Observation } from './encode';
+import { DISCARD_IN_OBS, type AuxTargets, type Observation } from './encode';
+import { valuableDiscards } from './actions';
 
 export interface DemoStep {
   obs: Observation;
@@ -50,18 +51,21 @@ export class RecordingAgent implements Agent {
     return this.inner.name;
   }
 
-  get wantsDiscard(): boolean | undefined {
+  get wantsDiscard(): boolean | 'valuable' | undefined {
     return this.inner.wantsDiscard;
   }
 
   async decide(req: DecisionRequest): Promise<DecisionResult> {
     const res = await this.inner.decide({ ...req, aux: this.inner.wantsAux ? req.aux : undefined });
     const chosen = Math.min(Math.max(res.index, 0), req.n - 1);
+    // 観測 v6 以上なら、モデルにも出る「価値のある捨てる」だけ残す（ルール型は手札の全部が候補）
+    const player = req.core.players.find(p => p.id === req.playerId);
+    const worth = new Set(DISCARD_IN_OBS && player ? valuableDiscards(player).map(c => c.id) : []);
     const keep: number[] = [];
     req.kinds.forEach((k, i) => {
-      if (k !== 'discard') keep.push(i);
+      if (k !== 'discard' || worth.has(req.specs[i]?.card?.id ?? '')) keep.push(i);
     });
-    if (req.kinds[chosen] === 'discard') {
+    if (!keep.includes(chosen)) {
       this.stats.skippedDiscard++;
     } else if (keep.length <= 1) {
       this.stats.skippedSingle++;

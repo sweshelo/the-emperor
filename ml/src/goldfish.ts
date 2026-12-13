@@ -57,7 +57,7 @@ class PassAgent implements Agent {
 class Probe implements Agent {
   readonly name: string;
   readonly record = false;
-  readonly wantsDiscard?: boolean;
+  readonly wantsDiscard?: boolean | 'valuable';
   readonly starts = new Map<number, { draws: number; capped: number; hand: number }>();
   player: Player | undefined;
 

@@ -36,7 +36,7 @@ export class TurnEndProbe implements Agent {
   readonly name: string;
   readonly record: boolean;
   readonly wantsAux?: boolean;
-  readonly wantsDiscard?: boolean;
+  readonly wantsDiscard?: boolean | 'valuable';
   readonly stats: TurnEndStats = emptyTurnEndStats();
 
   constructor(private base: Agent) {

@@ -36,7 +36,7 @@ const counts = { get: (p: Player) => drawCount(p) };
 class Probe implements Agent {
   readonly name: string;
   readonly record = false;
-  readonly wantsDiscard?: boolean;
+  readonly wantsDiscard?: boolean | 'valuable';
   /** ターン → [最初の手札, 最後の手札, 最後の場のユニット数, そのターン最初の時点の累計ドロー, 最後の時点の累計ドロー] */
   readonly turns = new Map<number, [number, number, number, number, number]>();
   /** この席のプレイヤー（試合の後に累計のドロー・引けなかった回数を読む） */

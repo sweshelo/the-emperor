@@ -85,7 +85,7 @@ export function otkForbidden(spec: CandidateSpec, me: Player, specs: readonly Ca
 export class OtkGuard implements Agent {
   readonly name: string;
   readonly record = false;
-  readonly wantsDiscard?: boolean;
+  readonly wantsDiscard?: boolean | 'valuable';
 
   constructor(private base: Agent) {
     this.name = base.name;

@@ -105,7 +105,7 @@ def transfer(model: nn.Module, ck: dict[str, Any], worker_dims: dict[str, Any], 
     それ以外の重みは名前と形が同じものだけ写す。
     """
     old_dims = ck.get("dims", {})
-    for k in ("vocab", "vocabHash", "cardStruct", "candidate", "contexts"):
+    for k in ("vocab", "vocabHash", "cardStruct", "contexts"):
         if old_dims.get(k) != worker_dims.get(k):
             raise SystemExit(f"チェックポイントを引き継げません: {k} が違います（{old_dims.get(k)} != {worker_dims.get(k)}）")
     old_version = int(old_dims.get("obsVersion", 0))
@@ -126,6 +126,14 @@ def transfer(model: nn.Module, ck: dict[str, Any], worker_dims: dict[str, Any], 
             "ent_proj.weight": (old_ent, list(layout["entity"])),
             "glob.0.weight": (old_glob, list(layout["global"])),
         }
+        # 候補の列（v6 で種類に discard を足した）。新しい種類の重みは 0 で始める
+        if "candidate" in layout:
+            old_cand = _old_columns(layout, "candidate", old_version)
+            if len(old_cand) != old_dims.get("candidate"):
+                raise SystemExit(f"v{old_version} の候補の列数がチェックポイントと合いません（{len(old_cand)} != {old_dims.get('candidate')}）")
+            remap["cand_proj.weight"] = (old_cand, list(layout["candidate"]))
+        elif old_dims.get("candidate") != worker_dims.get("candidate"):
+            raise SystemExit("候補の次元が違うチェックポイントを引き継げません（layout に candidate が無い）")
     old_state: dict[str, torch.Tensor] = ck["model"]
     new_state = model.state_dict()
     notes: list[str] = []
