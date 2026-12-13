@@ -44,6 +44,8 @@ export interface DecisionResult {
   probs?: number[];
   /** 判断の理由（ルーチンのみ。対戦のログに出す） */
   note?: string;
+  /** 探索で元の手を差し替えられる候補。コンボの継続や進化元の制約を守る。 */
+  searchAllows?: (spec: CandidateSpec) => boolean;
 }
 
 export interface Agent {
@@ -52,8 +54,11 @@ export interface Agent {
   readonly record: boolean;
   /** true の場合、補助課題の正解ラベル（aux）を受け取る */
   readonly wantsAux?: boolean;
-  /** true の場合、メインの候補に「手札を捨てる」を含める（観測には含まれない種類なので、モデルには使わない） */
-  readonly wantsDiscard?: boolean;
+  /**
+   * メインの候補に「手札を捨てる」を含めるか。true: 手札の全部（ルール型）。
+   * 'valuable': 捨てる価値のあるカードだけ（モデル。観測 v6 以上で候補の種類に discard がある）
+   */
+  readonly wantsDiscard?: boolean | 'valuable';
   decide(req: DecisionRequest): Promise<DecisionResult>;
 }
 

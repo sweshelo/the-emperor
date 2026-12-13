@@ -33,9 +33,9 @@
  * 推論は複数試合の要求をまとめてバッチで送る（非同期設計を活かしたベクトル化環境）。
  */
 import { ENV, log } from './env';
-import { DIMS, LAYOUT, VOCAB_IDS, missingFromCatalog, unknownToVocab, type AuxTargets, type Observation } from './encode';
+import { DIMS, DISCARD_IN_OBS, LAYOUT, VOCAB_IDS, missingFromCatalog, unknownToVocab, type AuxTargets, type Observation } from './encode';
 import { LEARNING_MAX_ACTIONS_PER_TURN, runGame } from './game';
-import { SearchAgent } from './search';
+import { SearchAgent, boardCombatSearch, combatSearch, handSearch, projectedSearch, teacherSearch } from './search';
 import { GreedyAgent, RandomAgent, type Agent, type DecisionRequest, type DecisionResult } from './agents';
 import { generateDeckPool, loadDeckPool, type DeckList } from './decks';
 import { MIRROR_DECK, NAMED_DECKS, ROUTINES, deckSource, expandWeighted, parsePilot } from './named-decks';
@@ -110,6 +110,8 @@ function parseResult(r: unknown): DecisionResult {
 class ModelAgent implements Agent {
   readonly name = 'model';
   readonly record = false; // 軌跡は Python 側で推論時に保持する
+  /** 観測 v6 以上なら、価値のある「手札を捨てる」も候補に出す */
+  readonly wantsDiscard = DISCARD_IN_OBS ? ('valuable' as const) : undefined;
   readonly wantsAux = true;
 
   constructor(
@@ -285,11 +287,17 @@ async function demo(cmd: DemoCommand): Promise<void> {
       const p = parsePilot(name);
       if (!p) throw new Error(`unknown pilot: ${name}（${ROUTINES.map(r => r.name).join(', ')}）`);
       const deck: SeatDeck = p.deck === MIRROR_DECK ? MIRROR_DECK : await deckSource(p.deck, pool);
-      return { label: p.label, make: () => p.def.make(p.strict || cmd.strict), base: () => p.def.make(true), search: p.search, deck };
+      // 自動適用は手本収集のみ。明示の +search と席の抽選比率は変えない。
+      const autoCombat = !p.search && p.def.name === 'routine' && p.deck === 'red' && process.env.ML_RED_COMBAT !== '0';
+      return { label: p.label, make: () => p.def.make(p.strict || cmd.strict), base: () => p.def.make(true), search: p.search, autoCombat, deck };
     })
   );
   /** 読みの設定（環境変数で変える）。打ち切り試合の相手は、相手の席のルーチン（性格は固定） */
-  const searchOpts = {
+  const searchOpts = process.env.ML_SEARCH_PROFILE === 'combat' ? combatSearch :
+    process.env.ML_SEARCH_PROFILE === 'combat-board' ? boardCombatSearch :
+    process.env.ML_SEARCH_PROFILE === 'hand' ? handSearch :
+    process.env.ML_SEARCH_PROFILE === 'projected' ? projectedSearch :
+    process.env.ML_SEARCH_PROFILE === 'teacher' ? teacherSearch : {
     candidates: Number(process.env.ML_SEARCH_CANDIDATES ?? 4),
     samples: Number(process.env.ML_SEARCH_SAMPLES ?? 4),
     prob: Number(process.env.ML_SEARCH_PROB ?? 0.2),
@@ -298,8 +306,8 @@ async function demo(cmd: DemoCommand): Promise<void> {
     horizon: process.env.ML_SEARCH_HORIZON ? Number(process.env.ML_SEARCH_HORIZON) : undefined,
   };
   const makeAgent = (me: (typeof defs)[number], other: (typeof defs)[number]): Agent =>
-    me.search
-      ? new SearchAgent(me.make(), { ...searchOpts, rollout: { self: me.base, opp: other.base } }, gameCounter * 7919 + ENV.seed)
+    me.search || me.autoCombat
+      ? new SearchAgent(me.make(), { ...(me.autoCombat ? combatSearch : searchOpts), rollout: { self: me.base, opp: other.base } }, gameCounter * 7919 + ENV.seed)
       : me.make();
   const t0 = performance.now();
   let started = 0;
@@ -308,7 +316,7 @@ async function demo(cmd: DemoCommand): Promise<void> {
       started++;
       const gid = `${ENV.seed}-demo-${gameCounter++}`;
       const first = pickFrom(defs);
-      // 読みどうしの試合は打ち切り試合が両方の席で走って重いので、読みの相手は読みの無いパイロットから選ぶ
+      // 明示の +search 同士は従来通り避ける。赤単の自動適用は抽選後に行う。
       const plain = defs.filter(d => !d.search);
       const pilots = [first, first.search && plain.length ? pickFrom(plain) : pickFrom(defs)];
       const [p0, p1] = pilots;
@@ -332,6 +340,7 @@ async function demo(cmd: DemoCommand): Promise<void> {
         turns: rec.turns,
         decks: rec.decks,
         pilots: pilots.map(p => p.label),
+        searchStats: agents.map(a => a.inner instanceof SearchAgent ? a.inner.stats : null),
         firstPlayer: rec.firstPlayer,
         // 異常終了の試合は勝敗が当てにならないので手本を送らない
         seats: rec.error ? [] : agents.map(a => ({ steps: a.steps })),

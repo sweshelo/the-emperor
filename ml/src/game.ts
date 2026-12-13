@@ -89,6 +89,8 @@ export interface GameOptions {
   resume?: boolean;
   /** このターンに達したら、勝敗をつけずに打ち切る（reason は 'horizon'）。読みの打ち切り試合を短くする */
   stopAtTurn?: number;
+  /** 次のターンの開始処理後、最初のメイン判断の前に盤面を観測する。 */
+  onTurnChange?: (core: Core) => void;
   /**
    * false なら、観測（obs）はエージェントが読んだときにだけ作る。観測を使わないルーチンどうしの
    * 打ち切り試合（読み）で、判断ごとの観測づくりの手間を省く。既定 true（判断ごとに先に作る）
@@ -262,7 +264,9 @@ async function runGameUnsafe(
     }
     // ブロック選択はスタック外で行われるため、いま宣言中のアタッカーを効果元として渡す
     const prompt: PromptContext =
-      choices.type === 'block' && attacker ? { source: attacker, event: 'attack' } : promptContext(core, req.promptId);
+      choices.type === 'block' && attacker
+        ? { source: attacker, event: 'attack' }
+        : { ...promptContext(core, req.promptId), title: choices.title };
     switch (choices.type) {
       case 'option': {
         const specs: CandidateSpec[] = choices.items.map((_, i) => ({ kind: 'pick', optionIndex: i }));
@@ -352,6 +356,7 @@ async function runGameUnsafe(
     let actionsThisTurn = 0;
     let consecutiveErrors = 0;
     while (!result && !failure) {
+      if (core.turn !== lastTurn) opts.onTurnChange?.(core);
       if (opts.stopAtTurn !== undefined && core.turn >= opts.stopAtTurn) {
         horizon = true;
         return;
@@ -365,7 +370,7 @@ async function runGameUnsafe(
         actionsThisTurn = 0;
       }
       const player = core.getTurnPlayer();
-      let candidates = enumerateMainActions(core, player, { discard: agents[seatOf(player.id)].wantsDiscard === true });
+      let candidates = enumerateMainActions(core, player, { discard: agents[seatOf(player.id)].wantsDiscard });
       if (actionsThisTurn >= maxActionsPerTurn) candidates = candidates.filter(c => c.spec.kind === 'turnEnd');
       const i = await decide(
         player.id,

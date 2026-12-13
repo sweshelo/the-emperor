@@ -38,7 +38,8 @@ describe('観測 v5 の列', () => {
     expect(new Set(ENTITY_COLUMNS).size).toBe(ENTITY_COLUMNS.length);
     expect(new Set(GLOBAL_COLUMNS).size).toBe(GLOBAL_COLUMNS.length);
     expect(LAYOUT.entity).toEqual(ENTITY_COLUMNS);
-    for (const name of Object.keys(ADDED_IN)) expect([...ENTITY_COLUMNS, ...GLOBAL_COLUMNS]).toContain(name);
+    // kind: は候補の種類（列ではない）
+    for (const name of Object.keys(ADDED_IN).filter(n => !n.startsWith('kind:'))) expect([...ENTITY_COLUMNS, ...GLOBAL_COLUMNS]).toContain(name);
   });
 
   test('ML_OBS_VERSION=4 では、v5 で足した列を除いた形になる（古いチェックポイントと同じ次元）', async () => {
