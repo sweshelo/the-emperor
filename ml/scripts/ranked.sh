@@ -15,7 +15,7 @@
 #   MODE=standard        freedom / standard / legacy / limited
 #   GAMES=0              試合数（0 で止めるまで）
 #   PARALLEL=1           並行させる AI の数
-#   DECK=red,hitomi,green 使うデッキ（カンマ区切りで試合ごとに順に替える。既定は赤単ラー・ヒトミデメテル・神風テトラ（緑単）の順）
+#   DECK=... 使うデッキ（カンマ区切りで試合ごとに順に替える。既定は学習した 10 デッキ: kok,bukubu,kok-rp,bushin,red,kok-rp-dakki,bushin-crusade,hitomi,green,blue）
 #   NAME="[AI] Emperor"  表示名
 #   CKPT=ml/runs/ppo/latest.pt
 #   RANKED_SERVER_URL=wss://the-fool.fly.dev/
@@ -29,5 +29,5 @@ CKPT=${CKPT:-ml/runs/ppo/latest.pt}
 [ -f "$CKPT" ] || { echo "チェックポイントが見つかりません: $CKPT（CKPT=... で指定）" >&2; exit 1; }
 
 exec bun run ml/src/ranked.ts --py "$PY" --id "$RANKED_PLAYER_ID" --mode "${MODE:-standard}" --games "${GAMES:-0}" \
-  --parallel "${PARALLEL:-1}" --decks "${DECK:-red,hitomi,green}" --name "${NAME:-[AI] Emperor}" --ckpt "$CKPT" \
+  --parallel "${PARALLEL:-1}" --decks "${DECK:-kok,bukubu,kok-rp,bushin,red,kok-rp-dakki,bushin-crusade,hitomi,green,blue}" --name "${NAME:-[AI] Emperor}" --ckpt "$CKPT" \
   --server "${RANKED_SERVER_URL:-wss://the-fool.fly.dev/}" --think-ms "${THINK_MS:-200}" --pause-sec "${PAUSE_SEC:-5}" -- "$@"

@@ -11,6 +11,9 @@
 #   routine-chinju   珍獣のルーチン（routine-chinju-noise で性格を抽選。判断の理由つきのログを ml/runs/live/ に保存）
 #   routine-generic  汎用ルーチン。デッキは 台帳（ml/data/decks.jsonl）のセット decks-2 から抽選（--deck-name 名前 で固定、--deck で別のプール）。
 #                    判断の理由つきのログを ml/runs/live/ に保存する（routine-generic-noise で性格を抽選）
+#   routine-bushin / routine-shiseiju / routine-himiko / routine-bukubu / routine-kok
+#                    デッキ専用 playbook（ml/docs/deck-routines.md）。DECK でバリエーション
+#                    （bushin-crusade / shiseiju（加速装置版） / kok-rp / kok-rp-dakki）
 #   greedy / random  モデルなしで接続を試す
 # ルーム ID を省略すると、ルームを作って ID を表示し、相手の参加を待つ。
 #
@@ -53,6 +56,8 @@ else
   DEFAULT_NAME=ルーチン
   case "$POLICY" in greedy | random) DEFAULT_NAME=$POLICY ;; esac
   DECK_ARGS=()
-  case "$POLICY" in routine-generic*) [ -n "${DECK:-}" ] && DECK_ARGS=(--deck-name "$DECK") ;; esac
+  case "$POLICY" in routine-generic* | routine-bushin* | routine-shiseiju* | routine-himiko* | routine-bukubu* | routine-kok*)
+    [ -n "${DECK:-}" ] && DECK_ARGS=(--deck-name "$DECK") ;;
+  esac
   run bun run ml/src/live/main.ts --policy "$POLICY" --name "${NAME:-$DEFAULT_NAME}" ${DECK_ARGS[@]+"${DECK_ARGS[@]}"} ${ROOM[@]+"${ROOM[@]}"} "$@"
 fi

@@ -68,7 +68,7 @@ def compute_gae(
     for t in reversed(range(T)):
         v = ep.steps[t].v
         next_v = ep.steps[t + 1].v if t + 1 < T else 0.0
-        r = ep.reward if t == T - 1 else 0.0
+        r = (ep.reward if t == T - 1 else 0.0) + ep.steps[t].r
         if phis is not None and beta:
             next_phi = phis[t + 1] if t + 1 < T else 0.0
             r += beta * (gamma * next_phi - phis[t])

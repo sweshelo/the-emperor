@@ -42,6 +42,7 @@ from coj_ml.evalsuite import EvalSpec  # noqa: E402
 from coj_ml.model import Dims, PolicyValueNet, act, collate, model_device  # noqa: E402
 from coj_ml.selfplay import JSON_BACKEND, Episode, Worker, collect_demos, respawn  # noqa: E402
 from train import resolve_device  # noqa: E402
+from coj_ml import livedata  # noqa: E402
 
 
 def compact(obs: dict[str, Any]) -> dict[str, Any]:
@@ -176,6 +177,8 @@ def main() -> None:
     ap.add_argument("--resume", default=None, help="模倣学習の続きから（bc.py の latest.pt）")
     ap.add_argument("--hours", type=float, default=0, help="この時間を超えたら終了する。0 は無制限")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--worker-salt", type=int, help="比較実験用に対局ワーカーの乱数系列を固定")
+    ap.add_argument("--reset-optimizer", action="store_true", help="再開時に Adam の状態を初期化")
     ap.add_argument("--d", type=int, default=None, help="モデルの幅。新規は 128（train.py と同じ）。再開時はチェックポイントの値")
     ap.add_argument("--layers", type=int, default=None, help="Transformer の層数。新規は 4。再開時はチェックポイントの値")
     ap.add_argument("--id-dropout", type=float, default=0.15)
@@ -195,6 +198,16 @@ def main() -> None:
         action="store_true",
         help="学習中に次のラウンドの手本を作らない（既定は作る。CPU の試合と GPU の学習を同時に進める）",
     )
+    ap.add_argument(
+        "--live-data",
+        default="",
+        help="実戦の記録（カンマ区切りのファイル・ディレクトリ。対戦サーバの MATCH_RECORD_DIR）。人の手を手本に混ぜる。"
+        " チャット欄で 👎 が多かった手は手本にしない",
+    )
+    ap.add_argument("--live-weight", type=int, default=2, help="人の手本を 1 ラウンドに何回ずつ学習するか（ルーチンの手本は 1 回）")
+    ap.add_argument("--live-every", type=int, default=5, help="このラウンドごとに新しい記録を探す")
+    ap.add_argument("--live-only-wins", action="store_true", help="勝った側の人の手だけを手本にする")
+    ap.add_argument("--live-keep-bad", action="store_true", help="👎 が多かった手も手本にする（比較用）")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -211,7 +224,7 @@ def main() -> None:
     if args.upgrade_obs:
         env.pop("ML_OBS_VERSION", None)
     os.environ.update(env)
-    salt = int(time.time()) % 100000
+    salt = args.worker_salt if args.worker_salt is not None else int(time.time()) % 100000
     def worker_seed(i: int, gen: int = 0) -> int:
         return args.seed * 1000 + salt * 100 + i + 1 + gen * 1_000_003
 
@@ -267,8 +280,10 @@ def main() -> None:
         start = 0
         demo_games = 0
         if ck:
-            if same_shape:
+            if same_shape and not args.reset_optimizer:
                 opt.load_state_dict(ck["opt"])
+        print(f"worker salt={salt} Adam states={len(opt.state)}", flush=True)
+        if ck:
             for group in opt.param_groups:
                 group["lr"] = args.lr
             start = ck.get("bc_round", -1) + 1
@@ -304,6 +319,24 @@ def main() -> None:
 
         end = start + args.rounds
         buffer: deque[Sample] = deque(maxlen=args.buffer)
+        # 人の手本（実戦の記録から。バッファとは別に持ち、捨てない）
+        live_paths = [p.strip() for p in args.live_data.split(",") if p.strip()]
+        live_seen: set[str] = set()
+        live_samples: list[Sample] = []
+
+        def load_live() -> dict[str, Any]:
+            new_files = livedata.settled_files(live_paths, live_seen)
+            if not new_files:
+                return {}
+            eps, summary = livedata.convert(new_files, env, side="human")
+            live_seen.update(new_files)
+            rows, st = livedata.bc_samples(eps, only_wins=args.live_only_wins, keep_bad=args.live_keep_bad)
+            live_samples.extend(Sample(compact(o), a, z, [], np.zeros(0, dtype=np.int16)) for o, a, z in rows)
+            st["files"] = len(new_files)
+            st["unmatched"] = summary.get("stats", {}).get("unmatched", 0)
+            print(f"live: 記録 {len(new_files)} から人の手本 {st['samples']}（👎 で除外 {st['bad_skipped']}）、合計 {len(live_samples)}", flush=True)
+            return st
+
         for rnd in range(start, end):
             if time.time() > deadline:
                 print("time budget reached", flush=True)
@@ -322,8 +355,11 @@ def main() -> None:
             demo_games += len(results) - errors
             held_out = validate(model, new, args.batch_size, args.value_coef, args.aux_coef, args.deck_coef) if new else {}
             buffer.extend(new)
+            live_stats = load_live() if live_paths and args.live_every > 0 and (rnd - start) % args.live_every == 0 else {}
+            held_live = validate(model, live_samples, args.batch_size, args.value_coef, args.aux_coef, args.deck_coef) if live_samples else {}
             t1 = time.time()
-            train_stats = train_epochs(model, opt, list(buffer), args) if buffer else {}
+            train_set = list(buffer) + live_samples * max(0, args.live_weight)
+            train_stats = train_epochs(model, opt, train_set, args) if train_set else {}
             t_train = time.time() - t1
             rec: dict[str, Any] = {
                 "round": rnd,
@@ -334,6 +370,7 @@ def main() -> None:
                 "buffer": len(buffer),
                 "record": skipped,
                 "held_out": held_out,
+                **({"live": {**live_stats, "total": len(live_samples), "fit": held_live}} if live_samples else {}),
                 "train": train_stats,
                 "time": {"demo": round(t_demo, 1), "wait": round(t_wait, 1), "train": round(t_train, 1)},
             }
@@ -342,6 +379,7 @@ def main() -> None:
                 f"held-out acc={held_out.get('acc', 0):.3f} ce={held_out.get('policy_ce', 0):.3f} "
                 f"vmse={held_out.get('value_mse', 0):.3f} vsign={held_out.get('value_sign', 0):.3f} "
                 + (f"deck_mass={held_out.get('deck_mass', 0):.3f} " if "deck_mass" in held_out else "")
+                + (f"human acc={held_live.get('acc', 0):.3f}({len(live_samples)}) " if live_samples else "")
                 + f"| train acc={train_stats.get('acc', 0):.3f} demo={t_demo:.0f}s wait={t_wait:.0f}s train={t_train:.0f}s"
             )
             if will_eval:

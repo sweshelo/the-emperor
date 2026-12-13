@@ -52,6 +52,8 @@ class Step:
     aux: list[int] = field(default_factory=list)
     # 補助課題（belief）: 相手のまだ見ていない残りカード全体（1 枚ごとの語彙インデックス）
     aux_deck: list[int] = field(default_factory=list)
+    # その手に付く途中の報酬（実戦でチャット欄の 👎 が多かった手の罰など。自己対戦では 0）
+    r: float = 0.0
 
 
 @dataclass

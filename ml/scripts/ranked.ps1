@@ -6,7 +6,7 @@
   キューに入り、マッチングが成立したらその試合を行う。-Games 回（0 なら止めるまで）繰り返す。
   -Parallel N で同じアカウントの AI を N 体まで並行させる。自分の AI 同士がマッチングしないよう、キューで待つのは常に 1 体だけで、
   その AI の試合が決まると次の AI がキューに入る（試合は並行で進む）。
-  デッキは -Deck の並びを試合ごとに順に使う（既定は 赤単ラー → ヒトミデメテル → 神風テトラ（緑単））。
+  デッキは -Deck の並びを試合ごとに順に使う（既定は学習した 10 デッキ: KoK → ぶくぶ → KoK赤紫 → 武身 → 赤単 → 妲己版 → クルセイド → ヒトミ → 緑単 → 青単）。
   試合ごとに、サーバとのやり取りをすべて ml/data/ranked/<日時>-<モード>-s<枠>.jsonl に記録する（人間の手を学ぶための材料）。
   判断のログは ml/runs/live/ranked-<日時>-<モード>-s<枠>.log。
   AI ごとに、失敗（キューに入れない・接続が切れる・試合が始まらない）が 3 回続いたらその AI を止める。全部止めるときは Ctrl+C。
@@ -31,7 +31,7 @@ param(
   [string]$Mode = 'standard',
   [int]$Games = 0,                                   # 試合数（0 で止めるまで）
   [int]$Parallel = 1,                                # 並行させる AI の数
-  [string]$Deck = 'red,hitomi,green',               # 使うデッキ（カンマ区切りで試合ごとに順に替える）。red / green / hitomi / blue（モデルが学習したデッキ）
+  [string]$Deck = 'kok,bukubu,kok-rp,bushin,red,kok-rp-dakki,bushin-crusade,hitomi,green,blue', # 使うデッキ（カンマ区切りで試合ごとに順に替える。モデルが学習した 10 デッキ）
   [string]$Name = '[AI] Emperor',                    # 表示名
   [string]$Ckpt = 'ml/runs/ppo/latest.pt',
   [string]$Server = '',                              # 既定は環境変数 RANKED_SERVER_URL、無ければ wss://the-fool.fly.dev/

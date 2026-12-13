@@ -31,6 +31,7 @@ from coj_ml.cards import DEFAULT_CARDS, DEFAULT_EMB, load_card_tables  # noqa: E
 from coj_ml.model import Dims, PolicyValueNet, act  # noqa: E402
 from coj_ml.ppo import Potential, PPOConfig, update  # noqa: E402
 from coj_ml.selfplay import JSON_BACKEND, Worker, play, respawn, summarize  # noqa: E402
+from coj_ml import livedata  # noqa: E402
 
 
 def resolve_device(name: str) -> torch.device:
@@ -143,6 +144,16 @@ def main() -> None:
         default=0,
         help="β をこのイテレーション数かけて 0 まで直線的に下げる（0 は一定）。開始点はチェックポイントに保存し、再開しても引き継ぐ",
     )
+    ap.add_argument(
+        "--live-data",
+        default="",
+        help="実戦の記録（カンマ区切りのファイル・ディレクトリ。対戦サーバの MATCH_RECORD_DIR やランクマッチの ml/data/ranked）。"
+        " AI 側の手を PPO の軌跡に混ぜる（1 つの記録は 1 回だけ使う。使った記録はチェックポイントに残す）",
+    )
+    ap.add_argument("--live-every", type=int, default=1, help="このイテレーションごとに新しい記録を探す")
+    ap.add_argument("--live-max", type=int, default=64, help="1 イテレーションに混ぜる実戦の軌跡の上限")
+    ap.add_argument("--live-penalty", type=float, default=0.5, help="チャット欄で 👎 が多かった AI の手に足す負の報酬")
+    ap.add_argument("--live-bonus", type=float, default=0.0, help="👍 が多かった AI の手に足す正の報酬（既定 0）")
     args = ap.parse_args()
     mix = [o.strip() for o in args.mix.split(",") if o.strip()]
     eval_specs = [EvalSpec.parse(o) for o in args.eval_opponents.split(",") if o.strip()]
@@ -267,6 +278,11 @@ def main() -> None:
     shaping_start = start
     if ck and ck.get("shaping") == args.shaping and ck.get("shaping_start") is not None:
         shaping_start = ck["shaping_start"]
+    # 実戦の記録: 使ったファイル（再開しても使い直さない）と、まだ混ぜていない軌跡
+    live_paths = [p.strip() for p in args.live_data.split(",") if p.strip()]
+    live_seen: set[str] = set(ck.get("live_seen", [])) if ck else set()
+    live_queue: list = []
+    live_total = 0
 
     def shaping_beta(it: int) -> float:
         if potential is None:
@@ -330,6 +346,27 @@ def main() -> None:
             )
             t_play = time.time() - t0
             torch.set_num_threads(train_threads)
+            live_info: dict = {}
+            if live_paths and args.live_every > 0 and (it - start) % args.live_every == 0:
+                new_files = livedata.settled_files(live_paths, live_seen)
+                if new_files:
+                    eps, summary = livedata.convert(new_files, env, side="ai")
+                    live_queue.extend(livedata.ppo_episodes(eps, args.live_penalty, args.live_bonus))
+                    live_seen.update(new_files)
+                    live_info["converted"] = summary.get("stats", {})
+            if live_queue:
+                take, live_queue = live_queue[: args.live_max], live_queue[args.live_max :]
+                livedata.fill_logp_v(model, take)
+                episodes = episodes + take
+                live_total += len(take)
+                live_info.update(
+                    {
+                        "episodes": len(take),
+                        "wins": sum(1 for e in take if e.reward > 0),
+                        "bad_steps": sum(1 for e in take for st in e.steps if st.r < 0),
+                        "total": live_total,
+                    }
+                )
             beta = shaping_beta(it)
             stats = update(model, opt, episodes, cfg, potential, beta)
             sync_infer_model()
@@ -345,6 +382,8 @@ def main() -> None:
                 "games_per_sec": round(len(results) / max(t_play, 1e-6), 2),
                 "total_games": total_games,
             }
+            if live_info:
+                rec["live"] = live_info
             line = (
                 f"[iter {it:4d}] {opponent:7s} games={len(results)} total={total_games} "
                 f"({rec['games_per_sec']}/s) samples={stats.get('samples', 0)} "
@@ -352,6 +391,7 @@ def main() -> None:
                 f"aux_r10={stats.get('aux_recall10', 0):.3f} "
                 + (f"deck_mass={stats.get('deck_mass', 0):.3f} " if args.belief else "")
                 + (f"shaping={beta:.2f} " if potential is not None else "")
+                + (f"live={live_info['episodes']}({live_info['wins']}勝) " if "episodes" in live_info else "")
                 + f"play={t_play:.1f}s train={t_train:.1f}s"
             )
             if (it + 1) % args.eval_every == 0 and args.eval_games > 0:
@@ -361,7 +401,7 @@ def main() -> None:
             print(line, flush=True)
             metrics.write(json.dumps(rec, ensure_ascii=False) + "\n")
             metrics.flush()
-            ck = {"model": model.state_dict(), "opt": opt.state_dict(), "iter": it, "total_games": total_games, "dims": workers[0].dims, "vocab": vocab, "text_dim": text_dim, "cards": card_meta, "args": vars(args), "shaping": args.shaping, "shaping_start": shaping_start}
+            ck = {"model": model.state_dict(), "opt": opt.state_dict(), "iter": it, "total_games": total_games, "dims": workers[0].dims, "vocab": vocab, "text_dim": text_dim, "cards": card_meta, "args": vars(args), "shaping": args.shaping, "shaping_start": shaping_start, "live_seen": sorted(live_seen)}
             torch.save(ck, out / "latest.pt")
             if (it + 1) % args.eval_every == 0:
                 torch.save(ck, out / f"ckpt_{it:04d}.pt")

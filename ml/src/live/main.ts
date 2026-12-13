@@ -25,6 +25,10 @@
  *   ロックを取ってからキューに入り、マッチングが成立したら（相手は自分の AI ではない）ロックを放す。
  *   持ち主のプロセスが居なくなったロックは取り直す。
  * --start-timeout <秒>（既定 120）: マッチングが成立したのに試合が始まらなければ、あきらめて終了コード 3 で終わる。
+ * --opponent-grace <秒>（既定 30）: 相手が切断してからこの時間戻らなければ、試合を打ち切って終了コード 4 で終わる
+ *   （AI が抜けるとルームが空になり、サーバが片付ける）。
+ * --idle-timeout <秒>（既定 600）: サーバから何も届かないままこの時間が過ぎたら（相手の放置）、打ち切って終了コード 4 で終わる。
+ *   サーバの管理画面から試合を打ち切られたときも、終了コード 4 で終わる。
  *
  * --guard: 明らかな悪手（リーサルの見逃し・殴り忘れ・負ける見込みのアタックとブロック。src/blunders.ts）を別の手に替える。
  * --eval: 評価器（src/evaluator.ts）でメインの操作のどのカードで行うかを選び直す。影 Core の上で試すので不正にはならない。
@@ -57,10 +61,10 @@ import { BLUE_MONO_DECK, BlueRoutineAgent, STRICT_BLUE_PERSONALITY, sampleBluePe
 import { GenericRoutineAgent, STRICT_GENERIC_PERSONALITY, sampleGenericPersonality } from '../routine-generic';
 import { CHINJU_DECK, ChinjuRoutineAgent, STRICT_CHINJU_PERSONALITY, sampleChinjuPersonality } from '../routine-chinju';
 import { connectStdioModel } from '../stdio-model';
-import { NAMED_DECKS, namedDeck } from '../named-decks';
+import { NAMED_DECKS, findRoutine, namedDeck } from '../named-decks';
 import { deckNameMatches } from '../deck-registry';
 import { deckProblems, generateDeckPool, loadDeckPool, type DeckList } from '../decks';
-import { LivePlayer, type OutMessage } from './player';
+import { LivePlayer, UNFINISHED_REASONS, type OutMessage } from './player';
 import { join } from 'node:path';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -94,6 +98,8 @@ const { values: args } = parseArgs({
     record: { type: 'string' },
     'queue-lock': { type: 'string' },
     'start-timeout': { type: 'string', default: '120' },
+    'opponent-grace': { type: 'string', default: '30' },
+    'idle-timeout': { type: 'string', default: '600' },
   },
 });
 
@@ -101,6 +107,16 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'obj
 
 /** 決着のあと、接続を保っておく時間 */
 const SESSION_LINGER_MS = 5000;
+
+/** ROUTINES にある、上で個別に扱っていないルーチン（routine-deck.ts の playbook） */
+function deckRoutine(): { def: NonNullable<ReturnType<typeof findRoutine>>; noise: boolean } | undefined {
+  const policy = args.policy ?? '';
+  const noise = policy.endsWith('-noise');
+  const def = findRoutine(noise ? policy.slice(0, -'-noise'.length) : policy);
+  if (!def?.deck || !PLAYBOOK_ROUTINES.has(def.name)) return undefined;
+  return { def, noise };
+}
+const PLAYBOOK_ROUTINES = new Set(['routine-bushin', 'routine-shiseiju', 'routine-himiko', 'routine-bukubu', 'routine-kok']);
 
 async function makeBaseAgent(): Promise<Agent> {
   if (args.policy === 'greedy') return new GreedyAgent();
@@ -117,6 +133,9 @@ async function makeBaseAgent(): Promise<Agent> {
   if (args.policy === 'routine-chinju-noise') return new ChinjuRoutineAgent(sampleChinjuPersonality());
   if (args.policy === 'routine-generic') return new GenericRoutineAgent(STRICT_GENERIC_PERSONALITY);
   if (args.policy === 'routine-generic-noise') return new GenericRoutineAgent(sampleGenericPersonality());
+  // デッキ専用 playbook（routine-bushin など。named-decks.ts の ROUTINES）。-noise で性格を抽選
+  const def = deckRoutine();
+  if (def) return def.def.make(!def.noise);
   return connectStdioModel();
 }
 
@@ -157,6 +176,9 @@ async function pickDeck(): Promise<DeckList> {
     return deck;
   }
   if (isChinju && !args.deck) return CHINJU_DECK;
+  // デッキ専用 playbook：--deck-name があればそれ（バリエーション）、なければ規定のデッキ
+  const playbook = deckRoutine();
+  if (playbook && !args.deck) return namedDeck(args['deck-name'] ?? playbook.def.deck ?? '');
   if (args.policy?.startsWith('routine-green') && !args.deck) return GREEN_MONO_DECK;
   if (args.policy?.startsWith('routine-hitomi') && !args.deck) return HITOMI_DEMETER_DECK;
   if (args.policy?.startsWith('routine-blue') && !args.deck) return BLUE_MONO_DECK;
@@ -313,7 +335,7 @@ function releaseQueueLock(path: string): void {
 }
 
 async function main(): Promise<void> {
-  const logFile = args['log-file'] ?? (isGeneric || isChinju ? defaultLogFile() : undefined);
+  const logFile = args['log-file'] ?? (isGeneric || isChinju || deckRoutine() ? defaultLogFile() : undefined);
   if (logFile) {
     setLogFile(resolveFromCwd(logFile));
     log(`[live] ログ: ${resolveFromCwd(logFile)}`);
@@ -378,6 +400,8 @@ async function main(): Promise<void> {
       // COJ に行動数の制限は無い（ユーザー）
       maxActionsPerTurn: Infinity,
       maxMulligans: Number(args['max-mulligans']),
+      opponentGraceMs: Number(args['opponent-grace']) * 1000,
+      idleMs: Number(args['idle-timeout']) * 1000,
     },
     send,
     agent
@@ -430,6 +454,11 @@ async function main(): Promise<void> {
     `[live] 判断 ${agent.tally.decisions}、悪手 ${count(agent.tally.blunders)}、疑い ${count(agent.tally.suspects)}` +
       (guard ? `、安全網が直した ${count(guard.stats.fixed)}` : '')
   );
+  if (UNFINISHED_REASONS.has(result.reason)) {
+    // 決着がつかないまま終わった（相手が居ない・打ち切られた）ので、演出を待たずに抜ける
+    ws.close();
+    process.exit(4);
+  }
   // 決着の直後に抜けると、相手の画面では決着の演出の途中で AI が切断したことになる。しばらく接続を保ってから抜ける
   await sleep(SESSION_LINGER_MS);
   ws.close();
