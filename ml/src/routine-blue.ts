@@ -30,6 +30,7 @@ import {
   prepareDrive,
   units,
 } from './routine-common';
+import { registryDeck } from './deck-registry';
 
 const BLUE_COLOR = 3;
 /** レヴィアタンが湧く条件（捨札の青の枚数） */
@@ -60,16 +61,8 @@ export const BLUE = {
 } as const;
 
 /** 規定のデッキ（ユーザー指定のリスト） */
-export const BLUE_MONO_DECK: DeckList = {
-  name: 'テトラ海洋',
-  cards: [
-    '1-2-038', '1-2-038', '1-2-038', '2-0-017', '2-0-017', '2-0-017', '2-0-315', '2-0-315', '2-0-315', '2-0-318',
-    '2-0-318', '2-0-318', '2-2-014', '2-2-014', '2-2-014', '2-2-017', '2-2-017', '2-2-017', '2-3-011', '2-3-011',
-    '2-3-011', '2-3-015', '2-3-015', '2-3-015', '2-3-118', '2-3-118', '2-3-118', '2-3-218', 'PR-055', 'PR-055',
-    'PR-055', 'PR-034', 'PR-034', 'PR-034', 'PR-227', 'PR-227', 'PR-227', 'PR-159', 'PR-159', 'PR-159',
-  ],
-  jokers: [BLUE.ruin, BLUE.meisatsu],
-};
+/** 規定のデッキ（中身は台帳 ml/data/decks.jsonl の blue） */
+export const BLUE_MONO_DECK: DeckList = registryDeck('blue');
 
 export type BlueRole =
   | 'vody'
@@ -866,7 +859,10 @@ export class BlueRoutineAgent implements Agent {
 
     // ⑦ アタック（負けないアタックだけ）
     const oppBlockers = units(me.opponent.field).filter(canBlock);
-    for (const u of units(me.field).filter(canAttackNow).sort((a, b) => b.currentBP - a.currentBP)) {
+    // 素通りなら小型から通し、反撃に備えて大型を残す。
+    const attackers = units(me.field).filter(canAttackNow);
+    attackers.sort((a, b) => oppBlockers.length ? b.currentBP - a.currentBP : a.currentBP - b.currentBP);
+    for (const u of attackers) {
       const i = find(s => s.kind === 'attack' && s.card?.id === u.id);
       if (i < 0) continue;
       const safe = attackThreats(u, oppBlockers, 0).length === 0 || this.rng() < this.personality.riskyAttack;

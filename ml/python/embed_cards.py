@@ -8,6 +8,9 @@
 
 出力は語彙順の float32 行列 [語彙数, dim]。0 行目（パディング）・1 行目（不明）とテキストのないカードはゼロ。
 --dim を指定すると PCA で次元を落とす（既定 64）。
+
+注意: 2026-12-13 から学習で使う ml/cards/cards-emb.npy は v3（ml/lab/kernel_emb.py で作る）。
+このスクリプトの既定（--text v1）で上書きすると以前の埋め込みに戻る。
 """
 
 from __future__ import annotations
@@ -19,6 +22,8 @@ import re
 from pathlib import Path
 
 import numpy as np
+
+from card_text import embed_text
 
 
 def clean(text: str) -> str:
@@ -63,20 +68,26 @@ def main() -> None:
     ap.add_argument("--model", default="intfloat/multilingual-e5-small")
     ap.add_argument("--dim", type=int, default=64, help="PCA 後の次元。0 で落とさない")
     ap.add_argument("--batch", type=int, default=64)
+    ap.add_argument(
+        "--text",
+        default="v1",
+        choices=["v1", "v2"],
+        help="v1: カード名＋本文そのまま（cards-emb.npy）。v2: 能力名・カード名を除き、括弧書きを card_text.py の決まりで整えた本文",
+    )
     args = ap.parse_args()
 
     table = json.loads(Path(args.cards).read_text(encoding="utf-8"))
     rows = table["rows"]
     vocab = len(table["struct"])
     has = [r for r in rows if r["text"].strip()]
-    texts = [f"{r['name']}。{clean(r['text'])}" for r in has]
+    texts = [f"{r['name']}。{clean(r['text'])}" if args.text == "v1" else (embed_text(r["text"], r["name"]) or clean(r["text"])) for r in has]
     raw = hash_embed(texts) if args.backend == "hash" else st_embed(texts, args.model, args.batch)
     red = pca(raw, args.dim)
     emb = np.zeros((vocab, red.shape[1]), dtype=np.float32)
     for r, v in zip(has, red):
         emb[r["index"]] = v
     np.save(args.out, emb)
-    meta = {"vocabHash": table["vocabHash"], "backend": args.backend, "model": args.model if args.backend == "st" else None, "dim": int(emb.shape[1])}
+    meta = {"vocabHash": table["vocabHash"], "backend": args.backend, "model": args.model if args.backend == "st" else None, "dim": int(emb.shape[1]), "text": args.text}
     Path(args.out).with_suffix(".json").write_text(json.dumps(meta), encoding="utf-8")
     print(f"{len(has)} 枚のテキストを埋め込み → {args.out} {emb.shape}（{args.backend}）")
 

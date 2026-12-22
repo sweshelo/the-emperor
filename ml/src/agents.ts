@@ -2,7 +2,7 @@
  * エージェントのインタフェースと、学習不要のベースラインエージェント。
  */
 import type { Core } from '@/package/core/index';
-import type { CandidateSpec, DecisionContext, Observation, PromptContext } from './encode';
+import type { AuxTargets, CandidateSpec, DecisionContext, Observation, PromptContext } from './encode';
 import type { Knowledge } from './knowledge';
 
 /**
@@ -18,10 +18,10 @@ export interface DecisionRequest {
   ctx: DecisionContext;
   obs: Observation;
   /**
-   * 補助課題の正解ラベル（相手の非公開カードの語彙インデックス）。
+   * 補助課題の正解ラベル（相手の非公開カード・残りカード全体の語彙インデックス）。
    * 学習時の答え合わせ専用で、判断に使ってはならない。wantsAux のエージェントにだけ渡される。
    */
-  aux?: number[];
+  aux?: AuxTargets;
   /** 候補数（obs.cf.length と同じ） */
   n: number;
   /** 候補の種類（ヒューリスティック用） */
@@ -44,6 +44,8 @@ export interface DecisionResult {
   probs?: number[];
   /** 判断の理由（ルーチンのみ。対戦のログに出す） */
   note?: string;
+  /** 探索で元の手を差し替えられる候補。コンボの継続や進化元の制約を守る。 */
+  searchAllows?: (spec: CandidateSpec) => boolean;
 }
 
 export interface Agent {
@@ -52,8 +54,11 @@ export interface Agent {
   readonly record: boolean;
   /** true の場合、補助課題の正解ラベル（aux）を受け取る */
   readonly wantsAux?: boolean;
-  /** true の場合、メインの候補に「手札を捨てる」を含める（観測には含まれない種類なので、モデルには使わない） */
-  readonly wantsDiscard?: boolean;
+  /**
+   * メインの候補に「手札を捨てる」を含めるか。true: 手札の全部（ルール型）。
+   * 'valuable': 捨てる価値のあるカードだけ（モデル。観測 v6 以上で候補の種類に discard がある）
+   */
+  readonly wantsDiscard?: boolean | 'valuable';
   decide(req: DecisionRequest): Promise<DecisionResult>;
 }
 

@@ -16,7 +16,7 @@ import { ENV, log, resolveFromCwd } from './env';
 import { parseArgs } from 'node:util';
 import { appendFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { runGame } from './game';
+import { drawGameSeed, runGame } from './game';
 import { HeadlessRoom } from './room';
 import { GreedyAgent, RandomAgent, type Agent } from './agents';
 import { generateDeckPool, loadDeckPool } from './decks';
@@ -100,7 +100,7 @@ async function main(): Promise<void> {
     const deck1 = pool[Math.floor(Math.random() * pool.length)];
     if (!deck0 || !deck1) throw new Error('deck pool is empty');
     for (const seatA of [0, 1]) {
-      const room = new HeadlessRoom('bench');
+      const room = new HeadlessRoom('bench', { seed: drawGameSeed() });
       const recorder = new WindowRecorder(room);
       const make = (kind: string, useEval: boolean): Agent =>
         useEval ? new EvaluatorAgent(baseAgent(kind), () => recorder, opts) : baseAgent(kind);

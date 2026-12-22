@@ -11,7 +11,7 @@
  *   routine-generic は汎用ルーチン（デッキはプールから）。どのルーチンも `名前@デッキ` でデッキを指定できる
  *   （例 routine-generic@red、routine-generic@decks-2/赤単。named-decks.ts の parsePilot）
  *   modelDecks: モデルの席のデッキを、この一覧から試合ごとに抽選する。省略・空ならプールから。
- *   項目は規定のデッキの名前（red など）、pool、ml/data/<名前>.json のプール（試合ごとにその中から抽選）、
+ *   項目は規定のデッキの名前（red など）、pool、台帳（ml/data/decks.jsonl）のセットか ml/data/<名前>.json のプール（試合ごとにその中から抽選）、
  *   `<プール>/<デッキ名>` のどれでもよく、末尾の `*N` で重みを付けられる（例 ["red","green","hitomi","blue","decks-2-train*4"]）
  *   相手のパイロットのデッキを mirror にすると、その試合のモデルと同じデッキで戦う（例 routine-generic@mirror）
  *   {"cmd":"demo","games":N,"concurrency":C,"pilots":["routine","routine-green"],"strict":false}
@@ -21,23 +21,25 @@
  *   {"cmd":"quit"}
  *
  * Worker → Python
- *   {"t":"hello","dims":{...},"vocab":[...],"seed":S}
+ *   {"t":"hello","dims":{...},"layout":{...},"vocab":[...],"seed":S}
  *
  * 環境変数 ML_VOCAB に語彙ファイル（カードIDの JSON 配列）を渡すと、その並びで観測を作る。
  * 学習再開時に、チェックポイントの語彙とカタログの差でインデックスがずれるのを防ぐ。
  *   {"t":"infer","reqs":[{"gid":"..","seat":0,"obs":{...}}, ...]}
  *   {"t":"game","gid":"..","winner":0|1|null,"reason":"..","turns":T,"modelSeats":[0,1],...}
- *   {"t":"demo","gid":"..","winner":0|1|null,"reason":"..","turns":T,"decks":[..],"pilots":[..],"seats":[{"steps":[{"obs":..,"a":0,"aux":[..]}]},..],"stats":{..}}
+ *   {"t":"demo","gid":"..","winner":0|1|null,"reason":"..","turns":T,"decks":[..],"pilots":[..],"seats":[{"steps":[{"obs":..,"a":0,"aux":{"h":[..],"d":[..]}}]},..],"stats":{..}}
  *   {"t":"done","games":N,"seconds":S}
  *
  * 推論は複数試合の要求をまとめてバッチで送る（非同期設計を活かしたベクトル化環境）。
  */
 import { ENV, log } from './env';
-import { DIMS, VOCAB_IDS, missingFromCatalog, unknownToVocab, type Observation } from './encode';
-import { runGame } from './game';
+import { DIMS, DISCARD_IN_OBS, LAYOUT, VOCAB_IDS, missingFromCatalog, unknownToVocab, type AuxTargets, type Observation } from './encode';
+import { LEARNING_MAX_ACTIONS_PER_TURN, runGame } from './game';
+import { SearchAgent, boardCombatSearch, combatSearch, handSearch, projectedSearch, teacherSearch } from './search';
 import { GreedyAgent, RandomAgent, type Agent, type DecisionRequest, type DecisionResult } from './agents';
 import { generateDeckPool, loadDeckPool, type DeckList } from './decks';
 import { MIRROR_DECK, NAMED_DECKS, ROUTINES, deckSource, expandWeighted, parsePilot } from './named-decks';
+import { deckSetNames } from './deck-registry';
 import { RecordingAgent, emptyDemoStats } from './demo';
 import { POTENTIAL_FEATURES } from './potential';
 
@@ -49,7 +51,7 @@ interface PendingRequest {
   gid: string;
   seat: number;
   obs: Observation;
-  aux: number[] | undefined;
+  aux: AuxTargets | undefined;
   greedy: boolean;
   resolve: (r: DecisionResult) => void;
 }
@@ -108,6 +110,8 @@ function parseResult(r: unknown): DecisionResult {
 class ModelAgent implements Agent {
   readonly name = 'model';
   readonly record = false; // 軌跡は Python 側で推論時に保持する
+  /** 観測 v6 以上なら、価値のある「手札を捨てる」も候補に出す */
+  readonly wantsDiscard = DISCARD_IN_OBS ? ('valuable' as const) : undefined;
   readonly wantsAux = true;
 
   constructor(
@@ -241,7 +245,7 @@ async function play(cmd: PlayCommand): Promise<void> {
       const modelSeats = baseline ? [modelSeat] : [0, 1];
       running++;
       bridge.waitingCapacity = Math.max(1, cmd.opponent === 'self' ? running : Math.ceil(running / 2));
-      const rec = await runGame(decks, [seatAgent(0), seatAgent(1)], { gameId: gid });
+      const rec = await runGame(decks, [seatAgent(0), seatAgent(1)], { gameId: gid, maxActionsPerTurn: LEARNING_MAX_ACTIONS_PER_TURN });
       running--;
       bridge.waitingCapacity = Math.max(1, running);
       send({
@@ -283,21 +287,44 @@ async function demo(cmd: DemoCommand): Promise<void> {
       const p = parsePilot(name);
       if (!p) throw new Error(`unknown pilot: ${name}（${ROUTINES.map(r => r.name).join(', ')}）`);
       const deck: SeatDeck = p.deck === MIRROR_DECK ? MIRROR_DECK : await deckSource(p.deck, pool);
-      return { label: p.label, make: () => p.def.make(p.strict || cmd.strict), deck };
+      // 自動適用は手本収集のみ。明示の +search と席の抽選比率は変えない。
+      const autoCombat = !p.search && p.def.name === 'routine' && p.deck === 'red' && process.env.ML_RED_COMBAT !== '0';
+      return { label: p.label, make: () => p.def.make(p.strict || cmd.strict), base: () => p.def.make(true), search: p.search, autoCombat, deck };
     })
   );
+  /** 読みの設定（環境変数で変える）。打ち切り試合の相手は、相手の席のルーチン（性格は固定） */
+  const searchOpts = process.env.ML_SEARCH_PROFILE === 'combat' ? combatSearch :
+    process.env.ML_SEARCH_PROFILE === 'combat-board' ? boardCombatSearch :
+    process.env.ML_SEARCH_PROFILE === 'hand' ? handSearch :
+    process.env.ML_SEARCH_PROFILE === 'projected' ? projectedSearch :
+    process.env.ML_SEARCH_PROFILE === 'teacher' ? teacherSearch : {
+    candidates: Number(process.env.ML_SEARCH_CANDIDATES ?? 4),
+    samples: Number(process.env.ML_SEARCH_SAMPLES ?? 4),
+    prob: Number(process.env.ML_SEARCH_PROB ?? 0.2),
+    margin: Number(process.env.ML_SEARCH_MARGIN ?? 0.25),
+    budget: Number(process.env.ML_SEARCH_BUDGET ?? 15),
+    horizon: process.env.ML_SEARCH_HORIZON ? Number(process.env.ML_SEARCH_HORIZON) : undefined,
+  };
+  const makeAgent = (me: (typeof defs)[number], other: (typeof defs)[number]): Agent =>
+    me.search || me.autoCombat
+      ? new SearchAgent(me.make(), { ...(me.autoCombat ? combatSearch : searchOpts), rollout: { self: me.base, opp: other.base } }, gameCounter * 7919 + ENV.seed)
+      : me.make();
   const t0 = performance.now();
   let started = 0;
   const lane = async (): Promise<void> => {
     while (started < cmd.games) {
       started++;
       const gid = `${ENV.seed}-demo-${gameCounter++}`;
-      const pilots = [pickFrom(defs), pickFrom(defs)];
-      const agents = pilots.map(p => new RecordingAgent(p.make()));
-      const [a0, a1] = agents;
+      const first = pickFrom(defs);
+      // 明示の +search 同士は従来通り避ける。赤単の自動適用は抽選後に行う。
+      const plain = defs.filter(d => !d.search);
+      const pilots = [first, first.search && plain.length ? pickFrom(plain) : pickFrom(defs)];
       const [p0, p1] = pilots;
-      if (!a0 || !a1 || !p0 || !p1) throw new Error('unreachable');
-      const rec = await runGame(pairDecks(p0.deck, p1.deck), [a0, a1], { gameId: gid });
+      if (!p0 || !p1) throw new Error('unreachable');
+      const agents = [new RecordingAgent(makeAgent(p0, p1)), new RecordingAgent(makeAgent(p1, p0))];
+      const [a0, a1] = agents;
+      if (!a0 || !a1) throw new Error('unreachable');
+      const rec = await runGame(pairDecks(p0.deck, p1.deck), [a0, a1], { gameId: gid, maxActionsPerTurn: LEARNING_MAX_ACTIONS_PER_TURN });
       const stats = emptyDemoStats();
       for (const a of agents) {
         stats.recorded += a.stats.recorded;
@@ -313,6 +340,7 @@ async function demo(cmd: DemoCommand): Promise<void> {
         turns: rec.turns,
         decks: rec.decks,
         pilots: pilots.map(p => p.label),
+        searchStats: agents.map(a => a.inner instanceof SearchAgent ? a.inner.stats : null),
         firstPlayer: rec.firstPlayer,
         // 異常終了の試合は勝敗が当てにならないので手本を送らない
         seats: rec.error ? [] : agents.map(a => ({ steps: a.steps })),
@@ -343,11 +371,14 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'obj
 send({
   t: 'hello',
   dims: DIMS,
+  layout: LAYOUT,
   vocab: VOCAB_IDS,
   seed: ENV.seed,
   decks: pool.map(d => d.name),
   pfNames: POTENTIAL_FEATURES,
   namedDecks: Object.keys(NAMED_DECKS),
+  // 台帳（ml/data/decks.jsonl など）のセット名。Python がデッキの指定を確かめるのに使う
+  deckSets: deckSetNames(),
   routines: ROUTINES.map(r => ({ name: r.name, deck: r.deck ?? '' })),
 });
 

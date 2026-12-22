@@ -73,9 +73,13 @@ export function snapshot(core: Core): Snapshot {
   return { body, histories: toHistoryRefs(core.histories), extra, orphans };
 }
 
-/** スナップショットから、別の Core を持つ Room を作る */
-export function restore(snap: Snapshot): HeadlessRoom {
-  const room = new HeadlessRoom('sandbox');
+/**
+ * スナップショットから、別の Core を持つ Room を作る。
+ * seed は復元した Core の乱数のシード（未指定なら暗号論的乱数）。復元元と同じシードにすると、
+ * 新しく作るカードの ID が復元したカードとぶつかるので、別のシードを渡すこと
+ */
+export function restore(snap: Snapshot, seed?: string): HeadlessRoom {
+  const room = new HeadlessRoom('sandbox', { seed });
   const core = room.core;
   loadState(core, snap.body);
   for (const p of core.players) {

@@ -47,3 +47,12 @@ ml/cards/cards.json
 ml/cards/cards-emb.npy
 ml/cards/cards-emb.json
 ml/.venv/
+
+# Local datasets, evaluation output and generated embeddings
+/decks_rows.csv
+/runs/
+/ml/movies/
+/ml/transcripts/
+/ml/cards/cards-emb-v*.npy
+/ml/cards/cards-emb-v*.json
+!/ml/docker/dist/

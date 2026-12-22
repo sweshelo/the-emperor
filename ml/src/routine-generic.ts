@@ -16,6 +16,7 @@ import type { Agent, DecisionRequest, DecisionResult } from './agents';
 import type { CandidateSpec } from './encode';
 import { actsOn, bootRoleOf, roleOf, type CardRole } from './card-roles';
 import { activeStacks } from './stack-tracker';
+import { cardTextFeatures } from './card-features';
 import {
   MAX_FIELD,
   MAX_HAND,
@@ -245,6 +246,38 @@ export function planGenericTurn(me: Player, personality: GenericPersonality, dep
 
 // ---------------- エージェント ----------------
 
+/**
+ * 2026-12-13 に足した判断の切り替え。GENERIC_OFF=selfdmg,dim,atkfx,evint,arm で個別に止める。
+ * GENERIC_OFF_FOR=routine-blue,... を指定すると、そのルーチン（DeckRoutineAgent の名前。汎用ルーチン単体は routine-generic）だけ止める
+ */
+const GENERIC_OFF = new Set((process.env.GENERIC_OFF ?? '').split(',').filter(Boolean));
+const GENERIC_OFF_FOR = new Set((process.env.GENERIC_OFF_FOR ?? '').split(',').filter(Boolean));
+
+const REMOVAL_EFFECTS = new Set(['damage', 'destroy', 'banish', 'bounce', 'bpDown']);
+
+/** 次元干渉で、このブロッカーがアタッカーをブロックできないか（the-fool battle.ts と同じ判定） */
+export function dimBlocked(attacker: Unit, blocker: Unit): boolean {
+  if (!attacker.hasKeyword('次元干渉')) return false;
+  return attacker.delta.some(d => {
+    if (d.effect.type !== 'keyword' || d.effect.name !== '次元干渉') return false;
+    if (d.condition) return d.condition(attacker, blocker);
+    return (d.effect.cost ?? Infinity) <= blocker.catalog.cost;
+  });
+}
+
+/** アタックした時の、条件なしの除去（破壊・消滅などは Infinity、ダメージはその量。無ければ 0） */
+export function attackRemoval(u: Unit): number {
+  if (u.hasKeyword('沈黙')) return 0;
+  let best = 0;
+  for (const a of cardTextFeatures(u.catalog.id).abilities) {
+    if (a.timing !== 'attack' || a.conditional || a.subject !== 'self' || a.side === 'self') continue;
+    if (!a.effects.some(e => REMOVAL_EFFECTS.has(e))) continue;
+    const amt = a.effects.some(e => e === 'destroy' || e === 'banish' || e === 'bounce') ? Infinity : a.amount;
+    best = Math.max(best, amt);
+  }
+  return best;
+}
+
 export class GenericRoutineAgent implements Agent {
   readonly name = 'routine-generic';
   readonly record = false;
@@ -257,8 +290,16 @@ export class GenericRoutineAgent implements Agent {
 
   constructor(
     private readonly personality: GenericPersonality = STRICT_GENERIC_PERSONALITY,
-    private readonly rng: () => number = Math.random
+    private readonly rng: () => number = Math.random,
+    /** 判断の持ち主（デッキ専用ルーチンの名前）。GENERIC_OFF_FOR の判定に使う */
+    private readonly owner = 'routine-generic'
   ) {}
+
+  /** 2026-12-13 の判断 name を使うか */
+  private on(name: string): boolean {
+    if (!GENERIC_OFF.has(name)) return true;
+    return GENERIC_OFF_FOR.size > 0 && !GENERIC_OFF_FOR.has(this.owner);
+  }
 
   async decide(req: DecisionRequest): Promise<DecisionResult> {
     if (req.gameId !== this.lastGame) {
@@ -397,8 +438,17 @@ export class GenericRoutineAgent implements Agent {
     for (const u of units(me.field).filter(canAttackNow).sort((a, b) => b.currentBP - a.currentBP)) {
       const i = find(s => s.kind === 'attack' && s.card?.id === u.id);
       if (i < 0) continue;
-      const safe = attackThreats(u, oppBlockers, 0).length === 0 || this.rng() < this.personality.riskyAttack;
-      if (safe && attackKeepsSafe(me, u)) return this.tag(i, '⑦ 安全なアタック');
+      // 次元干渉でブロックできない相手は数えない。アタック時の除去で消せる一番の脅威も数えない
+      const blockers = this.on('dim') ? oppBlockers.filter(b => !dimBlocked(u, b)) : oppBlockers;
+      const fx = this.on('atkfx') ? attackRemoval(u) : 0;
+      const safe = attackThreats(u, blockers, fx).length === 0 || this.rng() < this.personality.riskyAttack;
+      if (safe && attackKeepsSafe(me, u)) return this.tag(i, fx > 0 ? '⑦ 安全なアタック（アタック時の除去）' : '⑦ 安全なアタック');
+      // アタック時の除去で、このユニットより価値の高い相手を倒せるなら、ブロックされて負けてもアタックする
+      if (fx > 0 && attackKeepsSafe(me, u)) {
+        const prize = realUnits(me.opponent.field).some(t => !isVirus(t) && unitValue(t) > unitValue(u) &&
+          (fx === Infinity || t.currentBP <= fx));
+        if (prize) return this.tag(i, '⑦ アタック時の除去で価値の高い相手を取る');
+      }
     }
 
     // ⑧ 場が埋まっていて、出したいユニットが手札にあるなら、アタック済みの弱いユニットを撤退させる
@@ -422,6 +472,15 @@ export class GenericRoutineAgent implements Agent {
   /** 計画の 1 手目を実行する：軽減を置く → 引くトリガー・手札の空き → 出す */
   private playStep(req: DecisionRequest, me: Player, move: GenericMove): number {
     const { specs } = req;
+    // 「自分のユニットが出た時」に働くインターセプトを、召喚の前に伏せる（伏せるのが後だと、このターンの召喚で発動しない）
+    if (this.on('arm') && me.trigger.length < MAX_TRIGGER - (move.spare ? 1 : 0)) {
+      const arm = specs.findIndex(s => s.kind === 'triggerSet' && s.card && s.card.id !== move.card.id && s.card.id !== move.spare?.id &&
+        s.card.catalog.type === 'intercept' && !me.trigger.some(t => t.catalog.id === s.card?.catalog.id) &&
+        cardTextFeatures(s.card.catalog.id).abilities.some(a => a.timing === 'drive' && a.subject === 'ally' && a.zone === 'trigger' &&
+          a.negative.length === 0 && (a.purpleGauge ?? 0) <= (me.purple ?? 0) &&
+          (a.side !== 'opp' || realUnits(me.opponent.field).length > 0)));
+      if (arm >= 0) return arm;
+    }
     const prep = prepareDrive(req, me, {
       card: move.card,
       selfDraws: selfDriveDraws(move.card),
@@ -558,7 +617,16 @@ export class GenericRoutineAgent implements Agent {
     const cands = req.specs.flatMap((s, i) => (s.kind === 'pick' && s.card ? [{ i, r: roleOf(s.card) }] : []));
     const valuable = opp.some(u => u.catalog.cost >= 2 || u.lv >= 2 || u.currentBP >= 4000);
     const entering = this.enteringEnemy(req.core, me);
+    const event = req.prompt.event;
     const scored = cands.map(({ i, r }) => {
+      // 自分へのライフダメージで負けるなら使わない
+      if (this.on('selfdmg') && r.selfLifeDamage > 0 && r.selfLifeDamage >= me.life.current) return { i, v: 0 };
+      // いま起きた出来事（ターン終了時・召喚時）に働く効果を、その効果だけで評価する
+      if (this.on('evint')) {
+        const card = req.specs[i]?.card;
+        const v = card ? this.eventValue(card, event, me, myTurn) : 0;
+        if (v > 0) return { i, v };
+      }
       if (r.removal && r.removalOnEvent) {
         // 出てきた（アタックした）相手のユニットそのものを除去する。代償（自分へのダメージ・手札）があるなら、価値の高い相手にだけ
         const u = entering;
@@ -585,6 +653,30 @@ export class GenericRoutineAgent implements Agent {
     const label: Record<number, string> = { 1: '回復', 2: 'ドロー', 2.5: 'CP の増加', 3: '足止め', 4: '負けている戦闘の強化', 5: '除去' };
     if (best) return this.tag(best.i, `インターセプト: ${label[best.v] ?? ''}`);
     return this.tag(pass >= 0 ? pass : 0, `インターセプトを使わない（候補 ${cands.length}、効く場面なし）`);
+  }
+
+  /**
+   * いま発動しようとしている効果（出来事 event に合う能力）だけの価値。0 は判断しない（従来の評価に任せる）
+   * - ターン終了時: 相手の除去 5・特殊召喚 3・キーワード付与 1
+   * - 召喚時のコスト軽減: 軽減で今出せるようになるユニットが手札にある時 2.5
+   */
+  private eventValue(card: Card, event: string | undefined, me: Player, myTurn: boolean): number {
+    if (!event) return 0;
+    const abs = cardTextFeatures(card.catalog.id).abilities.filter(a => a.timing === event && a.zone === 'trigger');
+    let v = 0;
+    for (const a of abs) {
+      if (event === 'turnEnd') {
+        if (a.effects.some(e => e === 'banish' || e === 'destroy') && realUnits(me.opponent.field).length > 0) v = Math.max(v, 5);
+        else if (a.effects.includes('summon') && me.field.length < MAX_FIELD) v = Math.max(v, 3);
+        else if (a.effects.includes('keywordGrant') && units(me.field).length > 0) v = Math.max(v, 1);
+      } else if (event === 'drive' && myTurn && a.effects.includes('costDown')) {
+        const cp = me.cp.current - card.currentCost;
+        const unlocks = me.field.length < MAX_FIELD && me.hand.some(h => h.id !== card.id && isUnitCard(h) &&
+          h.currentCost > cp && h.currentCost - Math.max(1, a.amount) <= cp);
+        if (unlocks) v = Math.max(v, 2.5);
+      }
+    }
+    return v;
   }
 
   /** 解決中の召喚・アタックで、出来事の主になっている相手のユニット（召喚されたユニット・アタックしたユニット） */

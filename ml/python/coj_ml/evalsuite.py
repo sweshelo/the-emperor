@@ -57,16 +57,18 @@ def split_weight(spec: str) -> tuple[str, int]:
 
 
 def deck_problem(deck: str, worker: Worker, allow_mirror: bool = False) -> str | None:
-    """デッキの指定（規定のデッキ・pool・ml/data/<名前>.json・`<プール>/<デッキ名>`、`*N` の重み）が使えなければ理由を返す"""
+    """デッキの指定（規定のデッキ・pool・台帳のセット・ml/data/<名前>.json・`<プール>/<デッキ名>`・`<プール>#<主軸>`、`*N` の重み）が使えなければ理由を返す"""
     name, _ = split_weight(deck)
+    # `<プール>#<主軸>` の絞り込みはワーカーが確かめる（主軸のデッキが無ければワーカーがエラーにする）
+    name = name.partition("#")[0]
     if name == MIRROR_DECK:
         return None if allow_mirror else f"{MIRROR_DECK} は相手のデッキにだけ使えます"
     if name in worker.named_decks or name == "pool":
         return None
     pool = name.partition("/")[0]
-    if pool == "pool" or (DATA_DIR / f"{pool}.json").exists():
+    if pool == "pool" or pool in worker.deck_sets or (DATA_DIR / f"{pool}.json").exists():
         return None  # プールの中のデッキ名はワーカーが確かめる
-    return f"デッキ {name} はありません（規定のデッキ {', '.join(worker.named_decks)}、pool、または {DATA_DIR}/<名前>.json）"
+    return f"デッキ {name} はありません（規定のデッキ {', '.join(worker.named_decks)}、pool、台帳のセット {', '.join(worker.deck_sets)}、または {DATA_DIR}/<名前>.json）"
 
 
 def validate_decks(decks: list[str], worker: Worker) -> None:
@@ -82,14 +84,14 @@ def routine_names(worker: Worker) -> dict[str, str]:
 
 
 def pilot_routine(pilot: str) -> str:
-    """パイロットの指定（`ルーチン名[-strict][@デッキ]`）からルーチン名を取り出す"""
-    name = split_weight(pilot)[0].partition("@")[0]
+    """パイロットの指定（`ルーチン名[-strict][+search][@デッキ]`）からルーチン名を取り出す"""
+    name = split_weight(pilot)[0].replace("+search", "").partition("@")[0]
     return name[: -len("-strict")] if name.endswith("-strict") else name
 
 
 def pilot_deck(pilot: str, routines: dict[str, str]) -> str:
     """パイロットのデッキ（`@デッキ` があればそれ、なければルーチンの規定のデッキ、汎用ルーチンは pool）"""
-    _, at, deck = split_weight(pilot)[0].partition("@")
+    _, at, deck = split_weight(pilot)[0].replace("+search", "").partition("@")
     if at:
         return deck[: -len("-strict")] if deck.endswith("-strict") else deck
     return routines.get(pilot_routine(pilot)) or "pool"

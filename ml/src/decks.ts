@@ -5,7 +5,9 @@
  */
 import catalog from '@/game-data/catalog';
 import type { CatalogWithHandler } from '@/game-data/factory';
+import { basename } from 'node:path';
 import { mulberry32, resolveFromCwd } from './env';
+import { deckSet, hasDeckSet, toDeckList } from './deck-registry';
 
 export interface DeckList {
   name: string;
@@ -125,13 +127,32 @@ function isDeckList(v: unknown): v is DeckList {
   );
 }
 
+/**
+ * デッキのプールを読む。path は台帳（ml/data/decks.jsonl）のセット名（例 decks-2-holdout）か、DeckList の配列の JSON ファイル。
+ * 台帳に移した古いファイル（ml/data/<セット>.json）を指していて、そのファイルが無ければ同じ名前のセットを使う
+ */
 export async function loadDeckPool(path: string): Promise<DeckList[]> {
+  const asSet = deckSetFromPath(path);
+  if (asSet !== undefined && !/[\\/]/.test(path) && !/\.jsonl?$/.test(path)) return usableDecks(deckSet(asSet).map(toDeckList));
   const file = Bun.file(resolveFromCwd(path));
   // 存在しないファイルの json() は環境によって失敗せずに止まることがあるため、先に確かめる
-  if (!(await file.exists())) throw new Error(`デッキファイルが見つかりません: ${resolveFromCwd(path)}`);
+  if (!(await file.exists())) {
+    if (asSet !== undefined) return usableDecks(deckSet(asSet).map(toDeckList));
+    throw new Error(`デッキファイルが見つかりません: ${resolveFromCwd(path)}`);
+  }
   const raw: unknown = await file.json();
   if (!Array.isArray(raw)) throw new Error('デッキファイルは DeckList の配列である必要があります');
-  // 未実装カード・枚数不足（ジョーカー含む）・入れられないカードを含むデッキは除外する
+  return usableDecks(raw);
+}
+
+/** path の名前（拡張子を除く）が台帳のセットなら、そのセット名 */
+function deckSetFromPath(path: string): string | undefined {
+  const base = basename(path).replace(/\.json$/, '');
+  return hasDeckSet(base) ? base : undefined;
+}
+
+/** 未実装カード・枚数不足（ジョーカー含む）・入れられないカードを含むデッキを除く */
+export function usableDecks(raw: unknown[]): DeckList[] {
   const lists = raw.filter(isDeckList);
   const decks = lists.filter(isValidDeck);
   const dropped = raw.length - decks.length;

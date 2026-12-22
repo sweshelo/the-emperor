@@ -72,6 +72,27 @@ describe('ブロックの評価（このターンの残りのアタックまで�
 
 describe('反撃の見込み（ブロッカーを残すか）', () => {
   const u = (id: string, bp: number): BattleUnit => ({ id, bp, value: 1 });
+  test('不滅なら格上の貫通も繰り返し止められる', () => {
+    const hits = ['a', 'b'].map(id => ({ ...u(id, 6000), pierce: true }));
+    const wall = u('wall', 2000);
+    expect(simulateAttacks(hits, [{ ...wall, immortal: true }], 1).hp).toBe(1);
+    expect(simulateAttacks(hits, [wall], 1).hp).toBe(0);
+    expect(evaluateBlock(wall, hits[0] ?? u('a', 6000), [wall], [], 1)).toBeLessThan(-999);
+  });
+
+  test('Lv3 は連戦で削れる。王の治癒力なら BP を維持する', () => {
+    const hits = ['a', 'b', 'c'].map(id => u(id, 3000));
+    const wall = { ...u('wall', 5000), lv: 3 };
+    expect(simulateAttacks(hits, [wall], 1).hp).toBe(0);
+    expect(simulateAttacks(hits, [{ ...wall, heal: true }], 1).hp).toBe(1);
+    expect(wall.bp).toBe(5000);
+  });
+
+  test('Lv2 の戦闘勝利で増えた BP を次のブロックに使う', () => {
+    const hits = ['a', 'b', 'c'].map(id => u(id, 3000));
+    const wall = { ...u('wall', 5000), lv: 2, levels: [4000, 5000, 7000] };
+    expect(simulateAttacks(hits, [wall], 1).alive[0]?.bp).toBe(1000);
+  });
   test('ライフ 2、相手 2000 が 3 体：5000 を 1 体残せば全部止められ、残さなければ負ける', () => {
     const attackers = [u('a', 2000), u('b', 2000), u('c', 2000)];
     expect(simulateAttacks(attackers, [u('m', 5000)], 2).hp).toBe(2);

@@ -20,7 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from coj_ml import checkpoint, evalsuite  # noqa: E402
-from coj_ml.model import Dims, PolicyValueNet, act  # noqa: E402
+from coj_ml.model import act  # noqa: E402
 from coj_ml.selfplay import Worker  # noqa: E402
 
 
@@ -37,9 +37,7 @@ def main() -> None:
     args = ap.parse_args()
 
     ck = checkpoint.load(args.ckpt)
-    a = ck.get("args", {})
-    model = PolicyValueNet(Dims.from_json(ck["dims"]), d=a.get("d", 64), layers=a.get("layers", 2), text_dim=ck.get("text_dim", 0))
-    model.load_state_dict(ck["model"])
+    model = checkpoint.build_model(ck)
     env = checkpoint.vocab_env(ck, Path(args.ckpt).parent)
     workers = [Worker(seed=args.seed + i, env=env) for i in range(args.workers)]
     try:

@@ -10,6 +10,13 @@
   状態トークン = 盤面特徴量 + 文脈（main / unit / block / intercept / mulligan ...）
   候補スコア = MLP([状態, 候補特徴, 候補が指すカードのトークン])
   価値 = tanh(MLP(状態))   … 手番側から見た勝率（-1〜1）
+
+  （belief）相手デッキの推定と信念トークン:
+    残りカード予測 = softmax(MLP(状態))  … 相手のまだ見ていない残りカード（手札・伏せ・山札）の構成。主軸の推定
+    信念 = Σ_カード 予測確率 × カードの表現（ID・構造化効果・テキスト）
+    状態 ← 状態 + 線形(信念)
+  「全体破壊のカードが残っていそう」といった推定を、方策・価値がカードの効果の表現として直接参照できる。
+  手書きの対策ルールではなく、勝敗と補助課題から何を警戒すべきかを学ぶ。
 """
 
 from __future__ import annotations
@@ -60,6 +67,7 @@ class PolicyValueNet(nn.Module):
         heads: int = 4,
         text_dim: int = 0,
         id_dropout: float = 0.0,
+        belief: bool = False,
     ):
         super().__init__()
         self.dims = dims
@@ -82,6 +90,26 @@ class PolicyValueNet(nn.Module):
         self.src_mix = nn.Linear(d, d)
         # v3: 補助課題「相手の非公開カード（未判明の手札・伏せトリガー）に各カードが含まれるか」
         self.hidden_head = mlp(d, d, dims.vocab)
+        # belief: 相手の残りカード全体の構成の予測と、その期待値を状態に足す信念トークン
+        self.belief = belief
+        if belief:
+            self.deck_head = mlp(d, d, dims.vocab)
+            self.belief_mix = nn.Linear(d, d)
+
+    def zero_belief_mix(self) -> None:
+        """信念トークンの寄与を 0 にする（既存モデルを引き継いだ直後に振る舞いを変えないため）"""
+        if self.belief:
+            nn.init.zeros_(self.belief_mix.weight)
+            nn.init.zeros_(self.belief_mix.bias)
+
+    def card_table(self) -> torch.Tensor:
+        """語彙の全カードの表現 [V,d]（ID ドロップアウトなし）"""
+        x = self.card_emb.weight
+        if self.struct_proj is not None:
+            x = x + self.struct_proj(self.struct_table)
+        if self.text_proj is not None:
+            x = x + self.text_proj(self.text_table)
+        return x
 
     def set_card_tables(self, struct: torch.Tensor | None, text: torch.Tensor | None) -> None:
         if struct is not None:
@@ -108,11 +136,16 @@ class PolicyValueNet(nn.Module):
         return x
 
     def forward(self, b: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
-        logits, value, _ = self.forward_all(b)
+        logits, value, _, _ = self.forward_all(b)
         return logits, value
 
-    def forward_all(self, b: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """方策ロジット・価値・補助課題（相手の非公開カード予測）のロジットを返す。"""
+    def forward_all(
+        self, b: dict[str, torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """方策ロジット・価値・補助課題のロジット（相手の今の非公開カード、残りカード全体）を返す。
+
+        残りカード全体のロジットは belief のモデルだけ（それ以外は None）。
+        """
         ent = self.card_repr(b["eid"], b["fid"]) + self.ent_proj(b["ef"])  # [B,E,d]
         state_tok = (self.glob(b["g"]) + self.ctx_emb(b["ctx"])).unsqueeze(1)  # [B,1,d]
         x = torch.cat([state_tok, ent], dim=1)
@@ -122,6 +155,12 @@ class PolicyValueNet(nn.Module):
         src = b["src"]  # [B]
         src_tok = toks[torch.arange(toks.size(0)), src.clamp(min=0)] * (src >= 0).unsqueeze(-1).float()
         state = h[:, 0] + self.src_mix(src_tok)  # [B,d]
+        deck: torch.Tensor | None = None
+        if self.belief:
+            deck = self.deck_head(state)  # [B,V]
+            # 予測の確率は補助課題だけで学ぶ（方策の勾配で予測を歪めない）。カードの表現には勾配を流す
+            probs = F.softmax(deck.detach(), dim=-1)
+            state = state + self.belief_mix(probs @ self.card_table())
 
         def gather(cref: torch.Tensor) -> torch.Tensor:
             idx = cref.clamp(min=0).unsqueeze(-1).expand(-1, -1, toks.size(-1))
@@ -134,7 +173,7 @@ class PolicyValueNet(nn.Module):
         logits = logits.masked_fill(b["cmask"], float("-inf"))
         value = torch.tanh(self.value(state)).squeeze(-1)
         hidden = self.hidden_head(state)
-        return logits, value, hidden
+        return logits, value, hidden, deck
 
 
 def collate(obs_list: list[dict[str, Any]], device: str | torch.device = "cpu") -> dict[str, torch.Tensor]:
